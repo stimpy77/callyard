@@ -1,44 +1,55 @@
 # Milestone M5 — Remaining Harness Adapters: `agy`, `pi`, `omp`, and `OpenCode`
 
 - **Status:** `NOT_STARTED`
-- **Spec Step:** Build Order Step 5
+- **Spec Step:** Build Order Step 5 (updated per `ADR-0004`, `Codex #3/#9`, `Claude #10`)
 - **Predecessor Tag:** `milestone/m4`
 - **Target Tag:** `milestone/m5`
 
 ## Scope IN
-Extend `callyard-harnesses` and build thin harness-native plugins/extensions for the remaining four harnesses (guided by `M1` ADRs `0005`–`0008`):
+Extend `callyard-harnesses` and build thin harness-native plugins/extensions for the remaining four harnesses (guided by `M1a`/`M1b` ADRs `0005`–`0010` and reusing the exact `M1` capability/qualification table):
 - **`adapters/agy-plugin/` (`agy 1.6.x`):**
-  - `hooks.json` (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`).
+  - `hooks.json` (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`), enforcing the strict 150 ms total hook round-trip budget.
   - `skills/callyard/SKILL.md` exposing `/callyard`, paired with deterministic zero-token `PreInvocation` `terminate` interception when arguments are provided (letting the skill run only when name/description are omitted for suggestion).
-  - `sidecars/callyard-bridge/sidecar.json` pushing live mail via `agentapi send-message` (never `--as-user`) and/or `agy server` per `ADR-0005`; honest `PreInvocation` `injectSteps` fallback clearly marked as from Callyard + sender if live push cannot deliver safely, keeping mail in inbox otherwise.
-  - Subagent rejection (`conversationId == rootConversationId`), `toolCall.id` (`ANTIGRAVITY_SOURCE_METADATA`) tracking correlation, `PreInvocation` guidance restoration (since `agy` has no `PostCompact`), and no `/clear` reclaim offer.
+  - `sidecars/callyard-bridge/sidecar.json` pushing live mail via `agentapi send-message` (never `--as-user`) and/or `agy server` per `ADR-0006`; honest `PreInvocation` `injectSteps` fallback clearly marked as from Callyard + sender if live push cannot deliver safely (keeping live push failures visible even when fallback passes!).
+  - Speaking-session binding (`ADR-0008`), subagent rejection (`conversationId == rootConversationId`), `toolCall.id` (`ANTIGRAVITY_SOURCE_METADATA`) correlation, `PreInvocation` guidance restoration (since `agy` has no `PostCompact`), and no `/clear` reclaim offer.
 - **`adapters/pi-extension/` (`pi 1.10.x`):**
-  - Thin TypeScript extension subscribing to daemon UDS, injecting visible messages, verifying interactive root session (`ctx.mode === "tui"` + root ownership), exposing `/clear` predecessor via `previousSessionFile` (`ADR-0008`), hook tracking, and guidance restoration.
+  - Thin TypeScript extension subscribing to daemon UDS (graduated from `M1b-04` smoke probe), injecting visible messages, verifying interactive root session (`ctx.mode === "tui"` + root ownership) and speaking-session binding, exposing `/clear` predecessor via `previousSessionFile` (`ADR-0010`), hook tracking, and guidance restoration.
 - **`adapters/omp-extension/` (`omp 19.8.x`):**
-  - Thin TypeScript extension subscribing to daemon UDS, delivering visible agent-attributed messages, excluding worker/subagent views, `/clear` lineage per `ADR-0008`, hook tracking, and guidance restoration.
+  - Thin TypeScript extension subscribing to daemon UDS, delivering visible agent-attributed messages, excluding worker/subagent views, speaking-session binding, `/clear` lineage per `ADR-0010`, hook tracking, and guidance restoration.
 - **`adapters/opencode-plugin/` (`opencode 2.6.x`):**
-  - Thin TypeScript plugin subscribing to daemon UDS, delivering visible queued messages via current OpenCode server/session API, excluding child sessions with `parentID`, distinguishing forks, `/clear` lineage per `ADR-0008`, and hook tracking.
+  - Thin TypeScript plugin subscribing to daemon UDS, delivering visible queued messages via current OpenCode server/session API, excluding child sessions with `parentID`, distinguishing forks, speaking-session binding, `/clear` lineage per `ADR-0010`, and hook tracking.
+- **Full 6-Harness Live Qualification Matrix (`Claude #10` & `Codex #9`):**
+  - Requalify version-sensitive behavior if any harness upgraded since `M1`; record the full capability table distinguishing `accepted`, `approval_pending`, `visible`, `next_turn`, and `inbox_only` paths (and measure unjoined static slash-command cost separately from model turns & prompt-prefix changes).
+  - For **all four added harnesses** (`agy`, `pi`, `omp`, `opencode`), execute at least one live pass covering:
+    1. Cross-harness delivery (fresh, idle, busy, resumed) & visible fallback if live push fails
+    2. `brb` planned restart with resume-note handback & stale type-5 notice check
+    3. Restart recovery (service-only restart + session resume)
+    4. `pause` / `resume`
+    5. Alerts with verified click-to-focus (and offline resume fallback)
+    6. Two-window single-receiver fence
+    7. Subagent rejection, speaking-session ACL isolation, operator gating, hook correlation, guidance restoration, and `/clear` behavior
 
 ## Scope OUT (Deferred)
-- Unified installer/uninstaller, `launchd` plist, automatic self-check, `doctor`, OTel (`M6`)
-- Linux, Windows, LAN & A2A bridges (`M7`)
+- Unified manifest-driven `install`/`uninstall`, automatic self-check, `doctor`, `N-1` upgrades, `purge`, OTel (`M6`)
+- Linux, Windows, LAN & A2A bridges (`M7a..d`)
 
 ## Task Checklist
-- [ ] `M5-01`: Implement `agy` adapter in `callyard-harnesses` + `adapters/agy-plugin/` (hooks, skill, sidecar, fallback, `toolCall.id` correlation).
+- [ ] `M5-01`: Implement `agy` adapter in `callyard-harnesses` + `adapters/agy-plugin/` (hooks, skill, sidecar, visible fallback, `toolCall.id` correlation, 150 ms hook budget).
 - [ ] `M5-02`: Implement `pi` adapter + `adapters/pi-extension/` (including `previousSessionFile` `/clear` reclaim).
 - [ ] `M5-03`: Implement `omp` adapter + `adapters/omp-extension/`.
 - [ ] `M5-04`: Implement `opencode` adapter + `adapters/opencode-plugin/`.
 - [ ] `M5-05`: Add TypeScript type-check/unit tests for all three TS extensions and Rust hook-parsing tests for all 6 harnesses.
-- [ ] `M5-06`: Run live cross-harness qualification matrix (`claude ↔ codex ↔ agy ↔ pi ↔ omp ↔ opencode`): fresh/idle/busy/resumed delivery, subagent rejection, operator gating, hook correlation, guidance restoration, `/clear` behavior, and daemon-down fast fail-open.
-- [ ] `M5-07`: Save evidence to `docs/evidence/M5/`, pass `./scripts/verify-milestone.sh m5`, update `docs/STATUS.md`, fill Review Packet, commit, tag `milestone/m5`, pause for review.
+- [ ] `M5-06`: Run the full 6-harness live qualification matrix (`claude`, `codex`, `agy`, `pi`, `omp`, `opencode`) covering delivery, `brb` + resume notes, restart recovery, `pause`, alerts/click-to-focus, two-window fence, ACLs, subagent rejection, hook correlation, guidance restoration, `/clear`, and daemon-down 150 ms fail-open (using disposable profiles & backups).
+- [ ] `M5-07`: Save redacted evidence + capability table to `docs/evidence/M5/`, pass `./scripts/verify-milestone.sh m5`, update `docs/STATUS.md`, fill Review Packet, commit, tag `milestone/m5`, pause for review.
 
 ## Hard Exit Gate
 ```sh
 ./scripts/verify-milestone.sh m5
 ```
 Must pass:
-1. Rust workspace checks + Swift checks + TS typecheck/tests across all 3 TypeScript adapters.
-2. Live 6-harness matrix evidence in `docs/evidence/M5/` with exact versions and verified zero-token unjoined overhead.
+1. All `m4` checks + Rust, Swift, and TypeScript (`bun test`) checks across all 3 TS adapters.
+2. `agy`, `pi`, `omp`, `opencode` modules exist in `crates/callyard-harnesses/src/` and `adapters/`.
+3. Redacted 6-harness matrix evidence (covering all 7 live categories above) exists in `docs/evidence/M5/`.
 
 ## Review Packet
 *(Populated upon completion before tagging `milestone/m5`.)*

@@ -18,6 +18,6 @@ pub use name::{
     wildcard_matches,
 };
 pub use types::{
-    AttachmentGen, ConversationId, DeliveryStatus, InvalidMessageType, MachineId, MembershipEpoch,
-    MessageType, PROTOCOL_VERSION,
+    AttachmentGen, ConversationId, DeliveryStatus, GuardrailMode, InvalidGuardrailMode,
+    InvalidMessageType, MachineId, MembershipEpoch, MessageType, PROTOCOL_VERSION,
 };

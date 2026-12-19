@@ -1,16 +1,16 @@
-==> Callyard verification gate for milestone: m0
-==> [M0] Continuity files & ADRs
+==> Callyard verification gate for milestone: m0.2
+==> [M0] Continuity files, ADRs & split milestone dossiers
 ==> [M0] cargo fmt --check
 ==> [M0] cargo clippy --workspace --all-targets -- -D warnings
     Checking callyard-protocol v0.1.0-dev (/Users/jon/dev/git/callyard/crates/callyard-protocol)
     Checking callyard-daemon v0.1.0-dev (/Users/jon/dev/git/callyard/crates/callyard-daemon)
     Checking callyard-cli v0.1.0-dev (/Users/jon/dev/git/callyard/crates/callyard-cli)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.74s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.09s
 ==> [M0] cargo test --workspace
    Compiling callyard-protocol v0.1.0-dev (/Users/jon/dev/git/callyard/crates/callyard-protocol)
    Compiling callyard-daemon v0.1.0-dev (/Users/jon/dev/git/callyard/crates/callyard-daemon)
    Compiling callyard-cli v0.1.0-dev (/Users/jon/dev/git/callyard/crates/callyard-cli)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.98s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.62s
      Running unittests src/lib.rs (target/debug/build/callyard-bridge/b9f3e92f628df25c/out/callyard_bridge-b9f3e92f628df25c)
 
 running 0 tests
@@ -53,24 +53,25 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
      Running unittests src/lib.rs (target/debug/build/callyard-protocol/2d9d8ed59599fb87/out/callyard_protocol-2d9d8ed59599fb87)
 
-running 15 tests
-test name::tests::member_name_validation_rules ... ok
-test format::tests::join_event_flattens_unicode_line_separators ... ok
-test format::tests::strips_bidi_controls_and_complete_ansi_without_dropping_unterminated_text ... ok
-test name::tests::recipient_parsing_local_remote_and_all ... ok
-test format::tests::truncates_long_bodies_on_utf8_boundary ... ok
-test name::tests::short_id_accepts_bare_and_optional_single_hash ... ok
+running 16 tests
 test docs::tests::embedded_docs_never_show_unquoted_hash_in_cli_commands ... ok
+test types::tests::delivery_state_transitions_enforce_adr_0004_invariants ... ok
+test name::tests::wildcard_and_substring_matching ... ok
+test name::tests::member_name_validation_rules ... ok
+test name::tests::recipient_parsing_local_remote_and_all ... ok
+test name::tests::short_id_accepts_bare_and_optional_single_hash ... ok
+test format::tests::strips_bidi_controls_and_complete_ansi_without_dropping_unterminated_text ... ok
+test format::tests::join_event_flattens_unicode_line_separators ... ok
+test docs::tests::renders_overview_and_all_message_types ... ok
+test format::tests::truncates_long_bodies_on_utf8_boundary ... ok
 test format::tests::formats_spec_examples_verbatim ... ok
 test types::tests::delivery_status_serializes_as_snake_case ... ok
-test docs::tests::renders_overview_and_all_message_types ... ok
-test name::tests::wildcard_and_substring_matching ... ok
+test types::tests::guardrail_mode_parsing_and_badges ... ok
 test types::tests::message_type_round_trip ... ok
 test types::tests::sendable_message_types_limited_to_1_through_3 ... ok
-test types::tests::unknown_delivery_never_auto_retries ... ok
 test format::tests::body_cannot_forge_operator_notice_across_any_line_separator ... ok
 
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
      Running unittests src/lib.rs (target/debug/build/callyard-store/2db26828517cd6f8/out/callyard_store-2db26828517cd6f8)
 
@@ -145,4 +146,4 @@ running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
 ==> [M0] Embedded --doc smoke check (bare IDs per ADR-0003)
-==> m0 gate checks passed.
+==> m0.2 gate checks passed.

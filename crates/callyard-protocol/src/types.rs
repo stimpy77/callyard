@@ -1,6 +1,7 @@
-//! Core domain types and identifiers for the Callyard wire protocol.
+//! Core domain types, guardrail modes, and delivery state transitions for Callyard.
 
 use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -28,6 +29,65 @@ pub struct MembershipEpoch(pub i64);
 /// Used to fence competing windows attached to the same conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct AttachmentGen(pub i64);
+
+/// Operator guardrail strictness mode (`ADR-0004`).
+///
+/// Switching into `Relaxed` or `Yolo` is always an operator-only action and never
+/// extends to remote `M7` federated peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardrailMode {
+    /// Default: hybrid operator gating + OOB confirmation for high-impact actions.
+    #[default]
+    Standard,
+    /// Keeps agent-vs-operator separation while skipping extra OOB popups on operator terminals.
+    Relaxed,
+    /// Explicit opt-in low-caution local mode (`--dangerously-skip-guardrails`).
+    Yolo,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("invalid guardrail mode `{0}` (expected `standard`, `relaxed`, or `yolo`)")]
+pub struct InvalidGuardrailMode(pub String);
+
+impl GuardrailMode {
+    /// Canonical lowercase mode identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Relaxed => "relaxed",
+            Self::Yolo => "yolo",
+        }
+    }
+
+    /// Visible banner badge shown in `list`, `watch`, and `doctor` when non-standard.
+    pub const fn status_badge(self) -> Option<&'static str> {
+        match self {
+            Self::Standard => None,
+            Self::Relaxed => Some("[GUARDRAILS: RELAXED]"),
+            Self::Yolo => Some("[GUARDRAILS: YOLO]"),
+        }
+    }
+}
+
+impl fmt::Display for GuardrailMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for GuardrailMode {
+    type Err = InvalidGuardrailMode;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "standard" | "default" => Ok(Self::Standard),
+            "relaxed" => Ok(Self::Relaxed),
+            "yolo" => Ok(Self::Yolo),
+            other => Err(InvalidGuardrailMode(other.to_string())),
+        }
+    }
+}
 
 /// Callyard message types (1..=6) per `docs/SPEC.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -126,9 +186,12 @@ impl fmt::Display for MessageType {
     }
 }
 
-/// Honest per-recipient delivery lifecycle status.
+/// Honest per-recipient delivery lifecycle status (`ADR-0004`).
 ///
-/// `Unknown` is never automatically retried after a crash across an external I/O boundary.
+/// - `Unknown` is never automatically retried after a crash across an external I/O boundary.
+/// - `Claimed` crashes safely recover back to `Stored` (no native I/O occurred).
+/// - Both `Accepted` and `Unknown` may advance to `Replied` when a correlated reply arrives,
+///   and `Replied` is terminal so a late worker callback can never erase reply evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryStatus {
@@ -153,11 +216,65 @@ impl DeliveryStatus {
             Self::Accepted | Self::Replied | Self::Expired | Self::Unknown | Self::Dropped
         )
     }
+
+    /// Returns `true` if transitioning from `self` to `next` is legal under `ADR-0004`.
+    pub const fn can_transition_to(self, next: Self) -> bool {
+        match self {
+            Self::Stored => matches!(
+                next,
+                Self::HeldPaused | Self::HeldDnd | Self::Claimed | Self::Expired | Self::Dropped
+            ),
+            Self::HeldPaused | Self::HeldDnd => {
+                matches!(next, Self::Stored | Self::Expired | Self::Dropped)
+            }
+            // Safe crash recovery before native I/O returns `Claimed` to `Stored`.
+            Self::Claimed => matches!(
+                next,
+                Self::Attempting
+                    | Self::Stored
+                    | Self::HeldPaused
+                    | Self::HeldDnd
+                    | Self::Expired
+                    | Self::Dropped
+            ),
+            // Correlated reply can arrive before the worker finishes committing its callback.
+            Self::Attempting => matches!(
+                next,
+                Self::Accepted | Self::FailedRetryable | Self::Unknown | Self::Replied
+            ),
+            Self::FailedRetryable => matches!(
+                next,
+                Self::Stored | Self::HeldPaused | Self::HeldDnd | Self::Expired | Self::Dropped
+            ),
+            // Correlated reply proves arrival even when submission outcome was `Unknown`.
+            Self::Accepted | Self::Unknown => matches!(next, Self::Replied),
+            // Terminal states: late callbacks must never overwrite `Replied`, `Expired`, or `Dropped`.
+            Self::Replied | Self::Expired | Self::Dropped => false,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guardrail_mode_parsing_and_badges() {
+        assert_eq!(GuardrailMode::default(), GuardrailMode::Standard);
+        assert_eq!(GuardrailMode::Standard.status_badge(), None);
+        assert_eq!(
+            GuardrailMode::Relaxed.status_badge(),
+            Some("[GUARDRAILS: RELAXED]")
+        );
+        assert_eq!(
+            GuardrailMode::Yolo.status_badge(),
+            Some("[GUARDRAILS: YOLO]")
+        );
+        assert_eq!("standard".parse(), Ok(GuardrailMode::Standard));
+        assert_eq!("relaxed".parse(), Ok(GuardrailMode::Relaxed));
+        assert_eq!("YOLO".parse(), Ok(GuardrailMode::Yolo));
+        assert!("bogus".parse::<GuardrailMode>().is_err());
+    }
 
     #[test]
     fn message_type_round_trip() {
@@ -200,11 +317,32 @@ mod tests {
     }
 
     #[test]
-    fn unknown_delivery_never_auto_retries() {
+    fn delivery_state_transitions_enforce_adr_0004_invariants() {
         assert!(DeliveryStatus::Unknown.is_no_auto_retry());
         assert!(DeliveryStatus::Accepted.is_no_auto_retry());
         assert!(!DeliveryStatus::Stored.is_no_auto_retry());
         assert!(!DeliveryStatus::FailedRetryable.is_no_auto_retry());
+
+        // Crash recovery & reply preservation
+        assert!(DeliveryStatus::Claimed.can_transition_to(DeliveryStatus::Stored));
+        assert!(DeliveryStatus::Attempting.can_transition_to(DeliveryStatus::Unknown));
+        assert!(DeliveryStatus::Attempting.can_transition_to(DeliveryStatus::Replied));
+        assert!(DeliveryStatus::Unknown.can_transition_to(DeliveryStatus::Replied));
+        assert!(DeliveryStatus::Accepted.can_transition_to(DeliveryStatus::Replied));
+
+        // Unknown must never re-enter retry or submission states
+        assert!(!DeliveryStatus::Unknown.can_transition_to(DeliveryStatus::Stored));
+        assert!(!DeliveryStatus::Unknown.can_transition_to(DeliveryStatus::Claimed));
+        assert!(!DeliveryStatus::Unknown.can_transition_to(DeliveryStatus::Attempting));
+
+        // Replied is terminal: late callbacks cannot erase reply evidence
+        assert!(!DeliveryStatus::Replied.can_transition_to(DeliveryStatus::Unknown));
+        assert!(!DeliveryStatus::Replied.can_transition_to(DeliveryStatus::Accepted));
+
+        // DND transitions explicitly covered
+        assert!(DeliveryStatus::Stored.can_transition_to(DeliveryStatus::HeldDnd));
+        assert!(DeliveryStatus::HeldDnd.can_transition_to(DeliveryStatus::Expired));
+        assert!(DeliveryStatus::HeldDnd.can_transition_to(DeliveryStatus::Stored));
     }
 
     #[test]

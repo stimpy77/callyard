@@ -24,9 +24,21 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run the per-user background broker daemon (Milestone M2).
-    Daemon,
-    /// Join the current session to the yard under a unique name (Milestone M2).
+    /// Run the per-user background broker daemon (Milestone M2a).
+    Daemon {
+        /// Explicitly start in local `yolo` guardrails mode (disables local operator confirmation
+        /// prompts; visibly badged in `list`/`watch`/`doctor`; never extended to remote peers).
+        #[arg(long = "dangerously-skip-guardrails")]
+        dangerously_skip_guardrails: bool,
+    },
+    /// View or modify broker configuration (e.g. `guardrails`, `retention_days`) (Milestone M2a).
+    Config {
+        /// Action: `get`, `set`, or `list`.
+        action: String,
+        key: Option<String>,
+        value: Option<String>,
+    },
+    /// Join the current session to the yard under a unique name (Milestone M2a).
     #[command(visible_alias = "iam")]
     Joinas {
         name: Option<String>,
@@ -35,20 +47,20 @@ enum Command {
         #[arg(last = true)]
         description: Vec<String>,
     },
-    /// Leave the yard and end subscriptions (Milestone M2).
+    /// Leave the yard and end subscriptions (Milestone M2a).
     #[command(visible_alias = "cya")]
     Leave,
-    /// Rename a joined member (Milestone M2).
+    /// Rename a joined member (Milestone M2b).
     Rename { new_name: String },
-    /// Update a member's description (Milestone M2).
+    /// Update a member's description (Milestone M2b).
     Describe { description: Vec<String> },
-    /// List every member in the yard (Milestone M2).
+    /// List every member in the yard (Milestone M2a).
     #[command(visible_aliases = ["who", "ls"])]
     List,
-    /// Search members by name or description with wildcards (Milestone M2).
+    /// Search members by name or description with wildcards (Milestone M2b).
     #[command(visible_alias = "whois")]
     Find { term: String },
-    /// Send a message to one or more `@members` or `@all` (Milestone M2).
+    /// Send a message to one or more `@members` or `@all` (Milestone M2a/M2b).
     Send {
         /// Message type: 1 (FYI), 2 (request), or 3 (reply). Types 4-6 are broker-only.
         #[arg(
@@ -60,7 +72,7 @@ enum Command {
         #[arg(required = true)]
         args: Vec<String>,
     },
-    /// Reply to a message, event, or `brb` notice by bare ID (e.g. `k7q`; quoted `"#k7q"` also accepted) (Milestone M2).
+    /// Reply to a message, event, or `brb` notice by bare ID (e.g. `k7q`; quoted `"#k7q"` also accepted) (Milestone M2a).
     Reply {
         #[arg(value_parser = parse_short_id)]
         id: String,
@@ -70,44 +82,54 @@ enum Command {
         #[arg(required = true)]
         args: Vec<String>,
     },
-    /// Show the full body of a truncated message by bare ID (e.g. `k7q`; quoted `"#k7q"` also accepted) (Milestone M2).
+    /// Show the full body of a truncated message by bare ID (e.g. `k7q`; quoted `"#k7q"` also accepted) (Milestone M2a).
     Show {
         #[arg(value_parser = parse_short_id)]
         id: String,
     },
-    /// Show waiting inbox messages for the current session (Milestone M2).
+    /// Show waiting inbox messages for the current session (Milestone M2a).
     Inbox,
-    /// Subscribe a member to registry events (e.g. `join`) (Milestone M2).
+    /// Subscribe a member to registry events (e.g. `join`) (Milestone M2b).
     #[command(visible_alias = "on")]
     Subscribe {
         event: String,
         #[arg(long = "for")]
         for_member: Option<String>,
     },
-    /// Unsubscribe a member from registry events (Milestone M2).
+    /// Unsubscribe a member from registry events (Milestone M2b).
     #[command(visible_alias = "off")]
     Unsubscribe {
         event: String,
         #[arg(long = "for")]
         for_member: Option<String>,
     },
-    /// Emergency stop: pause agent-to-agent mail, events, and reminders (Milestone M2).
+    /// Emergency stop: pause agent-to-agent mail, events, and reminders (Milestone M2b).
     Pause { reason: Option<String> },
-    /// Resume paused delivery (Milestone M2).
+    /// Resume paused delivery (Milestone M2b).
     Resume {
         #[arg(long)]
         drop_held: bool,
     },
-    /// Confirm a pending out-of-band operator action (Milestone M2).
+    /// Confirm a pending out-of-band operator action (Milestone M2b).
     Confirm { id: String },
-    /// Fast-path harness hook handler (Milestone M2/M5).
+    /// Fast-path harness hook handler (150 ms total round-trip ceiling) (Milestone M2a/M5).
     Hook { harness: String, event: String },
+    /// Reversible dev installer for Claude & Codex hooks during M2a bring-up (Milestone M2a).
+    #[command(name = "dev-install")]
+    DevInstall { harnesses: Vec<String> },
+    /// Revert dev-installed hooks and restore backups (Milestone M2a).
+    #[command(name = "dev-uninstall")]
+    DevUninstall { harnesses: Vec<String> },
     /// Coordinate a planned restart or reboot across live members (Milestone M3).
     #[command(name = "prepare-restart", visible_alias = "brb")]
     PrepareRestart {
         reason: Option<String>,
+        /// Show live tally for the active `brb` run (non-blocking inside harnesses).
+        #[arg(long)]
+        status: bool,
         #[arg(long)]
         cancel: bool,
+        /// Outside operator terminal only; executes at-most-once (`ADR-0004`).
         #[arg(long)]
         then: Option<String>,
         #[arg(long, default_value_t = 120)]
@@ -132,7 +154,7 @@ enum Command {
     QuietHours { spec: Option<String> },
     /// List open Type-2 requests awaiting replies (Milestone M4).
     Owed,
-    /// Open the live terminal watch panel (Milestone M4).
+    /// Open the live terminal watch panel (operator-only) (Milestone M4).
     Watch,
     /// Install binary, `cyrd` symlink, `launchd` service, and harness hooks (Milestone M6).
     Install,
@@ -146,23 +168,26 @@ enum Command {
 
 fn milestone_for(cmd: &Command) -> &'static str {
     match cmd {
-        Command::Daemon
+        Command::Daemon { .. }
+        | Command::Config { .. }
         | Command::Joinas { .. }
         | Command::Leave
-        | Command::Rename { .. }
-        | Command::Describe { .. }
         | Command::List
-        | Command::Find { .. }
         | Command::Send { .. }
         | Command::Reply { .. }
         | Command::Show { .. }
         | Command::Inbox
+        | Command::Hook { .. }
+        | Command::DevInstall { .. }
+        | Command::DevUninstall { .. } => "M2a",
+        Command::Rename { .. }
+        | Command::Describe { .. }
+        | Command::Find { .. }
         | Command::Subscribe { .. }
         | Command::Unsubscribe { .. }
         | Command::Pause { .. }
         | Command::Resume { .. }
-        | Command::Confirm { .. }
-        | Command::Hook { .. } => "M2",
+        | Command::Confirm { .. } => "M2b",
         Command::PrepareRestart { .. } => "M3",
         Command::Alert { .. }
         | Command::Mute { .. }
@@ -214,6 +239,9 @@ mod tests {
         let cases: &[&[&str]] = &[
             &["callyard", "--doc"],
             &["callyard", "--doc", "type:2"],
+            &["callyard", "daemon", "--dangerously-skip-guardrails"],
+            &["callyard", "config", "set", "guardrails", "yolo"],
+            &["callyard", "dev-install", "claude", "codex"],
             &[
                 "callyard",
                 "iam",
@@ -245,6 +273,7 @@ mod tests {
             &["callyard", "on", "join", "--for", "@coordinator"],
             &["callyard", "off", "join"],
             &["callyard", "brb", "OS update", "--then", "sudo reboot"],
+            &["callyard", "brb", "--status"],
             &["callyard", "brb", "--cancel"],
             &["callyard", "dnd", "30m"],
             &["callyard", "owed"],
