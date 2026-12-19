@@ -1,0 +1,22 @@
+=== Negative-gate proof (m1..m7d MUST fail on M0.1) ===
+EXPECTED FAIL [m1]: FAIL: missing non-empty file matching: M1 ADR 0004
+EXPECTED FAIL [m2]: FAIL: missing non-empty file matching: M1 ADR 0004
+EXPECTED FAIL [m3]: FAIL: missing non-empty file matching: M1 ADR 0004
+EXPECTED FAIL [m4]: FAIL: missing non-empty file matching: M1 ADR 0004
+EXPECTED FAIL [m5]: FAIL: missing non-empty file matching: M1 ADR 0004
+EXPECTED FAIL [m6]: FAIL: missing non-empty file matching: M1 ADR 0004
+EXPECTED FAIL [m7a]: FAIL: missing non-empty file matching: M1 ADR 0004
+EXPECTED FAIL [m7b]: FAIL: missing non-empty file matching: M1 ADR 0004
+EXPECTED FAIL [m7c]: FAIL: missing non-empty file matching: M1 ADR 0004
+EXPECTED FAIL [m7d]: FAIL: missing non-empty file matching: M1 ADR 0004
+=== Direct per-check isolation proof (each check_mX fails on its own) ===
+EXPECTED ISOLATED FAIL [check_m1]: FAIL: missing non-empty file matching: M1 ADR 0004
+EXPECTED ISOLATED FAIL [check_m2]: FAIL: missing non-empty file matching: M2 interactive Claude<->Codex evidence
+EXPECTED ISOLATED FAIL [check_m3]: FAIL: missing non-empty file matching: M3 host/restart/reboot evidence
+EXPECTED ISOLATED FAIL [check_m4]: FAIL: missing non-empty file matching: M4 alerts/watch/DND/owed evidence
+EXPECTED ISOLATED FAIL [check_m5]: FAIL: missing non-empty file matching: M5 6-harness matrix evidence
+EXPECTED ISOLATED FAIL [check_m6]: FAIL: missing non-empty file matching: M6 install/doctor/uninstall/OTel evidence
+EXPECTED ISOLATED FAIL [check_m7a]: FAIL: missing non-empty file matching: M7a Linux verification evidence
+EXPECTED ISOLATED FAIL [check_m7b]: FAIL: missing non-empty file matching: M7b LAN bridge evidence
+EXPECTED ISOLATED FAIL [check_m7c]: FAIL: missing non-empty file matching: M7c Windows verification evidence
+EXPECTED ISOLATED FAIL [check_m7d]: FAIL: missing non-empty file matching: M7d A2A bridge evidence

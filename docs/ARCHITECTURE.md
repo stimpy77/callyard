@@ -1,6 +1,6 @@
 # Callyard Architecture
 
-> Living design document aligned with [`docs/SPEC.md`](SPEC.md) and [`docs/adr/`](adr/). Updated as `M1` empirical probes lock adapter ADRs and `M2`–`M7` implement each subsystem.
+> Living design document aligned with [`docs/SPEC.md`](SPEC.md) and [`docs/adr/`](adr/). Updated as `M1` empirical probes lock adapter ADRs (`ADR-0004`..`ADR-0009`) and `M2`–`M7` implement each subsystem.
 
 ## 1. Crate & Component Boundaries
 
@@ -8,9 +8,9 @@ One Cargo workspace compiles into a single native binary (`callyard`, symlinked 
 
 | Crate | Layer | Responsibility | Introduced In |
 |---|---|---|---|
-| `callyard-protocol` | Pure / No OS UI | Wire framing (versioned length-prefixed JSON-RPC), IDs, message types `1..6`, compact renderer, sanitizer, name/wildcard rules, embedded `--doc` catalog | `M0` (core types in `M0`, full wire RPC in `M2`) |
+| `callyard-protocol` | Pure / No OS UI | Wire framing (versioned length-prefixed JSON-RPC), IDs, bare/quoted short-ID parsing (`ADR-0003`), message types `1..6` (`send` restricted to `1..=3`), anti-header-forgery formatter & sanitizer, name/wildcard rules, embedded `--doc` catalog | `M0` (core types/format/docs in `M0`/`M0.1`, full wire RPC in `M2`) |
 | `callyard-store` | Storage | Sole SQLite (`WAL`, `synchronous=FULL`, `foreign_keys=ON`) persistence, transactional migrations, durable state tables | `M2` |
-| `callyard-daemon` | Broker | UDS listener + peer-cred auth, operator authority gate, registry/mail/event/pause/`brb`/dnd/owed engines, commit-before-I/O delivery worker, boot-ID & sleep-aware clock, self-check engine | `M2` (core), `M3` (`brb`/restarts), `M4` (dnd/owed), `M6` (self-check/housekeeping) |
+| `callyard-daemon` | Broker | UDS listener + peer-cred auth, positive-proof operator authority gate, registry/mail/event/pause/`brb`/dnd/owed engines, commit-before-I/O delivery worker, boot-ID & sleep-aware clock, self-check engine | `M2` (core), `M3` (`brb`/restarts), `M4` (dnd/owed), `M6` (self-check/housekeeping) |
 | `callyard-harnesses` | Adapters | `HarnessAdapter` trait + per-harness delivery, hook handlers, root vs subagent verification, `/clear` lineage | `M2` (`claude`, `codex`), `M5` (`agy`, `pi`, `omp`, `opencode`) |
 | `callyard-hosts` | Optional Hosts | `TerminalHost` trait (`locate`, `validate`, `focus`, `notify_normal`, `watch_lifecycle`): `cmux2`, `tmux`, `plain` | `M3` |
 | `callyard-notify` | Notifications | Alert routing, mute, quiet hours, per-member urgent ACLs, coalescing, global urgent cap, click-to-focus verification + offline resume fallback | `M4` |
@@ -33,11 +33,11 @@ Out-of-workspace thin adapters under `adapters/`:
 
 ## 3. Core Invariants
 
-### 3.1 Operator Sovereignty
-Every mutating operator action (`joinas`/`iam`, `leave`/`cya`, `rename`, `describe`, `subscribe`/`on`, `unsubscribe`/`off`, `prepare-restart`/`brb`, `brb --cancel`, `pause`, `resume`, `purge`, `mute`, `dnd`, `quiet-hours`, urgent ACLs) is accepted **only** with:
-1. Verified outside terminal (kernel peer UID + PID process-tree check proving no agent ancestor + `0600` operator secret token), OR
-2. Short-lived (~15s), single-use pass minted by a verified human-input hook bound to `(conversation_id, action, canonical_args_hash)`, OR
-3. Out-of-band confirmation (`CallyardNotifier.app` button or `callyard confirm <id>` in an outside terminal) where a harness cannot prove human authorship inside hooks.
+### 3.1 Operator Sovereignty (Positive Proof Only)
+Every mutating operator action (`joinas`/`iam`, `leave`/`cya`, `rename`, `describe`, `subscribe`/`on`, `unsubscribe`/`off`, `prepare-restart`/`brb`, `brb --cancel`, `pause`, `resume`, `purge`, `mute`, `dnd`, `quiet-hours`, urgent ACLs) is accepted **only** with one of:
+1. **Positive proof of an operator terminal** (exact design verified against `setsid`/double-fork `ppid 1`, `launchctl`, `tmux send-keys`, and `cmux` terminal send in `M1-04` → `ADR-0006`; a negative "no agent ancestor" check alone is explicitly rejected because detached processes reparent to PID 1), OR
+2. **Short-lived (~15s), single-use pass** minted by a verified human-input hook bound to `(conversation_id, action, canonical_args_hash)`, OR
+3. **Out-of-band confirmation** (`CallyardNotifier.app` button or `callyard confirm <id>` from a positively verified operator surface) where a harness cannot prove human authorship inside hooks or where agents can inject into terminals.
 
 ### 3.2 Crash-Safe Delivery (Commit-Before-I/O)
 Delivery statuses: `stored`, `held_paused`, `held_dnd`, `claimed`, `attempting`, `accepted`, `replied`, `expired`, `unknown`, `failed_retryable`, `dropped`.
@@ -46,13 +46,14 @@ Delivery statuses: `stored`, `held_paused`, `held_dnd`, `claimed`, `attempting`,
 - On broker startup, rows left in `attempting` transition to `unknown` (unless native evidence proves non-submission).
 - `unknown` is **never** automatically resent. `stored` rows drain in order once the recipient's live attachment is ready.
 
-### 3.3 Token Economy & Prompt-Cache Preservation
+### 3.3 Token Economy, Anti-Forgery Framing & Prompt-Cache Preservation
 - Unjoined sessions pay only a tiny static slash-command stub (zero MCP tools, zero system-prompt injection).
-- Compact wire rendering:
+- Compact wire rendering (display retains `#`; CLI commands take bare IDs per `ADR-0003`, accepting quoted `"#id"` too):
   - Peer mail: `callyard @sender #k7q type 2: <body>` (preview + `callyard show k7q` if body exceeds 2 KiB)
-  - Event: `callyard event join @spelunker #e4f: <desc>`
+  - Event: `callyard event join @spelunker #e4f: <desc>` (always flattened to a single line)
   - Operator notice: `callyard operator #r2m type 5: <body>`
-- Message types: `1` FYI, `2` request, `3` reply, `4` alert, `5` operator, `6` event.
+- **Anti-header-forgery:** All bodies normalize `\r\n`, `\r`, `U+0085`, `U+2028`, and `U+2029` to `\n`, strip Unicode bidi controls and C0/C1 controls, strip complete CSI/OSC sequences without dropping text after unterminated escapes, and prefix every continuation line with `"  | "` so no body line can start at column 0 with `callyard `.
+- Message types: `1` FYI, `2` request, `3` reply, `4` alert, `5` operator, `6` event. `callyard send --type` is restricted strictly to `1..=3`.
 - Standing instruction (`callyard --doc type:<N>`) is appended at conversation tail only, restored by hooks after compaction/reset, never mutating prompt prefix or tools.
 
 ### 3.4 Planned Restart (`brb`) & Cause Analysis

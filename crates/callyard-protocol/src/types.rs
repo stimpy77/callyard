@@ -48,13 +48,35 @@ pub enum MessageType {
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
-#[error("invalid message type `{0}` (expected 1..=6)")]
-pub struct InvalidMessageType(pub u8);
+pub enum InvalidMessageType {
+    #[error("invalid message type `{0}` (expected 1..=6)")]
+    OutOfRange(u8),
+    #[error("message type `{0}` cannot be sent via `callyard send` (allowed: 1..=3)")]
+    NotSendable(u8),
+}
 
 impl MessageType {
     /// Numeric type code (`1`..=`6`).
     pub const fn as_u8(self) -> u8 {
         self as u8
+    }
+
+    /// Returns `true` if agents may specify this type on `callyard send --type` (`1..=3`).
+    ///
+    /// Types `4` (alert), `5` (operator), and `6` (event) are broker-originated or
+    /// dedicated commands (`callyard alert`, `callyard brb`) and cannot be forged via `send`.
+    pub const fn is_sendable(self) -> bool {
+        matches!(self, Self::Fyi | Self::Request | Self::Reply)
+    }
+
+    /// Parses a message type allowed for `callyard send --type` (`1..=3`).
+    pub fn try_sendable(value: u8) -> Result<Self, InvalidMessageType> {
+        let ty = Self::try_from(value)?;
+        if ty.is_sendable() {
+            Ok(ty)
+        } else {
+            Err(InvalidMessageType::NotSendable(value))
+        }
     }
 
     /// Short human-readable label.
@@ -93,7 +115,7 @@ impl TryFrom<u8> for MessageType {
             4 => Ok(Self::Alert),
             5 => Ok(Self::Operator),
             6 => Ok(Self::Event),
-            other => Err(InvalidMessageType(other)),
+            other => Err(InvalidMessageType::OutOfRange(other)),
         }
     }
 }
@@ -144,8 +166,37 @@ mod tests {
             assert_eq!(ty.as_u8(), code);
             assert_eq!(ty.to_string(), format!("type {code}"));
         }
-        assert_eq!(MessageType::try_from(0), Err(InvalidMessageType(0)));
-        assert_eq!(MessageType::try_from(7), Err(InvalidMessageType(7)));
+        assert_eq!(
+            MessageType::try_from(0),
+            Err(InvalidMessageType::OutOfRange(0))
+        );
+        assert_eq!(
+            MessageType::try_from(7),
+            Err(InvalidMessageType::OutOfRange(7))
+        );
+    }
+
+    #[test]
+    fn sendable_message_types_limited_to_1_through_3() {
+        assert_eq!(MessageType::try_sendable(1), Ok(MessageType::Fyi));
+        assert_eq!(MessageType::try_sendable(2), Ok(MessageType::Request));
+        assert_eq!(MessageType::try_sendable(3), Ok(MessageType::Reply));
+        assert_eq!(
+            MessageType::try_sendable(0),
+            Err(InvalidMessageType::OutOfRange(0))
+        );
+        assert_eq!(
+            MessageType::try_sendable(4),
+            Err(InvalidMessageType::NotSendable(4))
+        );
+        assert_eq!(
+            MessageType::try_sendable(5),
+            Err(InvalidMessageType::NotSendable(5))
+        );
+        assert_eq!(
+            MessageType::try_sendable(6),
+            Err(InvalidMessageType::NotSendable(6))
+        );
     }
 
     #[test]

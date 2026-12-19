@@ -1,10 +1,13 @@
-//! Member name validation, recipient parsing, and wildcard search matching.
+//! Member name validation, short-ID normalization, recipient parsing, and wildcard search matching.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Maximum length of a Callyard member or machine name slug.
 pub const MAX_NAME_LEN: usize = 32;
+
+/// Maximum length of a short message, event, or `brb` run ID (without display `#`).
+pub const MAX_SHORT_ID_LEN: usize = 16;
 
 /// Reserved broadcast target that can never be registered as a member name.
 pub const RESERVED_BROADCAST_NAME: &str = "all";
@@ -23,6 +26,24 @@ pub enum NameError {
     InvalidSyntax(String),
     #[error("invalid recipient token `{0}`: expected `@name`, `@name@machine`, or `@all`")]
     InvalidRecipient(String),
+    #[error("invalid short ID `{0}`: expected bare ID like `k7q` (or quoted `#k7q`)")]
+    InvalidShortId(String),
+}
+
+/// Normalizes a CLI/wire short ID, accepting both bare `k7q` (preferred per `ADR-0003`)
+/// and quoted `#k7q` (for ergonomics when copied from displayed headers).
+pub fn parse_short_id(raw: &str) -> Result<String, NameError> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if stripped.len() < 2
+        || stripped.len() > MAX_SHORT_ID_LEN
+        || !stripped
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(NameError::InvalidShortId(raw.to_string()));
+    }
+    Ok(stripped.to_ascii_lowercase())
 }
 
 /// Validates a member name slug (`[a-z0-9][a-z0-9_-]{0,31}` and not `all`).
@@ -143,6 +164,19 @@ pub fn wildcard_matches(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_id_accepts_bare_and_optional_single_hash() {
+        assert_eq!(parse_short_id("k7q"), Ok("k7q".to_string()));
+        assert_eq!(parse_short_id("#k7q"), Ok("k7q".to_string()));
+        assert_eq!(parse_short_id("#K7Q"), Ok("k7q".to_string()));
+        assert_eq!(parse_short_id("r2m"), Ok("r2m".to_string()));
+        assert!(parse_short_id("##k7q").is_err());
+        assert!(parse_short_id("#").is_err());
+        assert!(parse_short_id("").is_err());
+        assert!(parse_short_id("k").is_err());
+        assert!(parse_short_id("k7q bad").is_err());
+    }
 
     #[test]
     fn member_name_validation_rules() {

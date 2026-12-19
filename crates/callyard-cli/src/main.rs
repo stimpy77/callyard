@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use callyard_protocol::{list_doc_topics, render_doc};
+use callyard_protocol::{list_doc_topics, parse_short_id, render_doc};
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -50,19 +50,31 @@ enum Command {
     Find { term: String },
     /// Send a message to one or more `@members` or `@all` (Milestone M2).
     Send {
-        #[arg(long = "type", default_value_t = 1)]
+        /// Message type: 1 (FYI), 2 (request), or 3 (reply). Types 4-6 are broker-only.
+        #[arg(
+            long = "type",
+            default_value_t = 1,
+            value_parser = clap::value_parser!(u8).range(1..=3)
+        )]
         msg_type: u8,
         #[arg(required = true)]
         args: Vec<String>,
     },
-    /// Reply to a message or event by `#id` (Milestone M2).
+    /// Reply to a message, event, or `brb` notice by bare ID (e.g. `k7q`; quoted `"#k7q"` also accepted) (Milestone M2).
     Reply {
+        #[arg(value_parser = parse_short_id)]
         id: String,
+        /// Optional resume note (used with `callyard reply <id> ready --note "..."`).
+        #[arg(long)]
+        note: Option<String>,
         #[arg(required = true)]
         args: Vec<String>,
     },
-    /// Show the full body of a truncated message by ID (Milestone M2).
-    Show { id: String },
+    /// Show the full body of a truncated message by bare ID (e.g. `k7q`; quoted `"#k7q"` also accepted) (Milestone M2).
+    Show {
+        #[arg(value_parser = parse_short_id)]
+        id: String,
+    },
     /// Show waiting inbox messages for the current session (Milestone M2).
     Inbox,
     /// Subscribe a member to registry events (e.g. `join`) (Milestone M2).
@@ -215,6 +227,21 @@ mod tests {
             &["callyard", "who"],
             &["callyard", "ls"],
             &["callyard", "whois", "sec*"],
+            &["callyard", "send", "--type", "1", "@agent1", "fyi"],
+            &["callyard", "send", "--type", "2", "@agent1", "please check"],
+            &["callyard", "send", "--type", "3", "@agent1", "reply body"],
+            &["callyard", "reply", "k7q", "looks good"],
+            &["callyard", "reply", "#k7q", "quoted hash works too"],
+            &[
+                "callyard",
+                "reply",
+                "r2m",
+                "ready",
+                "--note",
+                "stopped dev server; restart with cargo run",
+            ],
+            &["callyard", "show", "k7q"],
+            &["callyard", "show", "#k7q"],
             &["callyard", "on", "join", "--for", "@coordinator"],
             &["callyard", "off", "join"],
             &["callyard", "brb", "OS update", "--then", "sudo reboot"],
@@ -226,6 +253,32 @@ mod tests {
 
         for args in cases {
             Cli::try_parse_from(*args).unwrap_or_else(|e| panic!("failed to parse {args:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn reply_parses_note_and_normalizes_short_id() {
+        let cli =
+            Cli::try_parse_from(["callyard", "reply", "#R2M", "ready", "--note", "saved work"])
+                .expect("parse reply with --note");
+        match cli.command {
+            Some(Command::Reply { id, note, args }) => {
+                assert_eq!(id, "r2m");
+                assert_eq!(note.as_deref(), Some("saved work"));
+                assert_eq!(args, vec!["ready"]);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn send_rejects_broker_only_and_out_of_range_message_types() {
+        for forbidden in ["0", "4", "5", "6", "99"] {
+            let err = Cli::try_parse_from(["callyard", "send", "--type", forbidden, "@a", "hi"]);
+            assert!(
+                err.is_err(),
+                "expected `callyard send --type {forbidden}` to be rejected"
+            );
         }
     }
 

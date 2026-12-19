@@ -6,13 +6,13 @@
 - **Target Tag:** `milestone/m4`
 
 ## Scope IN
-- **`adapters/swift-notifier/` (`CallyardNotifier.app`):** Minimal Swift macOS helper using `UNUserNotificationCenter` (applying `ADR-0008` findings from `M1`):
+- **`adapters/swift-notifier/` (`CallyardNotifier.app`):** Minimal Swift macOS helper using `UNUserNotificationCenter` (applying `ADR-0009` findings from `M1`):
   - Normal (`active`) and urgent (`timeSensitive`) notifications with distinct sound (`Sosumi` default).
   - Action buttons supporting out-of-band operator confirmations (`callyard confirm`).
   - Click handler calling back into `callyard` to focus the alerting session (or show its resume command if offline/gone).
 - **`callyard-notify`:**
   - `callyard alert [--urgent] "<message>"` (no `@human` member; alerts are notifications, never agent messages).
-  - Routing policy: normal alerts use capable host (`cmux 2`) → Swift notifier → plain OS fallback; urgent alerts use Swift notifier (or paired audio + banner per `ADR-0008`).
+  - Routing policy: normal alerts use capable host (`cmux 2`) → Swift notifier → plain OS fallback; urgent alerts use Swift notifier (or paired audio + banner per `ADR-0009`).
   - Click verification: re-check live attachment via active `TerminalHost` before focusing; if unavailable, show/copy exact resume command.
   - Controls: `callyard mute`, per-member urgent allowlist, 10s per-conversation coalescing, global urgent rate cap (3/min), **human quiet hours** (`callyard quiet-hours`), alerts bypass `pause`.
 - **Per-Member Do Not Disturb (`ADR-0001`):**

@@ -1,4 +1,4 @@
-//! Core protocol types, name validation, message formatting, and embedded `--doc` catalog.
+//! Core protocol types, name/ID validation, message formatting, and embedded `--doc` catalog.
 //!
 //! This crate intentionally has no OS-UI or runtime I/O dependencies so it can be
 //! shared cleanly across the daemon, CLI, hooks, and tests.
@@ -10,13 +10,14 @@ pub mod types;
 
 pub use docs::{DocTopic, list_doc_topics, render_doc};
 pub use format::{
-    DEFAULT_INLINE_BODY_LIMIT, format_incoming_message, format_join_event, format_operator_notice,
-    sanitize_inline_text, truncate_body_preview,
+    CONTINUATION_PREFIX, DEFAULT_INLINE_BODY_LIMIT, format_incoming_message, format_join_event,
+    format_operator_notice, indent_continuation_lines, sanitize_inline_text, truncate_body_preview,
 };
 pub use name::{
-    NameError, RecipientTarget, parse_recipient_token, validate_member_name, wildcard_matches,
+    NameError, RecipientTarget, parse_recipient_token, parse_short_id, validate_member_name,
+    wildcard_matches,
 };
 pub use types::{
-    AttachmentGen, ConversationId, DeliveryStatus, MachineId, MembershipEpoch, MessageType,
-    PROTOCOL_VERSION,
+    AttachmentGen, ConversationId, DeliveryStatus, InvalidMessageType, MachineId, MembershipEpoch,
+    MessageType, PROTOCOL_VERSION,
 };

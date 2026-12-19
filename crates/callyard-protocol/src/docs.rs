@@ -112,4 +112,20 @@ mod tests {
         );
         assert!(render_doc(Some("unknown-topic")).is_none());
     }
+
+    #[test]
+    fn embedded_docs_never_show_unquoted_hash_in_cli_commands() {
+        for topic in list_doc_topics() {
+            assert!(
+                !topic.body.contains("callyard reply #"),
+                "topic `{}` contains unquoted `#` in `callyard reply` command",
+                topic.key
+            );
+            assert!(
+                !topic.body.contains("callyard show #"),
+                "topic `{}` contains unquoted `#` in `callyard show` command",
+                topic.key
+            );
+        }
+    }
 }

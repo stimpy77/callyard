@@ -6,18 +6,18 @@
 - **Target Tag:** `milestone/m5`
 
 ## Scope IN
-Extend `callyard-harnesses` and build thin harness-native plugins/extensions for the remaining four harnesses (guided by `M1` ADRs `0004`–`0007`):
+Extend `callyard-harnesses` and build thin harness-native plugins/extensions for the remaining four harnesses (guided by `M1` ADRs `0005`–`0008`):
 - **`adapters/agy-plugin/` (`agy 1.6.x`):**
   - `hooks.json` (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`).
   - `skills/callyard/SKILL.md` exposing `/callyard`, paired with deterministic zero-token `PreInvocation` `terminate` interception when arguments are provided (letting the skill run only when name/description are omitted for suggestion).
-  - `sidecars/callyard-bridge/sidecar.json` pushing live mail via `agentapi send-message` (never `--as-user`) and/or `agy server` per `ADR-0004`; honest `PreInvocation` `injectSteps` fallback clearly marked as from Callyard + sender if live push cannot deliver safely, keeping mail in inbox otherwise.
+  - `sidecars/callyard-bridge/sidecar.json` pushing live mail via `agentapi send-message` (never `--as-user`) and/or `agy server` per `ADR-0005`; honest `PreInvocation` `injectSteps` fallback clearly marked as from Callyard + sender if live push cannot deliver safely, keeping mail in inbox otherwise.
   - Subagent rejection (`conversationId == rootConversationId`), `toolCall.id` (`ANTIGRAVITY_SOURCE_METADATA`) tracking correlation, `PreInvocation` guidance restoration (since `agy` has no `PostCompact`), and no `/clear` reclaim offer.
 - **`adapters/pi-extension/` (`pi 1.10.x`):**
-  - Thin TypeScript extension subscribing to daemon UDS, injecting visible messages, verifying interactive root session (`ctx.mode === "tui"` + root ownership), exposing `/clear` predecessor via `previousSessionFile` (`ADR-0007`), hook tracking, and guidance restoration.
+  - Thin TypeScript extension subscribing to daemon UDS, injecting visible messages, verifying interactive root session (`ctx.mode === "tui"` + root ownership), exposing `/clear` predecessor via `previousSessionFile` (`ADR-0008`), hook tracking, and guidance restoration.
 - **`adapters/omp-extension/` (`omp 19.8.x`):**
-  - Thin TypeScript extension subscribing to daemon UDS, delivering visible agent-attributed messages, excluding worker/subagent views, `/clear` lineage per `ADR-0007`, hook tracking, and guidance restoration.
+  - Thin TypeScript extension subscribing to daemon UDS, delivering visible agent-attributed messages, excluding worker/subagent views, `/clear` lineage per `ADR-0008`, hook tracking, and guidance restoration.
 - **`adapters/opencode-plugin/` (`opencode 2.6.x`):**
-  - Thin TypeScript plugin subscribing to daemon UDS, delivering visible queued messages via current OpenCode server/session API, excluding child sessions with `parentID`, distinguishing forks, `/clear` lineage per `ADR-0007`, and hook tracking.
+  - Thin TypeScript plugin subscribing to daemon UDS, delivering visible queued messages via current OpenCode server/session API, excluding child sessions with `parentID`, distinguishing forks, `/clear` lineage per `ADR-0008`, and hook tracking.
 
 ## Scope OUT (Deferred)
 - Unified installer/uninstaller, `launchd` plist, automatic self-check, `doctor`, OTel (`M6`)
