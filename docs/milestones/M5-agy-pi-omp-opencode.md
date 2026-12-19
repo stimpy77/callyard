@@ -38,18 +38,18 @@ Extend `callyard-harnesses` and build thin harness-native plugins/extensions for
 - [ ] `M5-02`: Implement `pi` adapter + `adapters/pi-extension/` (including `previousSessionFile` `/clear` reclaim).
 - [ ] `M5-03`: Implement `omp` adapter + `adapters/omp-extension/`.
 - [ ] `M5-04`: Implement `opencode` adapter + `adapters/opencode-plugin/`.
-- [ ] `M5-05`: Add TypeScript type-check/unit tests for all three TS extensions and Rust hook-parsing tests for all 6 harnesses.
-- [ ] `M5-06`: Run the full 6-harness live qualification matrix (`claude`, `codex`, `agy`, `pi`, `omp`, `opencode`) covering delivery, `brb` + resume notes, restart recovery, `pause`, alerts/click-to-focus, two-window fence, ACLs, subagent rejection, hook correlation, guidance restoration, `/clear`, and daemon-down 150 ms fail-open (using disposable profiles & backups).
-- [ ] `M5-07`: Save redacted evidence + capability table to `docs/evidence/M5/`, pass `./scripts/verify-milestone.sh m5`, update `docs/STATUS.md`, fill Review Packet, commit, tag `milestone/m5`, pause for review.
+- [ ] `M5-05`: Add TypeScript type-check (`tsc --noEmit`) and `bun test` suites for all three TS extensions + compiled Rust `.rs` adapter & hook-parsing integration tests for all 6 harnesses (including positive & negative permission cases per mode).
+- [ ] `M5-06`: Run the full 6-harness live qualification matrix (`claude`, `codex`, `agy`, `pi`, `omp`, `opencode`) covering delivery, `brb` + resume notes, restart recovery, `pause`, alerts/click-to-focus, two-window fence, ACLs, subagent rejection, hook correlation, guidance restoration, `/clear`, and daemon-down 150 ms fail-open (using disposable profiles & backups), and record structured verdict `docs/evidence/M5/live-results.json`.
+- [ ] `M5-07`: Save redacted evidence + capability table, pass `./scripts/verify-milestone.sh m5`, update `docs/STATUS.md`, fill Review Packet, commit, tag `milestone/m5`, pause for review.
 
 ## Hard Exit Gate
 ```sh
 ./scripts/verify-milestone.sh m5
 ```
 Must pass:
-1. All `m4` checks + Rust, Swift, and TypeScript (`bun test`) checks across all 3 TS adapters.
-2. `agy`, `pi`, `omp`, `opencode` modules exist in `crates/callyard-harnesses/src/` and `adapters/`.
-3. Redacted 6-harness matrix evidence (covering all 7 live categories above) exists in `docs/evidence/M5/`.
+1. All `m4` checks + Rust, Swift, TypeScript `tsc --noEmit`, and `bun test` checks across all 3 TS adapters (0 ignored tests).
+2. Compiled `.rs` `agy`, `pi`, `omp`, and `opencode` modules exist in `crates/callyard-harnesses/src/` and are exercised by tests; plugin/extension assets exist under `adapters/`.
+3. Valid structured `docs/evidence/M5/live-results.json` with redacted 6-harness matrix evidence under `docs/evidence/M5/`.
 
 ## Review Packet
 *(Populated upon completion before tagging `milestone/m5`.)*

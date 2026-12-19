@@ -33,5 +33,5 @@ Agents and operators typing or running commands from memory or `--doc` examples 
 
 ## Consequences
 
-- `callyard-protocol` provides `parse_short_id` accepting both `k7q` and `#k7q`, and unit tests fail if any embedded `--doc` file contains `callyard reply #` or `callyard show #`.
-- `M1` ADRs shift cleanly to `ADR-0004`..`ADR-0009`.
+- `callyard-protocol` provides `parse_short_id` (requiring an ASCII alphanumeric first char, accepting both `k7q` and `#k7q`), and unit tests fail if any embedded `--doc` file contains `callyard reply #` or `callyard show #`.
+- `ADR-0004` holds the M0.2/M0.3 broker contracts, and `M1a`/`M1b` empirical ADRs occupy `ADR-0005`..`ADR-0011`.

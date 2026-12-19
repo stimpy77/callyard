@@ -1,9 +1,9 @@
-//! Core domain types, guardrail modes, and delivery state transitions for Callyard.
+//! Core domain types, guardrail modes, numeric wire types, and delivery state transitions.
 
 use std::fmt;
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
 
 /// Current Callyard wire protocol version.
@@ -42,7 +42,7 @@ pub enum GuardrailMode {
     Standard,
     /// Keeps agent-vs-operator separation while skipping extra OOB popups on operator terminals.
     Relaxed,
-    /// Explicit opt-in low-caution local mode (`--dangerously-skip-guardrails`).
+    /// Explicit opt-in bounded local YOLO mode (`--dangerously-skip-guardrails`).
     Yolo,
 }
 
@@ -89,8 +89,10 @@ impl FromStr for GuardrailMode {
     }
 }
 
-/// Callyard message types (1..=6) per `docs/SPEC.md`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Callyard message types (`1..=6`) per `docs/SPEC.md`.
+///
+/// Serializes and deserializes on the wire as its integer code (`1`..=`6`), never as a word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum MessageType {
     /// Type 1: informational FYI (no auto-acknowledgement).
@@ -164,6 +166,40 @@ impl MessageType {
     }
 }
 
+impl Serialize for MessageType {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(self.as_u8())
+    }
+}
+
+impl<'de> Deserialize<'de> for MessageType {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MessageTypeVisitor;
+
+        impl de::Visitor<'_> for MessageTypeVisitor {
+            type Value = MessageType;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an integer message type code in 1..=6")
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                let code = u8::try_from(value)
+                    .map_err(|_| E::custom(format!("message type `{value}` out of range 1..=6")))?;
+                MessageType::try_from(code).map_err(E::custom)
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                let code = u8::try_from(value)
+                    .map_err(|_| E::custom(format!("message type `{value}` out of range 1..=6")))?;
+                MessageType::try_from(code).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_u8(MessageTypeVisitor)
+    }
+}
+
 impl TryFrom<u8> for MessageType {
     type Error = InvalidMessageType;
 
@@ -186,18 +222,49 @@ impl fmt::Display for MessageType {
     }
 }
 
-/// Honest per-recipient delivery lifecycle status (`ADR-0004`).
+/// Independent hold flags tracked orthogonally to [`DeliveryStatus`] (`ADR-0004`).
 ///
+/// Storing holds as separate flags (rather than duplicating them as status variants)
+/// guarantees clearing `pause` can never release `dnd`-held mail or transiently expose
+/// a held delivery as claimable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct HoldFlags {
+    pub paused: bool,
+    pub dnd: bool,
+}
+
+impl HoldFlags {
+    /// Returns `true` if any hold currently prevents delivery dispatch.
+    pub const fn is_held(self) -> bool {
+        self.paused || self.dnd
+    }
+
+    /// Returns `true` if `callyard resume --drop-held` should drop a `Stored` delivery
+    /// with these flags. By default only `paused`-held deliveries without `dnd` are dropped
+    /// unless `include_dnd` is explicitly set.
+    pub const fn should_drop_on_resume(self, include_dnd: bool) -> bool {
+        if include_dnd {
+            self.paused || self.dnd
+        } else {
+            self.paused && !self.dnd
+        }
+    }
+}
+
+/// Honest per-recipient transport delivery lifecycle status (`ADR-0004`).
+///
+/// - Holds (`pause` and `dnd`) are tracked independently via [`HoldFlags`] so display state
+///   is derived cleanly without duplicate state machines.
 /// - `Unknown` is never automatically retried after a crash across an external I/O boundary.
 /// - `Claimed` crashes safely recover back to `Stored` (no native I/O occurred).
-/// - Both `Accepted` and `Unknown` may advance to `Replied` when a correlated reply arrives,
-///   and `Replied` is terminal so a late worker callback can never erase reply evidence.
+/// - `Stored → Replied` supports inbox-only retrieval handoffs.
+/// - `Unknown → Accepted` is permitted ONLY on an authenticated, attempt-bound native
+///   observation (preserving the original uncertain attempt record alongside the observation).
+/// - `Replied`, `Expired`, and `Dropped` are terminal so late callbacks never erase evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryStatus {
     Stored,
-    HeldPaused,
-    HeldDnd,
     Claimed,
     Attempting,
     Accepted,
@@ -217,37 +284,59 @@ impl DeliveryStatus {
         )
     }
 
+    /// Returns `true` if a worker may claim this delivery given its [`HoldFlags`].
+    pub const fn is_claimable(self, holds: HoldFlags) -> bool {
+        matches!(self, Self::Stored) && !holds.is_held()
+    }
+
+    /// Derives the human-readable status label combining transport state and [`HoldFlags`].
+    ///
+    /// Never renders `Accepted` as "seen" or "read".
+    pub const fn display_label(self, holds: HoldFlags) -> &'static str {
+        if matches!(self, Self::Stored) {
+            return match (holds.paused, holds.dnd) {
+                (true, true) => "held (paused+dnd)",
+                (true, false) => "held (paused)",
+                (false, true) => "held (dnd)",
+                (false, false) => "stored",
+            };
+        }
+        match self {
+            Self::Stored => "stored",
+            Self::Claimed => "claimed",
+            Self::Attempting => "attempting",
+            Self::Accepted => "accepted",
+            Self::Replied => "replied",
+            Self::Expired => "expired",
+            Self::Unknown => "unknown",
+            Self::FailedRetryable => "failed_retryable",
+            Self::Dropped => "dropped",
+        }
+    }
+
     /// Returns `true` if transitioning from `self` to `next` is legal under `ADR-0004`.
     pub const fn can_transition_to(self, next: Self) -> bool {
         match self {
+            // `Stored -> Replied` supports inbox-only retrieval handoff (`SPEC.md` L48-L50).
             Self::Stored => matches!(
                 next,
-                Self::HeldPaused | Self::HeldDnd | Self::Claimed | Self::Expired | Self::Dropped
+                Self::Claimed | Self::Replied | Self::Expired | Self::Dropped
             ),
-            Self::HeldPaused | Self::HeldDnd => {
-                matches!(next, Self::Stored | Self::Expired | Self::Dropped)
-            }
             // Safe crash recovery before native I/O returns `Claimed` to `Stored`.
             Self::Claimed => matches!(
                 next,
-                Self::Attempting
-                    | Self::Stored
-                    | Self::HeldPaused
-                    | Self::HeldDnd
-                    | Self::Expired
-                    | Self::Dropped
+                Self::Attempting | Self::Stored | Self::Expired | Self::Dropped
             ),
             // Correlated reply can arrive before the worker finishes committing its callback.
             Self::Attempting => matches!(
                 next,
                 Self::Accepted | Self::FailedRetryable | Self::Unknown | Self::Replied
             ),
-            Self::FailedRetryable => matches!(
-                next,
-                Self::Stored | Self::HeldPaused | Self::HeldDnd | Self::Expired | Self::Dropped
-            ),
-            // Correlated reply proves arrival even when submission outcome was `Unknown`.
-            Self::Accepted | Self::Unknown => matches!(next, Self::Replied),
+            Self::FailedRetryable => matches!(next, Self::Stored | Self::Expired | Self::Dropped),
+            Self::Accepted => matches!(next, Self::Replied),
+            // `Unknown -> Accepted` requires an authenticated, attempt-bound native observation
+            // preserving the original uncertain attempt; `Unknown -> Replied` records a reply.
+            Self::Unknown => matches!(next, Self::Accepted | Self::Replied),
             // Terminal states: late callbacks must never overwrite `Replied`, `Expired`, or `Dropped`.
             Self::Replied | Self::Expired | Self::Dropped => false,
         }
@@ -277,11 +366,16 @@ mod tests {
     }
 
     #[test]
-    fn message_type_round_trip() {
+    fn message_type_round_trip_and_numeric_json() {
         for code in 1..=6u8 {
             let ty = MessageType::try_from(code).expect("valid message type");
             assert_eq!(ty.as_u8(), code);
             assert_eq!(ty.to_string(), format!("type {code}"));
+
+            let wire = serde_json::to_string(&ty).expect("serialize numeric");
+            assert_eq!(wire, code.to_string());
+            let decoded: MessageType = serde_json::from_str(&wire).expect("deserialize numeric");
+            assert_eq!(decoded, ty);
         }
         assert_eq!(
             MessageType::try_from(0),
@@ -291,6 +385,10 @@ mod tests {
             MessageType::try_from(7),
             Err(InvalidMessageType::OutOfRange(7))
         );
+        assert!(serde_json::from_str::<MessageType>("\"Request\"").is_err());
+        assert!(serde_json::from_str::<MessageType>("0").is_err());
+        assert!(serde_json::from_str::<MessageType>("7").is_err());
+        assert!(serde_json::from_str::<MessageType>("-1").is_err());
     }
 
     #[test]
@@ -317,16 +415,18 @@ mod tests {
     }
 
     #[test]
-    fn delivery_state_transitions_enforce_adr_0004_invariants() {
+    fn delivery_state_transitions_and_orthogonal_holds() {
         assert!(DeliveryStatus::Unknown.is_no_auto_retry());
         assert!(DeliveryStatus::Accepted.is_no_auto_retry());
         assert!(!DeliveryStatus::Stored.is_no_auto_retry());
         assert!(!DeliveryStatus::FailedRetryable.is_no_auto_retry());
 
-        // Crash recovery & reply preservation
+        // Crash recovery, inbox-only reply, attempt-bound observation & reply preservation
+        assert!(DeliveryStatus::Stored.can_transition_to(DeliveryStatus::Replied));
         assert!(DeliveryStatus::Claimed.can_transition_to(DeliveryStatus::Stored));
         assert!(DeliveryStatus::Attempting.can_transition_to(DeliveryStatus::Unknown));
         assert!(DeliveryStatus::Attempting.can_transition_to(DeliveryStatus::Replied));
+        assert!(DeliveryStatus::Unknown.can_transition_to(DeliveryStatus::Accepted));
         assert!(DeliveryStatus::Unknown.can_transition_to(DeliveryStatus::Replied));
         assert!(DeliveryStatus::Accepted.can_transition_to(DeliveryStatus::Replied));
 
@@ -335,14 +435,57 @@ mod tests {
         assert!(!DeliveryStatus::Unknown.can_transition_to(DeliveryStatus::Claimed));
         assert!(!DeliveryStatus::Unknown.can_transition_to(DeliveryStatus::Attempting));
 
-        // Replied is terminal: late callbacks cannot erase reply evidence
+        // Terminal states cannot be overwritten by late callbacks
         assert!(!DeliveryStatus::Replied.can_transition_to(DeliveryStatus::Unknown));
         assert!(!DeliveryStatus::Replied.can_transition_to(DeliveryStatus::Accepted));
 
-        // DND transitions explicitly covered
-        assert!(DeliveryStatus::Stored.can_transition_to(DeliveryStatus::HeldDnd));
-        assert!(DeliveryStatus::HeldDnd.can_transition_to(DeliveryStatus::Expired));
-        assert!(DeliveryStatus::HeldDnd.can_transition_to(DeliveryStatus::Stored));
+        // Orthogonal 4-way pause/dnd hold matrix
+        let none = HoldFlags {
+            paused: false,
+            dnd: false,
+        };
+        let paused_only = HoldFlags {
+            paused: true,
+            dnd: false,
+        };
+        let dnd_only = HoldFlags {
+            paused: false,
+            dnd: true,
+        };
+        let both = HoldFlags {
+            paused: true,
+            dnd: true,
+        };
+
+        assert!(DeliveryStatus::Stored.is_claimable(none));
+        assert!(!DeliveryStatus::Stored.is_claimable(paused_only));
+        assert!(!DeliveryStatus::Stored.is_claimable(dnd_only));
+        assert!(!DeliveryStatus::Stored.is_claimable(both));
+
+        assert_eq!(DeliveryStatus::Stored.display_label(none), "stored");
+        assert_eq!(
+            DeliveryStatus::Stored.display_label(paused_only),
+            "held (paused)"
+        );
+        assert_eq!(DeliveryStatus::Stored.display_label(dnd_only), "held (dnd)");
+        assert_eq!(
+            DeliveryStatus::Stored.display_label(both),
+            "held (paused+dnd)"
+        );
+
+        // Clearing pause while DND is active leaves delivery held, never claimable
+        let after_resume = HoldFlags {
+            paused: false,
+            ..both
+        };
+        assert!(!DeliveryStatus::Stored.is_claimable(after_resume));
+
+        // resume --drop-held vs --drop-held --include-dnd
+        assert!(paused_only.should_drop_on_resume(false));
+        assert!(!dnd_only.should_drop_on_resume(false));
+        assert!(!both.should_drop_on_resume(false));
+        assert!(both.should_drop_on_resume(true));
+        assert!(dnd_only.should_drop_on_resume(true));
     }
 
     #[test]

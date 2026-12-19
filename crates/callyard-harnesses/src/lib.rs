@@ -1,6 +1,6 @@
 //! Harness adapters and hook handlers (`claude`, `codex`, `agy`, `pi`, `omp`, `opencode`).
 //!
-//! `claude` and `codex` land in Milestone M2; `agy`, `pi`, `omp`, and `opencode` land in M5.
+//! `claude` and `codex` land in Milestone M2a/M2b; `agy`, `pi`, `omp`, and `opencode` land in M5.
 
 /// Supported top-level coding agent harnesses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

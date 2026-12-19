@@ -10,14 +10,15 @@ pub mod types;
 
 pub use docs::{DocTopic, list_doc_topics, render_doc};
 pub use format::{
-    CONTINUATION_PREFIX, DEFAULT_INLINE_BODY_LIMIT, format_incoming_message, format_join_event,
-    format_operator_notice, indent_continuation_lines, sanitize_inline_text, truncate_body_preview,
+    CONTINUATION_PREFIX, DEFAULT_INLINE_BODY_LIMIT, MAX_INLINE_RECIPIENTS, MAX_JOIN_DESC_BYTES,
+    format_agent_brb_notice, format_incoming_message, format_join_event, format_operator_notice,
+    indent_continuation_lines, sanitize_inline_text, truncate_body_preview,
 };
 pub use name::{
     NameError, RecipientTarget, parse_recipient_token, parse_short_id, validate_member_name,
     wildcard_matches,
 };
 pub use types::{
-    AttachmentGen, ConversationId, DeliveryStatus, GuardrailMode, InvalidGuardrailMode,
+    AttachmentGen, ConversationId, DeliveryStatus, GuardrailMode, HoldFlags, InvalidGuardrailMode,
     InvalidMessageType, MachineId, MembershipEpoch, MessageType, PROTOCOL_VERSION,
 };

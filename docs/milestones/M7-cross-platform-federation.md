@@ -23,9 +23,9 @@ Delivered as four independently reviewable, separately tagged sub-milestones:
 
 ### M7b — LAN Encrypted Paired Bridge (`milestone/m7b`)
 - `callyard-bridge` LAN transport: mutually authenticated encrypted connections with pinned Ed25519 node keys, explicit pairing, revocation (including revoking queued outbound/inbound work), and per-machine ACLs.
-- Remote addressing `@name@machine` integrated cleanly into `list`, `find`, `send`, and `reply`, preserving origin-to-destination deduplication by `(origin_machine_id, msg_id)`.
+- Remote addressing `@name@machine` integrated cleanly into `list`, `find`, `send`, and `reply`, preserving **recipient-level deduplication** (or atomic frozen remote recipient-set deduplication) keyed by `(origin_machine_id, msg_id, recipient_conv_id, recipient_epoch)` so a partial transfer followed by a retry delivers exactly one copy to each of two recipients on the same remote machine (`Codex M5–M7`).
 - Remote enrollment and cross-machine broadcasts disabled by default.
-- Tests explicitly cover duplicate receipt, revoked peer rejection & queue revocation, and denial of remote operator notices/approvals.
+- Tests explicitly cover two recipients on one remote machine with partial transfer + retry, duplicate receipt, revoked peer rejection & queue revocation, and denial of remote operator notices/approvals in every local mode (including local `yolo`).
 - Verified live Mac (`tardis`) ↔ Linux (`mercury`/`saturn`).
 
 ### M7c — Windows Support (`milestone/m7c`)
@@ -48,7 +48,7 @@ Delivered as four independently reviewable, separately tagged sub-milestones:
 - [ ] `M7d-01`: Re-evaluate A2A/AgentBridge maturity, implement A2A Internet bridge (Agent Card export + external A2A peer directory + task routing + hop/loop/revocation tests); verify interop & tag `milestone/m7d`.
 
 ## Hard Exit Gate
-Each sub-milestone (`m7a`..`m7d`) runs `./scripts/verify-milestone.sh m7<x>`, records redacted evidence under `docs/evidence/M7/`, updates `docs/STATUS.md`, fills its sub-section in the Review Packet below, tags `milestone/m7<x>`, and pauses for operator review.
+Each sub-milestone (`m7a`..`m7d`) runs `./scripts/verify-milestone.sh m7<x>` (which runs platform-native checks on the target OS without requiring a macOS Swift build on Linux/Windows, while validating previously recorded macOS evidence and structured `docs/evidence/M7/m7<x>.result.json` verdicts), updates `docs/STATUS.md`, fills its sub-section in the Review Packet below, tags `milestone/m7<x>`, and pauses for operator review.
 
 ## Review Packet
 *(Populated per sub-milestone `M7a`..`M7d`.)*

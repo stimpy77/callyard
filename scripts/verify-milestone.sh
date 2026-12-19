@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-MILESTONE="${1:-m0.2}"
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT_DIR"
+SPEC_EXPECTED_SHA256="3c730d70dcce549f87a061e6312c98c57722a72f6ed80c5fa34ecbe213a7fd3c"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -15,79 +13,399 @@ require_nonempty_file() {
   [[ -s "$path" ]] || fail "missing or empty required file: $path"
 }
 
-require_glob_nonempty() {
-  local pattern="$1"
-  local label="${2:-$pattern}"
-  local matched=0
+require_rust_module() {
+  local base="$1"
+  local label="${2:-$base}"
+  if [[ -s "${base}.rs" ]] || [[ -s "${base}/mod.rs" ]]; then
+    return 0
+  fi
+  fail "missing compiled Rust module (.rs or /mod.rs) for: $label"
+}
+
+require_accepted_adr() {
+  local num="$1"
+  local matched=""
   shopt -s nullglob
-  for f in $pattern; do
+  for f in docs/adr/${num}-*.md; do
     if [[ -s "$f" ]]; then
-      matched=1
+      matched="$f"
       break
     fi
   done
   shopt -u nullglob
-  [[ "$matched" -eq 1 ]] || fail "missing non-empty file matching: $label"
+  [[ -n "$matched" ]] || fail "missing non-empty ADR ${num}"
+  grep -Eq '^- \*\*Status:\*\* `ACCEPTED`' "$matched" \
+    || fail "ADR ${matched} must declare '- **Status:** \`ACCEPTED\`'"
 }
 
-require_crate_min_tests() {
+require_executable_probes() {
+  local dir="$1"
+  [[ -d "$dir" ]] || fail "missing probe directory: $dir"
+  local found=0
+  shopt -s nullglob
+  for f in "$dir"/*; do
+    local base
+    base="$(basename "$f")"
+    [[ "$base" == "README.md" ]] && continue
+    if [[ -f "$f" && -x "$f" && -s "$f" ]]; then
+      if head -n 1 "$f" | grep -q '^#!'; then
+        found=1
+        break
+      fi
+    fi
+  done
+  shopt -u nullglob
+  [[ "$found" -eq 1 ]] || fail "no executable script with #! shebang found in $dir"
+}
+
+check_evidence_redacted() {
+  [[ -d docs/evidence ]] || return 0
+  local hits
+  hits="$(grep -rnE '/(Users|home)/[A-Za-z0-9._-]+/' docs/evidence/ 2>/dev/null || true)"
+  if [[ -n "$hits" ]]; then
+    echo "$hits" >&2
+    fail "raw personal home directory path found in docs/evidence/ (redact to <repo> or <home>)"
+  fi
+}
+
+# Executes tests matching $filter in $crate and verifies:
+# - cargo test exits 0
+# - zero failed tests
+# - zero ignored tests
+# - at least $min_passed tests actually executed and passed
+require_executed_tests() {
   local crate="$1"
-  local min_tests="$2"
-  local count
-  count="$(cargo test -q -p "$crate" -- --list 2>/dev/null | grep -c ': test$' || true)"
-  [[ "$count" -ge "$min_tests" ]] || fail "crate '$crate' has $count tests (requires at least $min_tests)"
-}
+  local filter="$2"
+  local min_passed="$3"
+  local desc="${4:-$crate::$filter}"
 
-require_crate_test_matching() {
-  local crate="$1"
-  local regex="$2"
-  local desc="${3:-$regex}"
-  cargo test -q -p "$crate" -- --list 2>/dev/null | grep -Eq "$regex" \
-    || fail "crate '$crate' is missing required test matching '$desc'"
-}
+  local out
+  if [[ -n "$filter" ]]; then
+    out="$(cargo test -q -p "$crate" "$filter" 2>&1)" || {
+      echo "$out" >&2
+      fail "cargo test failed for $desc"
+    }
+  else
+    out="$(cargo test -q -p "$crate" 2>&1)" || {
+      echo "$out" >&2
+      fail "cargo test failed for $desc"
+    }
+  fi
 
-# Validates machine-readable probe verdict JSON files (single object or array of objects).
-# Fails on missing file, invalid JSON, missing schema fields, missing evidence_file,
-# or any status other than "pass" or "fallback_verified".
-require_probe_verdict_json() {
-  local json_path="$1"
-  require_nonempty_file "$json_path"
-  python3 - "$json_path" <<'PY' || fail "probe verdict check failed for $json_path"
-import json, os, sys
+  TEST_OUT="$out" python3 - "$desc" "$min_passed" <<'PY' || fail "executed test check failed for $desc"
+import os, re, sys
 
-path = sys.argv[1]
-with open(path, "r", encoding="utf-8") as fh:
-    data = json.load(fh)
+desc = sys.argv[1]
+min_passed = int(sys.argv[2])
+text = os.environ["TEST_OUT"]
 
-records = data if isinstance(data, list) else [data]
-if not records:
-    print(f"FAIL: empty verdict list in {path}", file=sys.stderr)
+matches = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", text)
+if not matches:
+    print(f"FAIL: no cargo test summary found for {desc}", file=sys.stderr)
     sys.exit(1)
 
-required = {"probe_id", "harness", "version", "sandbox_mode", "permission_mode", "status", "evidence_file"}
-allowed_passing = {"pass", "fallback_verified"}
+passed = sum(int(p) for p, _, _ in matches)
+failed = sum(int(f) for _, f, _ in matches)
+ignored = sum(int(i) for _, _, i in matches)
 
-for idx, rec in enumerate(records):
+if failed > 0:
+    print(f"FAIL: {desc} had {failed} failed tests", file=sys.stderr)
+    sys.exit(1)
+if ignored > 0:
+    print(f"FAIL: {desc} had {ignored} ignored tests (ignored tests are forbidden in milestone gates)", file=sys.stderr)
+    sys.exit(1)
+if passed < min_passed:
+    print(f"FAIL: {desc} executed {passed} passed tests (requires at least {min_passed})", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+# Validates M1a / M1b evidence directories with strict schema, path scoping, orphan rejection,
+# required harness/route/scenario coverage, and the Claude idle stop rule.
+validate_m1_verdicts() {
+  local milestone="$1"
+  local ev_dir="$2"
+  python3 - "$milestone" "$ev_dir" <<'PY' || fail "M1 verdict validation failed for $milestone"
+import glob, json, os, sys
+
+milestone = sys.argv[1]
+ev_dir = sys.argv[2]
+ev_real = os.path.realpath(ev_dir)
+
+if not os.path.isdir(ev_real):
+    print(f"FAIL: missing evidence directory {ev_dir}", file=sys.stderr)
+    sys.exit(1)
+
+expected_groups = {
+    "m1a": [
+        "01-sandbox-transports",
+        "02-delivery-routes",
+        "03-operator-auth",
+        "04-session-auth",
+    ],
+    "m1b": [
+        "01-subagents-hooks-guidance",
+        "02-clear-lineage",
+        "03-focus-alerts",
+        "04-ts-harness-smoke",
+    ],
+}[milestone]
+
+actual_json_files = sorted(glob.glob(os.path.join(ev_dir, "*.result.json")))
+expected_files = [os.path.join(ev_dir, f"{g}.result.json") for g in expected_groups]
+
+# Reject orphan *.result.json files
+expected_set = {os.path.realpath(p) for p in expected_files}
+for actual in actual_json_files:
+    if os.path.realpath(actual) not in expected_set:
+        print(f"FAIL: orphan verdict file not in expected {milestone} group list: {actual}", file=sys.stderr)
+        sys.exit(1)
+
+required_str_keys = [
+    "case_id",
+    "group",
+    "harness",
+    "route",
+    "scenario",
+    "version",
+    "sandbox_mode",
+    "permission_mode",
+    "status",
+    "evidence_file",
+]
+allowed_statuses = {
+    "pass",
+    "fallback_verified",
+    "known_limitation_signed_off",
+    "candidate_failed",
+}
+limitation_scenarios = {
+    "tmux-send-keys",
+    "cmux-terminal-send",
+    "launchctl",
+    "focus-denied",
+}
+
+seen_case_ids = set()
+by_group = {}
+
+for group, path in zip(expected_groups, expected_files):
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        print(f"FAIL: missing or empty verdict file: {path}", file=sys.stderr)
+        sys.exit(1)
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, list) or not data:
+        print(f"FAIL: {path} must contain a non-empty JSON array of case objects", file=sys.stderr)
+        sys.exit(1)
+
+    records = []
+    for idx, rec in enumerate(data):
+        if not isinstance(rec, dict):
+            print(f"FAIL: {path}[{idx}] must be a JSON object", file=sys.stderr)
+            sys.exit(1)
+        for k in required_str_keys:
+            v = rec.get(k)
+            if not isinstance(v, str) or not v.strip():
+                print(f"FAIL: {path}[{idx}] requires non-empty string field '{k}'", file=sys.stderr)
+                sys.exit(1)
+        if rec["group"] != group:
+            print(f"FAIL: {path}[{idx}] group '{rec['group']}' does not match expected '{group}'", file=sys.stderr)
+            sys.exit(1)
+        cid = rec["case_id"]
+        if cid in seen_case_ids:
+            print(f"FAIL: duplicate case_id '{cid}' in {path}", file=sys.stderr)
+            sys.exit(1)
+        seen_case_ids.add(cid)
+
+        status = rec["status"]
+        if status not in allowed_statuses:
+            print(f"FAIL: {cid} has non-passing status '{status}'", file=sys.stderr)
+            sys.exit(1)
+        if status == "fallback_verified":
+            fb = rec.get("fallback_tested")
+            notes = rec.get("notes")
+            if not isinstance(fb, str) or not fb.strip():
+                print(f"FAIL: {cid} has status 'fallback_verified' without non-empty 'fallback_tested'", file=sys.stderr)
+                sys.exit(1)
+            if not isinstance(notes, str) or not notes.strip():
+                print(f"FAIL: {cid} has status 'fallback_verified' without passing demonstration in 'notes'", file=sys.stderr)
+                sys.exit(1)
+        if status == "known_limitation_signed_off":
+            if rec["scenario"] not in limitation_scenarios:
+                print(f"FAIL: {cid} cannot use 'known_limitation_signed_off' for scenario '{rec['scenario']}'", file=sys.stderr)
+                sys.exit(1)
+            note = rec.get("signoff_note")
+            if not isinstance(note, str) or not note.strip():
+                print(f"FAIL: {cid} has 'known_limitation_signed_off' without non-empty 'signoff_note'", file=sys.stderr)
+                sys.exit(1)
+
+        ev_path = rec["evidence_file"]
+        if not os.path.isfile(ev_path) or os.path.getsize(ev_path) == 0:
+            print(f"FAIL: {cid} references missing or empty evidence_file '{ev_path}'", file=sys.stderr)
+            sys.exit(1)
+        ev_file_real = os.path.realpath(ev_path)
+        if os.path.commonpath([ev_real, ev_file_real]) != ev_real or not ev_file_real.endswith((".md", ".log")):
+            print(f"FAIL: {cid} evidence_file '{ev_path}' must be a .md/.log file inside {ev_dir}", file=sys.stderr)
+            sys.exit(1)
+
+        records.append(rec)
+    by_group[group] = records
+
+def has_passing(recs, **preds):
+    for r in recs:
+        if r["status"] not in {"pass", "fallback_verified"}:
+            continue
+        if all(r.get(k) == v for k, v in preds.items()):
+            return True
+    return False
+
+def has_strict_pass(recs, **preds):
+    for r in recs:
+        if r["status"] != "pass":
+            continue
+        if all(r.get(k) == v for k, v in preds.items()):
+            return True
+    return False
+
+def has_status_in(recs, statuses, **preds):
+    for r in recs:
+        if r["status"] not in statuses:
+            continue
+        if all(r.get(k) == v for k, v in preds.items()):
+            return True
+    return False
+
+if milestone == "m1a":
+    g1 = by_group["01-sandbox-transports"]
+    for h in ("claude", "codex", "agy"):
+        if not has_passing(g1, harness=h):
+            print(f"FAIL: M1a 01-sandbox-transports missing passing transport for harness '{h}'", file=sys.stderr)
+            sys.exit(1)
+    for sm in ("default", "workspace-write", "danger-full-access"):
+        if not has_passing(g1, harness="codex", sandbox_mode=sm):
+            print(f"FAIL: M1a 01-sandbox-transports missing passing codex sandbox_mode '{sm}'", file=sys.stderr)
+            sys.exit(1)
+    if not has_strict_pass(g1, scenario="socket-dir-hygiene"):
+        print("FAIL: M1a 01-sandbox-transports missing passing 'socket-dir-hygiene' check", file=sys.stderr)
+        sys.exit(1)
+
+    g2 = by_group["02-delivery-routes"]
+    for h in ("claude", "codex", "agy"):
+        if not has_passing(g2, harness=h):
+            print(f"FAIL: M1a 02-delivery-routes missing passing delivery verdict for harness '{h}'", file=sys.stderr)
+            sys.exit(1)
+    # Hard Claude idle delivery stop rule (pass required even if fallback succeeds)
+    if not has_strict_pass(g2, harness="claude", scenario="idle-delivery-no-human-input"):
+        print("FAIL: M1a STOP RULE — no Claude route achieved status='pass' for scenario='idle-delivery-no-human-input'", file=sys.stderr)
+        sys.exit(1)
+    if not has_strict_pass(g2, harness="codex", scenario="idle-delivery-no-human-input"):
+        print("FAIL: M1a 02-delivery-routes missing status='pass' for codex 'idle-delivery-no-human-input'", file=sys.stderr)
+        sys.exit(1)
+
+    g3 = by_group["03-operator-auth"]
+    for h in ("claude", "codex", "agy"):
+        if not has_passing(g3, harness=h, scenario="isolation-audit"):
+            print(f"FAIL: M1a 03-operator-auth missing passing 'isolation-audit' for '{h}'", file=sys.stderr)
+            sys.exit(1)
+    if not has_strict_pass(g3, scenario="ppid-1-detached"):
+        print("FAIL: M1a 03-operator-auth missing passing 'ppid-1-detached' rejection check", file=sys.stderr)
+        sys.exit(1)
+    for lim in ("launchctl", "tmux-send-keys", "cmux-terminal-send"):
+        if not has_status_in(g3, {"pass", "known_limitation_signed_off"}, scenario=lim):
+            print(f"FAIL: M1a 03-operator-auth missing pass/known_limitation_signed_off for '{lim}'", file=sys.stderr)
+            sys.exit(1)
+    for req_s in ("bang-escape-distinguishability", "brb-foreground-blocking"):
+        if not has_passing(g3, scenario=req_s):
+            print(f"FAIL: M1a 03-operator-auth missing passing verdict for '{req_s}'", file=sys.stderr)
+            sys.exit(1)
+
+    g4 = by_group["04-session-auth"]
+    for h in ("claude", "codex"):
+        if not has_strict_pass(g4, harness=h, scenario="joint-transport-sibling-auth"):
+            print(f"FAIL: M1a 04-session-auth missing passing 'joint-transport-sibling-auth' for '{h}'", file=sys.stderr)
+            sys.exit(1)
+
+elif milestone == "m1b":
+    all_six = ("claude", "codex", "agy", "pi", "omp", "opencode")
+    g1 = by_group["01-subagents-hooks-guidance"]
+    for h in all_six:
+        if not has_passing(g1, harness=h):
+            print(f"FAIL: M1b 01-subagents-hooks-guidance missing passing verdict for '{h}'", file=sys.stderr)
+            sys.exit(1)
+    if not has_strict_pass(g1, scenario="guidance-with-or-before-first-mail"):
+        print("FAIL: M1b 01-subagents-hooks-guidance missing passing 'guidance-with-or-before-first-mail'", file=sys.stderr)
+        sys.exit(1)
+
+    g2 = by_group["02-clear-lineage"]
+    for h in all_six:
+        if not has_passing(g2, harness=h):
+            print(f"FAIL: M1b 02-clear-lineage missing passing verdict for '{h}'", file=sys.stderr)
+            sys.exit(1)
+
+    g3 = by_group["03-focus-alerts"]
+    if not has_passing(g3, harness="macos-focus", scenario="focus-allowed"):
+        print("FAIL: M1b 03-focus-alerts missing passing 'focus-allowed' observation", file=sys.stderr)
+        sys.exit(1)
+    if not has_status_in(g3, {"pass", "fallback_verified", "known_limitation_signed_off"}, harness="macos-focus", scenario="focus-denied"):
+        print("FAIL: M1b 03-focus-alerts missing 'focus-denied' observation", file=sys.stderr)
+        sys.exit(1)
+
+    g4 = by_group["04-ts-harness-smoke"]
+    for h in ("pi", "omp", "opencode"):
+        if not has_passing(g4, harness=h, scenario="idle-visible-delivery"):
+            print(f"FAIL: M1b 04-ts-harness-smoke missing passing 'idle-visible-delivery' for '{h}'", file=sys.stderr)
+            sys.exit(1)
+PY
+}
+
+# Validates structured live-test JSON verdicts for M2a..M7d (preventing "LIVE TEST FAILED" logs passing).
+validate_live_results_json() {
+  local json_path="$1"
+  local ev_dir="$2"
+  local min_cases="${3:-1}"
+  require_nonempty_file "$json_path"
+  python3 - "$json_path" "$ev_dir" "$min_cases" <<'PY' || fail "live-test verdict check failed for $json_path"
+import json, os, sys
+
+path, ev_dir, min_cases = sys.argv[1], sys.argv[2], int(sys.argv[3])
+ev_real = os.path.realpath(ev_dir)
+with open(path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, list) or len(data) < min_cases:
+    print(f"FAIL: {path} must contain at least {min_cases} structured live-test case(s)", file=sys.stderr)
+    sys.exit(1)
+
+seen = set()
+for idx, rec in enumerate(data):
     if not isinstance(rec, dict):
-        print(f"FAIL: record {idx} in {path} is not a JSON object", file=sys.stderr)
+        print(f"FAIL: {path}[{idx}] must be an object", file=sys.stderr)
         sys.exit(1)
-    missing = required - set(rec.keys())
-    if missing:
-        print(f"FAIL: record {idx} in {path} missing keys: {sorted(missing)}", file=sys.stderr)
+    for k in ("case_id", "version", "status", "evidence_file"):
+        v = rec.get(k)
+        if not isinstance(v, str) or not v.strip():
+            print(f"FAIL: {path}[{idx}] requires non-empty string '{k}'", file=sys.stderr)
+            sys.exit(1)
+    if rec["case_id"] in seen:
+        print(f"FAIL: duplicate case_id '{rec['case_id']}' in {path}", file=sys.stderr)
         sys.exit(1)
-    status = rec["status"]
-    if status not in allowed_passing:
-        print(f"FAIL: probe {rec['probe_id']} ({rec['harness']}) has non-passing status '{status}'", file=sys.stderr)
+    seen.add(rec["case_id"])
+    if rec["status"] != "pass":
+        print(f"FAIL: live case '{rec['case_id']}' in {path} has status '{rec['status']}' (expected 'pass')", file=sys.stderr)
         sys.exit(1)
     ev = rec["evidence_file"]
-    if not ev or not os.path.isfile(ev) or os.path.getsize(ev) == 0:
-        print(f"FAIL: probe {rec['probe_id']} references missing/empty evidence_file '{ev}'", file=sys.stderr)
+    if not os.path.isfile(ev) or os.path.getsize(ev) == 0:
+        print(f"FAIL: live case '{rec['case_id']}' references missing/empty evidence_file '{ev}'", file=sys.stderr)
+        sys.exit(1)
+    ev_file_real = os.path.realpath(ev)
+    if os.path.commonpath([ev_real, ev_file_real]) != ev_real or not ev_file_real.endswith((".md", ".log")):
+        print(f"FAIL: live case '{rec['case_id']}' evidence_file '{ev}' must be a .md/.log file inside {ev_dir}", file=sys.stderr)
         sys.exit(1)
 PY
 }
 
 check_m0() {
-  echo "==> [M0] Continuity files, ADRs & split milestone dossiers"
+  echo "==> [M0] Continuity files, ADRs, SPEC SHA-256 & split milestone dossiers"
   for required in \
     AGENTS.md \
     CLAUDE.md \
@@ -96,10 +414,6 @@ check_m0() {
     docs/ARCHITECTURE.md \
     docs/RESEARCH_NOTES.md \
     docs/adr/README.md \
-    docs/adr/0001-rust-and-locked-scope.md \
-    docs/adr/0002-milestone-continuity-workflow.md \
-    docs/adr/0003-bare-short-ids-in-commands.md \
-    docs/adr/0004-broker-contracts-threat-model-and-brb-semantics.md \
     docs/milestones/M0-foundation.md \
     docs/milestones/M1a-go-no-go-probes.md \
     docs/milestones/M1b-remaining-probes.md \
@@ -113,152 +427,206 @@ check_m0() {
     require_nonempty_file "$required"
   done
 
+  for adr in 0001 0002 0003 0004; do
+    require_accepted_adr "$adr"
+  done
+
+  local actual_sha
+  actual_sha="$(shasum -a 256 docs/SPEC.md | awk '{print $1}')"
+  [[ "$actual_sha" == "$SPEC_EXPECTED_SHA256" ]] \
+    || fail "docs/SPEC.md SHA-256 mismatch: got $actual_sha, expected $SPEC_EXPECTED_SHA256"
+
+  echo "==> [M0] Evidence path-redaction check"
+  check_evidence_redacted
+
   echo "==> [M0] cargo fmt --check"
   cargo fmt --all -- --check
 
   echo "==> [M0] cargo clippy --workspace --all-targets -- -D warnings"
   cargo clippy --workspace --all-targets -- -D warnings
 
-  echo "==> [M0] cargo test --workspace"
-  cargo test --workspace
-  require_crate_min_tests callyard-protocol 16
-  require_crate_min_tests callyard-cli 4
+  echo "==> [M0] cargo test --workspace (executed, 0 ignored)"
+  local ws_out
+  ws_out="$(cargo test -q --workspace 2>&1)" || {
+    echo "$ws_out" >&2
+    fail "cargo test --workspace failed"
+  }
+  TEST_OUT="$ws_out" python3 - <<'PY' || fail "workspace test summary check failed"
+import os, re, sys
+text = os.environ["TEST_OUT"]
+matches = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", text)
+if not matches:
+    print("FAIL: no workspace cargo test summary found", file=sys.stderr)
+    sys.exit(1)
+passed = sum(int(p) for p, _, _ in matches)
+failed = sum(int(f) for _, f, _ in matches)
+ignored = sum(int(i) for _, _, i in matches)
+if failed > 0 or ignored > 0 or passed < 20:
+    print(f"FAIL: workspace tests had passed={passed}, failed={failed}, ignored={ignored} (expected >=20 passed, 0 failed, 0 ignored)", file=sys.stderr)
+    sys.exit(1)
+PY
+  require_executed_tests callyard-protocol "" 16 "callyard-protocol"
+  require_executed_tests callyard-cli "" 4 "callyard-cli"
 
-  echo "==> [M0] Embedded --doc smoke check (bare IDs per ADR-0003)"
-  cargo run -q -p callyard-cli -- --doc | grep -q "Callyard Protocol Reference"
-  cargo run -q -p callyard-cli -- --doc type:2 | grep -q 'callyard reply <id>'
-  cargo run -q -p callyard-cli -- --doc brb | grep -q 'callyard reply <id> ready --note'
-  cargo run -q -p callyard-cli -- --doc security | grep -q 'dangerously-skip-guardrails'
+  echo "==> [M0] Embedded --doc smoke check & closed-pipe safety"
+  cargo build -q -p callyard-cli
+  ./target/debug/callyard --doc | grep -q "Callyard Protocol Reference"
+  ./target/debug/callyard --doc type:2 | grep -q 'callyard reply <id>'
+  ./target/debug/callyard --doc brb | grep -q 'callyard brb --status <id>'
+  ./target/debug/callyard --doc security | grep -q 'dangerously-skip-guardrails'
+  python3 - <<'PY' || fail "closed-pipe --doc safety check failed"
+import subprocess, sys
+p = subprocess.Popen(["./target/debug/callyard", "--doc"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+p.stdout.close()
+_, err = p.communicate(timeout=5)
+if p.returncode != 0 or err:
+    print(f"FAIL: closed-pipe --doc exited {p.returncode} with stderr={err!r}", file=sys.stderr)
+    sys.exit(1)
+PY
 }
 
 check_m1a() {
-  echo "==> [M1a] Go/no-go empirical probes, JSON verdicts & ADRs 0005..0008"
+  echo "==> [M1a] Go/no-go empirical probes, strict JSON matrix & ACCEPTED ADRs 0005..0008"
   for adr in 0005 0006 0007 0008; do
-    require_glob_nonempty "docs/adr/${adr}-*.md" "M1a ADR ${adr}"
+    require_accepted_adr "$adr"
   done
-  require_glob_nonempty "probes/m1a/*.sh probes/m1a/*.rs probes/m1a/*.ts probes/m1a/*.py" "rerunnable probe scripts in probes/m1a/"
-  for probe in \
-    01-sandbox-transports \
-    02-delivery-routes \
-    03-operator-auth \
-    04-session-auth; do
-    require_probe_verdict_json "docs/evidence/M1a/${probe}.result.json"
-  done
+  require_executable_probes "probes/m1a"
+  validate_m1_verdicts "m1a" "docs/evidence/M1a"
+  check_evidence_redacted
 }
 
 check_m1b() {
-  echo "==> [M1b] Remaining empirical probes, TS smoke tests, JSON verdicts & ADRs 0009..0011"
+  echo "==> [M1b] Remaining empirical probes, TS smoke tests & ACCEPTED ADRs 0009..0011"
   for adr in 0009 0010 0011; do
-    require_glob_nonempty "docs/adr/${adr}-*.md" "M1b ADR ${adr}"
+    require_accepted_adr "$adr"
   done
-  require_glob_nonempty "probes/m1b/*.sh probes/m1b/*.rs probes/m1b/*.ts probes/m1b/*.py probes/m1b/*" "rerunnable probe scripts in probes/m1b/"
-  for probe in \
-    01-subagents-hooks-guidance \
-    02-clear-lineage \
-    03-focus-alerts \
-    04-ts-harness-smoke; do
-    require_probe_verdict_json "docs/evidence/M1b/${probe}.result.json"
-  done
+  require_executable_probes "probes/m1b"
+  validate_m1_verdicts "m1b" "docs/evidence/M1b"
+  check_evidence_redacted
 }
 
 check_m2a() {
-  echo "==> [M2a] Minimal core, fake-adapter failure suite, dev installer & Claude<->Codex"
-  require_glob_nonempty "docs/evidence/M2a/*" "M2a interactive Claude<->Codex evidence"
-  require_glob_nonempty "crates/callyard-harnesses/src/claude*" "Claude harness adapter module"
-  require_glob_nonempty "crates/callyard-harnesses/src/codex*" "Codex harness adapter module"
-  require_crate_min_tests callyard-store 1
-  require_crate_min_tests callyard-daemon 1
-  require_crate_min_tests callyard-harnesses 1
-  require_crate_test_matching callyard-daemon "crash" "fake-adapter crash-injection test"
-  require_crate_test_matching callyard-daemon "idempoten" "client op_id idempotency test"
+  echo "==> [M2a] Minimal core, executed fake-adapter tests, compiled Claude/Codex adapters & live verdicts"
+  require_rust_module "crates/callyard-harnesses/src/claude" "Claude harness adapter"
+  require_rust_module "crates/callyard-harnesses/src/codex" "Codex harness adapter"
+  require_executed_tests callyard-store "" 1 "callyard-store"
+  require_executed_tests callyard-harnesses "claude" 1 "callyard-harnesses::claude"
+  require_executed_tests callyard-harnesses "codex" 1 "callyard-harnesses::codex"
+  require_executed_tests callyard-daemon "m2a_crash_" 1 "callyard-daemon::m2a_crash_"
+  require_executed_tests callyard-daemon "m2a_idempotency_" 1 "callyard-daemon::m2a_idempotency_"
+  require_executed_tests callyard-daemon "m2a_yolo_" 1 "callyard-daemon::m2a_yolo_"
+  require_executed_tests callyard-daemon "m2a_retention_" 1 "callyard-daemon::m2a_retention_"
+  require_executed_tests callyard-daemon "m2a_inbox_" 1 "callyard-daemon::m2a_inbox_"
+  validate_live_results_json "docs/evidence/M2a/live-results.json" "docs/evidence/M2a" 2
+  check_evidence_redacted
 }
 
 check_m2b() {
-  echo "==> [M2b] Full core, fan-out, join events, pause barrier, safe event commands & minimal Swift notifier"
-  require_glob_nonempty "docs/evidence/M2b/*" "M2b >=3-root interactive evidence"
+  echo "==> [M2b] Full core, join events, pause barrier, safe event commands, minimal Swift notifier & live verdicts"
   require_nonempty_file "adapters/swift-notifier/Package.swift"
-  (cd adapters/swift-notifier && swift build)
-  require_crate_min_tests callyard-notify 1
-  require_crate_test_matching callyard-daemon "join_event" "atomic join event test"
-  require_crate_test_matching callyard-daemon "pause" "pause dispatch-barrier test"
-  require_crate_test_matching callyard-daemon "acl" "3-root per-principal ACL isolation test"
-  require_crate_test_matching callyard-daemon "tombstone|short_id" "unified short-ID tombstone test"
-  require_crate_test_matching callyard-daemon "execve|event_cmd" "non-shell event command test"
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    (cd adapters/swift-notifier && swift build)
+  fi
+  require_executed_tests callyard-notify "" 1 "callyard-notify"
+  require_executed_tests callyard-daemon "m2b_join_event_" 1 "callyard-daemon::m2b_join_event_"
+  require_executed_tests callyard-daemon "m2b_pause_" 1 "callyard-daemon::m2b_pause_"
+  require_executed_tests callyard-daemon "m2b_acl_" 1 "callyard-daemon::m2b_acl_"
+  require_executed_tests callyard-daemon "m2b_tombstone_" 1 "callyard-daemon::m2b_tombstone_"
+  require_executed_tests callyard-daemon "m2b_execve_" 1 "callyard-daemon::m2b_execve_"
+  validate_live_results_json "docs/evidence/M2b/live-results.json" "docs/evidence/M2b" 3
+  check_evidence_redacted
 }
 
 check_m3() {
   echo "==> [M3] Terminal hosts (cmux2, tmux, plain), minimal launchd, restarts & brb"
-  require_glob_nonempty "docs/evidence/M3/*" "M3 host/restart/reboot evidence"
-  require_glob_nonempty "crates/callyard-hosts/src/cmux2*" "cmux2 host adapter module"
-  require_glob_nonempty "crates/callyard-hosts/src/tmux*" "tmux host adapter module"
-  require_glob_nonempty "crates/callyard-hosts/src/plain*" "plain host adapter module"
-  require_crate_min_tests callyard-hosts 1
-  require_crate_test_matching callyard-daemon "brb" "brb state-machine/race test"
+  require_rust_module "crates/callyard-hosts/src/cmux2" "cmux2 host adapter"
+  require_rust_module "crates/callyard-hosts/src/tmux" "tmux host adapter"
+  require_rust_module "crates/callyard-hosts/src/plain" "plain host adapter"
+  require_executed_tests callyard-hosts "" 3 "callyard-hosts"
+  require_executed_tests callyard-daemon "m3_brb_" 1 "callyard-daemon::m3_brb_"
+  validate_live_results_json "docs/evidence/M3/live-results.json" "docs/evidence/M3" 2
+  check_evidence_redacted
 }
 
 check_m4() {
   echo "==> [M4] Full Swift notifier, watch panel, DND overlap & request_obligations (owed)"
-  require_glob_nonempty "docs/evidence/M4/*" "M4 alerts/watch/DND/owed evidence"
   require_nonempty_file "adapters/swift-notifier/Package.swift"
-  (cd adapters/swift-notifier && swift build)
-  require_crate_min_tests callyard-notify 1
-  require_crate_min_tests callyard-watch 1
-  require_crate_test_matching callyard-daemon "dnd" "DND + pause overlap test"
-  require_crate_test_matching callyard-daemon "owed|obligation" "Type-2 request obligation & single-reminder test"
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    (cd adapters/swift-notifier && swift build)
+  fi
+  require_executed_tests callyard-notify "" 2 "callyard-notify"
+  require_executed_tests callyard-watch "" 1 "callyard-watch"
+  require_executed_tests callyard-daemon "m4_dnd_" 1 "callyard-daemon::m4_dnd_"
+  require_executed_tests callyard-daemon "m4_owed_" 1 "callyard-daemon::m4_owed_"
+  validate_live_results_json "docs/evidence/M4/live-results.json" "docs/evidence/M4" 2
+  check_evidence_redacted
 }
 
 check_m5() {
-  echo "==> [M5] agy plugin, pi/omp/opencode TS adapters & full 6-harness matrix"
-  require_glob_nonempty "docs/evidence/M5/*" "M5 6-harness matrix evidence"
+  echo "==> [M5] agy plugin, pi/omp/opencode TS adapters (tsc + bun test) & 6-harness matrix"
   require_nonempty_file "adapters/agy-plugin/hooks.json"
   require_nonempty_file "adapters/agy-plugin/skills/callyard/SKILL.md"
   require_nonempty_file "adapters/agy-plugin/sidecars/callyard-bridge/sidecar.json"
   for ext in adapters/pi-extension adapters/omp-extension adapters/opencode-plugin; do
     require_nonempty_file "$ext/package.json"
-    (cd "$ext" && bun test)
+    require_nonempty_file "$ext/tsconfig.json"
+    (cd "$ext" && bunx tsc --noEmit && bun test)
   done
   for mod in agy pi omp opencode; do
-    require_glob_nonempty "crates/callyard-harnesses/src/${mod}*" "${mod} harness adapter module"
+    require_rust_module "crates/callyard-harnesses/src/${mod}" "${mod} harness adapter"
+    require_executed_tests callyard-harnesses "$mod" 1 "callyard-harnesses::${mod}"
   done
+  validate_live_results_json "docs/evidence/M5/live-results.json" "docs/evidence/M5" 4
+  check_evidence_redacted
 }
 
 check_m6() {
   echo "==> [M6] Full installer, self-check, doctor, interrupted migration, retention & OTel"
-  require_glob_nonempty "docs/evidence/M6/*" "M6 install/doctor/uninstall/OTel evidence"
-  require_crate_min_tests callyard-telemetry 1
-  require_crate_test_matching callyard-telemetry "redact|allowlist" "OTel field-allowlist & secret redaction test"
-  require_crate_test_matching callyard-cli "install|doctor" "install/doctor test in callyard-cli"
+  require_executed_tests callyard-telemetry "m6_telemetry_redact_" 1 "callyard-telemetry::m6_telemetry_redact_"
+  require_executed_tests callyard-cli "m6_install_" 1 "callyard-cli::m6_install_"
+  require_executed_tests callyard-cli "m6_uninstall_" 1 "callyard-cli::m6_uninstall_"
+  require_executed_tests callyard-cli "m6_doctor_" 1 "callyard-cli::m6_doctor_"
+  require_executed_tests callyard-daemon "m6_migration_" 1 "callyard-daemon::m6_migration_"
+  require_executed_tests callyard-daemon "m6_retention_" 1 "callyard-daemon::m6_retention_"
+  validate_live_results_json "docs/evidence/M6/live-results.json" "docs/evidence/M6" 2
+  check_evidence_redacted
 }
 
 check_m7a() {
   echo "==> [M7a] Linux platform support and evidence"
-  require_glob_nonempty "docs/evidence/M7/m7a*" "M7a Linux verification evidence"
-  grep -rqE "SO_PEERCRED|boot_id" crates/ || fail "missing Linux peer-cred/boot_id implementation in crates/"
+  require_executed_tests callyard-daemon "m7a_linux_" 1 "callyard-daemon::m7a_linux_"
+  validate_live_results_json "docs/evidence/M7/m7a.result.json" "docs/evidence/M7" 1
+  check_evidence_redacted
 }
 
 check_m7b() {
   echo "==> [M7b] LAN encrypted paired bridge and evidence"
-  require_glob_nonempty "docs/evidence/M7/m7b*" "M7b LAN bridge evidence"
-  require_crate_min_tests callyard-bridge 1
-  require_crate_test_matching callyard-bridge "lan" "LAN bridge test in callyard-bridge"
+  require_executed_tests callyard-bridge "m7b_lan_" 1 "callyard-bridge::m7b_lan_"
+  validate_live_results_json "docs/evidence/M7/m7b.result.json" "docs/evidence/M7" 1
+  check_evidence_redacted
 }
 
 check_m7c() {
   echo "==> [M7c] Windows platform support and evidence"
-  require_glob_nonempty "docs/evidence/M7/m7c*" "M7c Windows verification evidence"
-  grep -rqE "named_pipe|target_os = \"windows\"" crates/ || fail "missing Windows IPC implementation in crates/"
+  require_executed_tests callyard-daemon "m7c_windows_" 1 "callyard-daemon::m7c_windows_"
+  validate_live_results_json "docs/evidence/M7/m7c.result.json" "docs/evidence/M7" 1
+  check_evidence_redacted
 }
 
 check_m7d() {
   echo "==> [M7d] A2A Internet bridge and evidence"
-  require_glob_nonempty "docs/evidence/M7/m7d*" "M7d A2A bridge evidence"
-  require_crate_test_matching callyard-bridge "a2a" "A2A bridge test in callyard-bridge"
+  require_executed_tests callyard-bridge "m7d_a2a_" 1 "callyard-bridge::m7d_a2a_"
+  validate_live_results_json "docs/evidence/M7/m7d.result.json" "docs/evidence/M7" 1
+  check_evidence_redacted
 }
 
-echo "==> Callyard verification gate for milestone: ${MILESTONE}"
+echo "==> Callyard verification gate for milestone: ${1:-m0.3}"
+MILESTONE="${1:-m0.3}"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
 
 case "$MILESTONE" in
-  m0|m0.1|m0.2)
+  m0|m0.1|m0.2|m0.3)
     check_m0
     ;;
   m1a)

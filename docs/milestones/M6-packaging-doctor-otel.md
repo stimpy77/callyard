@@ -31,17 +31,17 @@
 - [ ] `M6-02`: Implement automatic non-disruptive self-check engine (harness version watcher + first-start check, `not_yet_tested` vs. `broken`, alert on failure) and full live `callyard doctor`.
 - [ ] `M6-03`: Test interrupted schema migration (`stored`, `claimed`, `attempting`, `unknown` mail) + actual `N-1` client/hook compatibility + 30-day `gone` sweeper + retention sweep across bodies/events/notes/logs (keeping tombstones) + operator-gated `callyard purge`.
 - [ ] `M6-04`: Implement `callyard-telemetry` optional OTLP exporter with strict field allowlist + synthetic-secret-in-error-field redaction test.
-- [ ] `M6-05`: Run full lifecycle verification: clean install → `cyrd --doc` → `callyard doctor` → simulated harness bump self-check → interrupted upgrade & `N-1` test → OTel allowlist/redaction audit → `lsof -i` confirming zero listening network sockets → `callyard uninstall` preserving user-edited hooks and leaving zero stray Callyard artifacts.
-- [ ] `M6-06`: Save redacted evidence to `docs/evidence/M6/`, pass `./scripts/verify-milestone.sh m6`, update `docs/STATUS.md`, fill Review Packet, commit, tag `milestone/m6`, pause for review.
+- [ ] `M6-05`: Run full lifecycle verification: clean install → `cyrd --doc` → `callyard doctor` → simulated harness bump self-check → interrupted upgrade & `N-1` test → OTel allowlist/redaction audit → `lsof -i` confirming zero listening network sockets (even with outbound OTel enabled) → `callyard uninstall` preserving user-edited hooks and retained user DB while leaving zero stray Callyard artifacts, and record structured verdict `docs/evidence/M6/live-results.json`.
+- [ ] `M6-06`: Save redacted evidence, pass `./scripts/verify-milestone.sh m6`, update `docs/STATUS.md`, fill Review Packet, commit, tag `milestone/m6`, pause for review.
 
 ## Hard Exit Gate
 ```sh
 ./scripts/verify-milestone.sh m6
 ```
 Must pass:
-1. All `m5` checks green (including telemetry tests).
-2. `callyard-telemetry` passes allowlist & synthetic-secret `redact` tests; `callyard-cli` passes `install`/`doctor`/user-edit-preservation tests.
-3. Redacted evidence in `docs/evidence/M6/` confirms interrupted-migration safety, `N-1` compatibility, retention sweep across all 4 data classes, zero listening sockets (`lsof -i`), and clean uninstall.
+1. All `m5` checks green (including telemetry tests, 0 ignored).
+2. Independent executed tests pass for: `m6_telemetry_redact_*` (field allowlist & synthetic secrets in error fields), `m6_install_*`, `m6_uninstall_*` (preserving edited hooks & retained DB), `m6_doctor_*`, `m6_migration_*` (interrupted migration), and `m6_retention_*` (all 4 data classes + tombstones).
+3. Valid structured `docs/evidence/M6/live-results.json` with redacted evidence under `docs/evidence/M6/` confirming zero listening sockets (`lsof -i`) and clean uninstall.
 
 ## Review Packet
 *(Populated upon completion before tagging `milestone/m6`.)*

@@ -13,9 +13,9 @@ Topics (`callyard --doc <topic>`):
 - `type:2` — Request (expects a reply via `callyard reply <id> "..."`)
 - `type:3` — Reply (response to a prior message or event)
 - `type:4` — Alert (human notification via `callyard alert [--urgent]`; not agent mail)
-- `type:5` — Operator notice (human-originated lifecycle notice such as `brb`)
+- `type:5` — Lifecycle / `brb` notice (operator-originated, or agent-attributed in bounded `yolo`)
 - `type:6` — Registry event (e.g. `callyard event join @name #<id>: <desc>`)
-- `brb`    — Planned restart replies (`ready`, `whatever`, `wait pls`) and resume notes
+- `brb`    — Planned restart verification (`--status <id>`), replies, and resume notes
 - `events` — Subscribing to and replying to registry events
 - `alerts` — Getting human attention without messaging agents
-- `security` — Operator authority & permission boundaries
+- `security` — Operator authority, bounded `yolo` guardrails, and permission boundaries

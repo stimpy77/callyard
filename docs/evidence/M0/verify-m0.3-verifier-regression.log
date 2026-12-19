@@ -1,0 +1,34 @@
+# Callyard M0.3 Verifier Regression Log
+==> [1/3] Untouched repo: future gates m1a..m7d must fail (cumulative & isolated)
+PASS: isolated fail [check_m1a]: FAIL: missing non-empty ADR 0005
+PASS: isolated fail [check_m1b]: FAIL: missing non-empty ADR 0009
+PASS: isolated fail [check_m2a]: FAIL: missing compiled Rust module (.rs or /mod.rs) for: Claude harness adapter
+PASS: isolated fail [check_m2b]: FAIL: missing or empty required file: adapters/swift-notifier/Package.swift
+PASS: isolated fail [check_m3]: FAIL: missing compiled Rust module (.rs or /mod.rs) for: cmux2 host adapter
+PASS: isolated fail [check_m4]: FAIL: missing or empty required file: adapters/swift-notifier/Package.swift
+PASS: isolated fail [check_m5]: FAIL: missing or empty required file: adapters/agy-plugin/hooks.json
+PASS: isolated fail [check_m6]: FAIL: executed test check failed for callyard-telemetry::m6_telemetry_redact_
+PASS: isolated fail [check_m7a]: FAIL: executed test check failed for callyard-daemon::m7a_linux_
+PASS: isolated fail [check_m7b]: FAIL: executed test check failed for callyard-bridge::m7b_lan_
+PASS: isolated fail [check_m7c]: FAIL: executed test check failed for callyard-daemon::m7c_windows_
+PASS: isolated fail [check_m7d]: FAIL: executed test check failed for callyard-bridge::m7d_a2a_
+==> [2/3] Building complete synthetic M1a + M1b passing fixture in disposable temp dir
+PASS: complete synthetic M1a+M1b fixture PASSED
+==> [3/3] Adversarial mutation tests (every single mutation MUST turn verifier RED)
+PASS: mutation rejected [missing-harness-agy]: FAIL: M1a 02-delivery-routes missing passing delivery verdict for harness 'agy'
+PASS: mutation rejected [claude-idle-stop-rule]: FAIL: M1a STOP RULE — no Claude route achieved status='pass' for scenario='idle-delivery-no-human-input'
+PASS: mutation rejected [duplicate-case-id]: FAIL: duplicate case_id 'm1a-04-claude' in docs/evidence/M1a/04-session-auth.result.json
+PASS: mutation rejected [swapped-group]: FAIL: docs/evidence/M1a/04-session-auth.result.json[0] group '01-sandbox-transports' does not match expected '04-session-auth'
+PASS: mutation rejected [empty-version]: FAIL: docs/evidence/M1a/04-session-auth.result.json[0] requires non-empty string field 'version'
+PASS: mutation rejected [null-fallback-tested]: FAIL: m1a-02-agy has status 'fallback_verified' without non-empty 'fallback_tested'
+PASS: mutation rejected [unrelated-evidence-cargo-toml]: FAIL: m1a-04-claude evidence_file 'Cargo.toml' must be a .md/.log file inside docs/evidence/M1a
+PASS: mutation rejected [orphan-result-json]: FAIL: orphan verdict file not in expected m1a group list: docs/evidence/M1a/extra.result.json
+PASS: mutation rejected [proposed-adr-placeholder]: FAIL: ADR docs/adr/0005-synthetic.md must declare '- **Status:** `ACCEPTED`'
+PASS: mutation rejected [non-executable-probe]: FAIL: no executable script with #! shebang found in probes/m1a
+PASS: mutation rejected [unredacted-home-path]: FAIL: raw personal home directory path found in docs/evidence/ (redact to <repo> or <home>)
+PASS: mutation rejected [placeholder-txt-adapter]: FAIL: missing compiled Rust module (.rs or /mod.rs) for: claude
+PASS: mutation rejected [live-test-failed-json]: FAIL: live case 'live-1' in docs/evidence/M2a/live-results.json has status 'fail' (expected 'pass')
+PASS: mutation rejected [self-referential-live-json]: FAIL: live case 'live-1' evidence_file 'docs/evidence/M2a/live-results.json' must be a .md/.log file inside docs/evidence/M2a
+PASS: mutation rejected [ignored-test-rejected]: ignored > 0 fails gate
+==> All verifier regression tests PASSED!
+# Exit code: 0

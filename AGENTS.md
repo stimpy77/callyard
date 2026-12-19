@@ -15,7 +15,7 @@ Reference documents (read as needed):
 - [`docs/SPEC.md`](docs/SPEC.md) — verbatim locked baseline specification imported from `plan-for-review.md`.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — crate boundaries, SQLite schema, wire protocol, security & delivery invariants.
 - [`docs/RESEARCH_NOTES.md`](docs/RESEARCH_NOTES.md) — prior-review notes and harness assumptions awaiting empirical verification in `M1a`/`M1b`.
-- [`docs/IMPLEMENTATION_PLAN_REVIEW.md`](docs/IMPLEMENTATION_PLAN_REVIEW.md) & [`docs/PLAN_REVIEW_CLAUDE.md`](docs/PLAN_REVIEW_CLAUDE.md) — archived independent plan reviews integrated in `M0.2` (`ADR-0004`).
+- [`docs/IMPLEMENTATION_PLAN_REVIEW.md`](docs/IMPLEMENTATION_PLAN_REVIEW.md), [`docs/PLAN_REVIEW_CLAUDE.md`](docs/PLAN_REVIEW_CLAUDE.md), [`docs/M0_2_REVIEW.md`](docs/M0_2_REVIEW.md), & [`docs/M0_2_REVIEW_CLAUDE.md`](docs/M0_2_REVIEW_CLAUDE.md) — archived independent plan & `M0.2` reviews integrated in `M0.2`/`M0.3` (`ADR-0004`).
 
 ## 2. Hard Non-Negotiable Rules
 
@@ -32,7 +32,7 @@ Reference documents (read as needed):
    - Redact credentials, real prompts, and personal paths before committing logs under `docs/evidence/`.
    - Never initiate a real reboot unattended; agree the time with the operator and have them trigger it.
 4. **Never weaken invariants to make tests pass:**
-   - **Hybrid operator authority & explicit `yolo` mode (`ADR-0004`):** Default `standard` mode defends against confused, over-eager, or prompt-injected agents (not hostile unsandboxed code running as the same OS user), drops bogus `0600` file-secret claims, rejects detached `ppid 1` processes, requires atomically bound OOB confirmation for high-impact actions (`purge`, `brb --then`, urgent ACLs, telemetry/event-command/install/guardrail edits), and labels unsandboxed modes transparently. An explicit operator-enabled `relaxed`/`yolo` mode (`--dangerously-skip-guardrails`) disables local caution prompts for trusted personal use while staying visibly badged, never agent-enableable, and never granted to remote `M7` peers.
+   - **Hybrid operator authority & bounded `yolo` mode (`ADR-0004`):** Default `standard` mode defends against confused, over-eager, or prompt-injected agents (not hostile unsandboxed code running as the same OS user), drops bogus `0600` file-secret claims, rejects detached `ppid 1` processes, requires atomically bound OOB confirmation for high-impact actions (`purge`, `brb --then`, urgent ACLs, telemetry/event-command/install/guardrail edits), and labels unsandboxed modes transparently. Explicit operator-enabled bounded `yolo` mode (`--dangerously-skip-guardrails`, verified on cold start) lets authenticated local roots run membership/subscription/`dnd`/`mute`/`pause`/`resume`/ordinary `brb` (attributed to `@<agent>`, never `callyard operator`) without prompts, while keeping host-impacting controls (`--then`, `purge`, daemon event commands, telemetry, `install`/`uninstall`, guardrail switching) strictly operator-only, visibly badged, and never granted to remote `M7` peers.
    - **Speaking-session auth & per-principal ACLs (`ADR-0004`):** Broker derives sender identity from a verified caller↔attachment binding, never from CLI flags or env vars. Joined peers can only read authorized bodies (`show`) and never view `watch` or act for another session.
    - **Crash-safe delivery (`ADR-0004`):** Commit `attempting` to SQLite (`WAL`, `synchronous=FULL`) **before** any native harness I/O. One envelope per native submission in v1 (no batching). Never auto-replay `unknown` deliveries or fall back silently after an ambiguous push. Serialize `pause`/`leave`/`reclaim`/`dnd` through a dispatch barrier at native handoff.
    - **Anti-header-forgery:** Message bodies must NEVER forge a `callyard ...` header or operator notice (normalize Unicode line breaks, strip bidi & control chars without dropping text after unterminated CSI/OSC, and prefix every continuation line with `"  | "`).
@@ -71,7 +71,7 @@ git diff milestone/<prev>..milestone/<curr>
 # And read docs/milestones/<curr>-*.md (Scope IN/OUT + Review Packet)
 ```
 
-For `m0.2`: `git diff milestone/m0.1..milestone/m0.2` and `git show --stat milestone/m0.2`.
+For `m0.3`: `git diff milestone/m0.2..milestone/m0.3` and `git show --stat milestone/m0.3`.
 
 ## 5. Toolchain Baseline (`tardis.local`, macOS ARM64)
 

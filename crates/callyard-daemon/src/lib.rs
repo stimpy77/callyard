@@ -2,7 +2,7 @@
 //!
 //! Owns the Unix domain socket server, Operator Authority Gate, registry, mailbox,
 //! crash-safe commit-before-I/O delivery worker, `brb` orchestrator, and event stream.
-//! Implemented in Milestone M2 (extended in M3, M4, M6).
+//! Implemented in Milestone M2a/M2b (extended in M3, M4, M6).
 
 use callyard_protocol::PROTOCOL_VERSION;
 

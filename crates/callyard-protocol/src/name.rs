@@ -26,20 +26,30 @@ pub enum NameError {
     InvalidSyntax(String),
     #[error("invalid recipient token `{0}`: expected `@name`, `@name@machine`, or `@all`")]
     InvalidRecipient(String),
-    #[error("invalid short ID `{0}`: expected bare ID like `k7q` (or quoted `#k7q`)")]
+    #[error(
+        "invalid short ID `{0}`: expected 2..={MAX_SHORT_ID_LEN} chars starting with an ASCII letter or digit (e.g. `k7q` or quoted `#k7q`)"
+    )]
     InvalidShortId(String),
 }
 
 /// Normalizes a CLI/wire short ID, accepting both bare `k7q` (preferred per `ADR-0003`)
 /// and quoted `#k7q` (for ergonomics when copied from displayed headers).
+///
+/// IDs must start with an ASCII alphanumeric character so bare IDs can never collide
+/// with CLI flags like `-x`.
 pub fn parse_short_id(raw: &str) -> Result<String, NameError> {
     let trimmed = raw.trim();
     let stripped = trimmed.strip_prefix('#').unwrap_or(trimmed);
-    if stripped.len() < 2
-        || stripped.len() > MAX_SHORT_ID_LEN
-        || !stripped
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    let bytes = stripped.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return Err(NameError::InvalidShortId(raw.to_string()));
+    };
+    if !first.is_ascii_alphanumeric()
+        || bytes.len() < 2
+        || bytes.len() > MAX_SHORT_ID_LEN
+        || !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
         return Err(NameError::InvalidShortId(raw.to_string()));
     }
@@ -138,13 +148,15 @@ pub fn wildcard_matches(pattern: &str, text: &str) -> bool {
     let mut match_idx = 0usize;
 
     while ti < txt_lower.len() {
-        if pi < pat_lower.len() && (pat_lower[pi] == '?' || pat_lower[pi] == txt_lower[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < pat_lower.len() && pat_lower[pi] == '*' {
+        // Handle `*` BEFORE literal character equality so `*` in `pattern` still acts as
+        // a wildcard even when `text` contains literal `*` characters (e.g. Markdown).
+        if pi < pat_lower.len() && pat_lower[pi] == '*' {
             star_idx = Some(pi);
             match_idx = ti;
             pi += 1;
+        } else if pi < pat_lower.len() && (pat_lower[pi] == '?' || pat_lower[pi] == txt_lower[ti]) {
+            pi += 1;
+            ti += 1;
         } else if let Some(si) = star_idx {
             pi = si + 1;
             match_idx += 1;
@@ -166,11 +178,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn short_id_accepts_bare_and_optional_single_hash() {
+    fn short_id_accepts_bare_and_optional_single_hash_requiring_alnum_start() {
         assert_eq!(parse_short_id("k7q"), Ok("k7q".to_string()));
         assert_eq!(parse_short_id("#k7q"), Ok("k7q".to_string()));
         assert_eq!(parse_short_id("#K7Q"), Ok("k7q".to_string()));
         assert_eq!(parse_short_id("r2m"), Ok("r2m".to_string()));
+        assert_eq!(parse_short_id("a-1"), Ok("a-1".to_string()));
+        assert!(parse_short_id("-x").is_err());
+        assert!(parse_short_id("#-x").is_err());
+        assert!(parse_short_id("_x").is_err());
         assert!(parse_short_id("##k7q").is_err());
         assert!(parse_short_id("#").is_err());
         assert!(parse_short_id("").is_err());
@@ -225,12 +241,62 @@ mod tests {
         assert!(parse_recipient_token("@a@b@c").is_err());
     }
 
+    fn reference_glob_matches(pat: &[char], txt: &[char]) -> bool {
+        match (pat.first(), txt.first()) {
+            (None, None) => true,
+            (Some('*'), _) => {
+                reference_glob_matches(&pat[1..], txt)
+                    || (!txt.is_empty() && reference_glob_matches(pat, &txt[1..]))
+            }
+            (Some('?'), Some(_)) => reference_glob_matches(&pat[1..], &txt[1..]),
+            (Some(p), Some(t)) if p == t => reference_glob_matches(&pat[1..], &txt[1..]),
+            _ => false,
+        }
+    }
+
     #[test]
-    fn wildcard_and_substring_matching() {
+    fn wildcard_and_substring_matching_including_literal_stars() {
         assert!(wildcard_matches("auth", "reviews auth changes"));
         assert!(wildcard_matches("sec*watcher", "security-watcher"));
         assert!(wildcard_matches("dev-?", "dev-1"));
         assert!(!wildcard_matches("dev-?", "dev-12"));
         assert!(wildcard_matches("*AUTH*", "Reviews auth changes"));
+
+        // Regressions when text itself contains literal `*` (e.g. Markdown)
+        assert!(wildcard_matches("*", "*notes"));
+        assert!(wildcard_matches("*auth*", "**auth**"));
+        assert!(wildcard_matches("foo*", "foo*bar"));
+
+        // Exhaustive small-input check against simple recursive reference matcher
+        let alphabet = ['a', 'b', '*', '?'];
+        let mut patterns = vec![String::new()];
+        for len in 1..=3 {
+            let mut next = Vec::new();
+            for p in &patterns {
+                if p.len() == len - 1 {
+                    for &c in &alphabet {
+                        let mut s = p.clone();
+                        s.push(c);
+                        next.push(s);
+                    }
+                }
+            }
+            patterns.extend(next);
+        }
+        let texts = ["", "a", "*", "**", "*a", "a*b", "ab*", "**a**", "?*"];
+        for pat in &patterns {
+            if !pat.contains('*') && !pat.contains('?') {
+                continue;
+            }
+            let pc: Vec<char> = pat.chars().collect();
+            for txt in texts {
+                let tc: Vec<char> = txt.chars().collect();
+                assert_eq!(
+                    wildcard_matches(pat, txt),
+                    reference_glob_matches(&pc, &tc),
+                    "mismatch for pat={pat:?} txt={txt:?}"
+                );
+            }
+        }
     }
 }

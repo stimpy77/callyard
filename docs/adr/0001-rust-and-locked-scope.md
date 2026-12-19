@@ -20,7 +20,7 @@ The following scope and tooling decisions are locked:
 1. **Language:** Implement Callyard in **Rust** (Cargo workspace compiling into one native `callyard` binary, Rust 2024 edition), with thin TypeScript extensions (`pi`, `omp`, `opencode`), an `agy` plugin, and a tiny Swift macOS notification helper (`CallyardNotifier.app`).
 2. **Terminal hosts (`cmux classic` abandoned):** Support **`cmux 2`**, **`tmux`**, and **plain terminals**. `cmux classic` is explicitly dropped from scope; no macOS VM is required for `M3`.
 3. **Short command alias:** **`cyrd`** (created as a symlink to `callyard` by `callyard install`, removed by `callyard uninstall`).
-4. **Apple Developer membership:** **Deferred** until `M1` probe #8 (`ADR-0009`) empirically verifies whether an ad-hoc signed Swift `UNUserNotificationCenter` helper can break through macOS Focus (`timeSensitive`).
+4. **Apple Developer membership:** **Deferred** until `M1b-03` (`ADR-0011`) empirically verifies whether an ad-hoc signed Swift `UNUserNotificationCenter` helper can break through macOS Focus (`timeSensitive`).
 5. **Additions included in `M4`:** Include both **Do not disturb / quiet hours** (`dnd`, `quiet-hours`) and **Open Type-2 request tracking + single reminder** (`owed`) in `M4` alongside alerts and `callyard watch`.
 6. **Core operational prerequisites retained:** Two-windows single-receiver fence (`M2`/`M3`), sleep/wake-aware timers (`M3`), `N-1` wire/hook upgrade compatibility (`M6`), and 30-day `gone` marking + history retention + `callyard purge` (`M6`).
 7. **`list` aliases:** Keep all three explicitly listed in `docs/SPEC.md` L101: `list`, `who`, `ls`.
