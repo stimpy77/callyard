@@ -1,0 +1,17 @@
+[package]
+name = "callyard-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "callyard"
+path = "src/main.rs"
+
+[dependencies]
+callyard-daemon.workspace = true
+callyard-protocol.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

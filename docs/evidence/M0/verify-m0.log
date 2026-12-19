@@ -1,0 +1,135 @@
+==> Callyard verification gate for milestone: m0
+==> [1/5] Continuity files check
+==> [2/5] cargo fmt --check
+==> [3/5] cargo clippy --workspace --all-targets -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.14s
+==> [4/5] cargo test --workspace
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.13s
+     Running unittests src/lib.rs (target/debug/build/callyard-bridge/b9f3e92f628df25c/out/callyard_bridge-b9f3e92f628df25c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/callyard-cli/261bc5e16a941be2/out/callyard-261bc5e16a941be2)
+
+running 2 tests
+test tests::doc_handler_succeeds_for_known_and_fails_for_unknown ... ok
+test tests::parses_all_locked_aliases_and_doc_flags ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/callyard-daemon/91a52f97ce8f61f1/out/callyard_daemon-91a52f97ce8f61f1)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/callyard-harnesses/c67bbbd6adfcb9a1/out/callyard_harnesses-c67bbbd6adfcb9a1)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/callyard-hosts/ca257ef02af0cb9e/out/callyard_hosts-ca257ef02af0cb9e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/callyard-notify/39bedfadc8467d70/out/callyard_notify-39bedfadc8467d70)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/callyard-protocol/2d9d8ed59599fb87/out/callyard_protocol-2d9d8ed59599fb87)
+
+running 10 tests
+test format::tests::sanitizes_ansi_and_control_bytes ... ok
+test format::tests::formats_spec_examples_verbatim ... ok
+test docs::tests::renders_overview_and_all_message_types ... ok
+test name::tests::recipient_parsing_local_remote_and_all ... ok
+test format::tests::truncates_long_bodies_on_utf8_boundary ... ok
+test name::tests::member_name_validation_rules ... ok
+test types::tests::delivery_status_serializes_as_snake_case ... ok
+test types::tests::message_type_round_trip ... ok
+test name::tests::wildcard_and_substring_matching ... ok
+test types::tests::unknown_delivery_never_auto_retries ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/callyard-store/2db26828517cd6f8/out/callyard_store-2db26828517cd6f8)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/callyard-telemetry/93804068000b35e4/out/callyard_telemetry-93804068000b35e4)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/callyard-watch/4aabe40a3d5b7bd5/out/callyard_watch-4aabe40a3d5b7bd5)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests callyard_bridge
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests callyard_daemon
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests callyard_harnesses
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests callyard_hosts
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests callyard_notify
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests callyard_protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests callyard_store
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests callyard_telemetry
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests callyard_watch
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+==> [5/5] Embedded --doc smoke check
+==> M0 gate checks passed.

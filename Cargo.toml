@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/callyard-protocol",
+    "crates/callyard-store",
+    "crates/callyard-daemon",
+    "crates/callyard-harnesses",
+    "crates/callyard-hosts",
+    "crates/callyard-notify",
+    "crates/callyard-watch",
+    "crates/callyard-telemetry",
+    "crates/callyard-bridge",
+    "crates/callyard-cli",
+]
+
+[workspace.package]
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.85"
+
+[workspace.dependencies]
+callyard-protocol = { path = "crates/callyard-protocol" }
+callyard-daemon = { path = "crates/callyard-daemon" }
+
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"

@@ -1,0 +1,24 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Swift / macOS
+/adapters/swift-notifier/.build/
+/adapters/swift-notifier/.swiftpm/
+*.xcuserstate
+.DS_Store
+
+# TypeScript / Node / Bun adapters
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Local runtime / test artifacts
+*.db
+*.db-shm
+*.db-wal
+*.sock
+/probes/.tmp/
+.env
+.env.local
