@@ -11,13 +11,33 @@ Re-run the relevant probe suites on **either** trigger:
    - Any macOS / Linux / Windows OS upgrade affecting Seatbelt, `AF_UNIX`, `launchd`, or `UNUserNotificationCenter`.
    - Before cutting a milestone tag that depends on harness behavior (`M2a`, `M2b`, `M3`, `M4`, `M5`, `M6`, `M7`).
 
-### Rerunning the `M1a` Core Qualification Suite
+### Rerunning the `M1a` & `M1b` Qualification Suites
 ```sh
+# M1a core go/no-go probes
 ./probes/m1a/01-sandbox-transports.py
 ./probes/m1a/02-delivery-routes.py
 ./probes/m1a/03-operator-auth.py
 ./probes/m1a/04-session-auth.py
 ./scripts/verify-milestone.sh m1a
+
+# M1b remaining probes (all 6 harnesses + macOS Focus)
+python3 -B ./probes/m1b/test_common.py
+./probes/m1b/01-subagents-hooks-guidance.py
+./probes/m1b/02-clear-lineage.py
+./probes/m1b/04-ts-harness-smoke.py
+
+# M1b-03 full macOS Focus requalification sequence (bound to one run_id + probe_script_sha256 + common_lib_sha256 + macos_build + binary_sha256):
+# NOTE: `--phase static` clears prior live Focus phases and is a static build/signing/literal-/tmp-A/B check ONLY;
+# it does NOT regenerate docs/evidence/M1b/03-focus-alerts.{md,result.json} or satisfy milestone requalification!
+./probes/m1b/03-focus-alerts.py --phase static                               # starts a fresh run_id and invalidates prior Focus phases
+./probes/m1b/03-focus-alerts.py --phase focus-off                            # with macOS Focus OFF
+./probes/m1b/03-focus-alerts.py --phase focus-denied                         # with Focus ON and CallyardNotifierProbe NOT in Allowed Apps
+./probes/m1b/03-focus-alerts.py --phase focus-allowed                        # with same Focus ON and CallyardNotifierProbe IN Allowed Apps (prints request_id)
+./probes/m1b/03-focus-alerts.py --phase confirm-audible --request-id <id>    # strictly post-delivery operator audible confirmation bound to exact request_id
+./probes/m1b/03-focus-alerts.py --phase finalize                             # live-re-verifies digests/build/phases and writes authoritative .md + .result.json
+
+./scripts/verify-milestone.sh m1b
+/bin/bash ./scripts/test-verifier.sh
 ```
 *(Run probe scripts sequentially rather than concurrently so Claude Code's disposable-workspace trust/purge operations never contend on `~/.claude.json`.)*
 
@@ -32,28 +52,31 @@ Open a superseding or amended ADR under `docs/adr/` whenever a re-run observes:
 Every probe script in `probes/` MUST follow these six rules so results remain trustworthy, safe, and non-spoofable:
 
 1. **Protect the operator's real machine & sessions (`AGENTS.md` Rule #3):**
-   - Bypass terminal-host shims (e.g., invoke direct `/Users/<user>/.local/bin/{claude,codex,agy}` binaries, stripping `CMUX_*` and `ANTIGRAVITY_*` env vars) so probes test true outside-`cmux` behavior.
-   - Use short disposable `/tmp/cy-*` temp directories (`os.path.realpath`, keeping `AF_UNIX` paths well under macOS's 104-byte `sun_path` ceiling).
-   - For Codex: isolate into a disposable `CODEX_HOME` copying **only** `auth.json` (`0400`, read-only) and launching a disposable `codex app-server --listen unix://...` — never touch `~/.codex` or live daemons.
-   - For Claude Code: pass `--strict-mcp-config --setting-sources local --plugin-dir <tmp>` so user hooks/MCPs are never loaded; snapshot `~/.claude/settings.json` SHA-256 before and after (asserting zero diff); clean up disposable workspaces with `claude purge -y <ws>` in `finally:`.
+   - Use shared `probes/m1b/_common.py` helpers (`make_disposable_env()`, `ProfileWatchdog`, `ClaudeConfigGuard`, `AgySettingsGuard`, `safe_clean_agy_conversations()`, `RestartableUdsSQLiteBroker`, `derive_launch_metadata()`, `redact()`/`assert_redacted()`) — unit-tested via `python3 -B probes/m1b/test_common.py` (automatically executed by `scripts/verify-milestone.sh m1b`).
+   - Bypass terminal-host shims (e.g., invoke direct `/Users/<user>/.local/bin/{claude,codex,agy}` binaries, stripping inherited `CMUX_*`, `ANTIGRAVITY_*`, `CLAUDE*`, `CODEX_*`, `PI_*`, `OMP_*`, and `OPENCODE_*` overrides, including during `--version` detection) so probes test true outside-`cmux` behavior.
+   - Use short disposable `/tmp/cy-*` temp directories (`os.path.realpath`, keeping `AF_UNIX` paths well under macOS's 104-byte `sun_path` ceiling). All Callyard probe brokers are strictly UDS-only (`RestartableUdsSQLiteBroker` in `01`/`02` and `LocalUdsBroker` in `04` — zero Callyard broker TCP listening ports).
+   - Isolate every harness profile: `CODEX_HOME` (copying **only** `auth.json` `0400`), `PI_CODING_AGENT_DIR`, `OMP_CODING_AGENT_DIR` (seeding `setupVersion: 3` in disposable `config.yml`), and OpenCode `HOME` / `XDG_*` / `OPENCODE_DB`. `ProfileWatchdog` snapshots operator profile digests (`9` operator config files + pre-existing `agy` `brain/` IDs) before and after every probe and fails closed on drift.
+   - For Claude Code: ALWAYS pass `--strict-mcp-config --setting-sources local --plugin-dir <tmp>` so user hooks/MCPs are never loaded; wrap any `~/.claude.json` workspace-trust mutation inside `ClaudeConfigGuard` (exclusive `fcntl.flock`, `0600` durable backup before mutation, outermost `finally` atomic `0600` restoration with type-sensitive JSON comparison and pre-commit stat-race detection, preservation of external replacements including `{}` on originally-absent files, surgical preservation of concurrent operator edits occurring either before OR after `trust_workspace()`, `~/.claude/settings.json` SHA-256 tamper verification, and `claude purge -y <ws>` cleanup).
+   - For `agy`: wrap interactive workspaces inside `AgySettingsGuard` (type-sensitive JSON comparison + pre-commit stat-race detection so `trustedWorkspaces` strips ONLY disposable probe paths while preserving concurrent operator edits), use a private minimal runtime-env file (never dumping full `ANTIGRAVITY_*` credentials into a workspace), and clean ONLY probe-owned conversations via `safe_clean_agy_conversations()` (primary ownership from workspace-local hooks; secondary fallback enforces that `run_nonce` is strictly independent of `workspace_path` and requires structured `USER_INPUT` JSONL evidence containing `run_nonce` + workspace reference, preserving ambiguous or path-quoting conversations and never touching pre-existing `brain/` directories). **MANDATORY PRE-RUN REQUIREMENT BEFORE ANY FUTURE `agy` PROBE RUN (`M1b` Round 5 finding):** `agy 1.6.1` stores conversations as `<cid>.db` (not `<cid>.pb`) under `~/.gemini/antigravity-cli/conversations/`; before executing any future `agy` probe or re-qualification, update `safe_clean_agy_conversations()` in `probes/m1b/_common.py` to detect & delete probe-owned `<cid>.db` files (alongside `<cid>.pb` and `brain/<cid>/`) AND add a `.db` unit test in `probes/m1b/test_common.py` verifying non-empty `cleanup_rcs` and zero leftover probe `.db` files!
+   - For third-party `opencode serve`: document explicitly as a disposable third-party harness loopback listener only (NOT a Callyard broker port — production Callyard daemon opens zero network ports per `AGENTS.md` Rule #4 / `ADR-0004`), enforce generated Basic Auth (verifying unauthenticated `401`), and verify listener shutdown on cleanup.
    - For `tmux` tests: use an isolated server (`tmux -L cy-probe-<rand>`) and `kill-server` in `finally:`. Never inject commands into live `tmux` or `cmux` workspaces.
-   - Use fast, low-cost models (`haiku --effort low`, `gpt-6.1-terra` low, `gemini-helium-low`) for live verification turns.
+   - Use fast, low-cost models (`haiku --effort low`, `gpt-6.1-terra` low, `gemini-helium-low`, OpenScale `deepseek/deepseek-v4.1-flash`) for live verification turns.
 
 2. **Non-spoofable proof of execution:**
-   - Never treat echoed prompt text in a PTY as proof of an assistant turn. Ask the model to compute a simple transformed token (e.g., `41 + 17` → `CLAUDE_TURN_SUM_58`) and verify the transformed token in the harness's **transcript file or RPC item list** (`transcript.jsonl`, `thread/items/list`), not just raw terminal output.
-   - Verify pure idle delivery with **`0` stdin bytes written** after any one-time disposable workspace trust bootstrap.
+   - Never treat echoed prompt text in a PTY as proof of an assistant turn, and never insert the expected transformed answer literally into the request. Ask the model to compute a simple transformed token (e.g., `41 + 17` → `CLAUDE_TURN_SUM_58`) and verify the transformed token in the harness's **session-bound transcript file or RPC item list** (`transcript.jsonl`, `thread/items/list`), not just raw terminal output.
+   - Instrument every PTY write through a single counted `PtySession.write()` interface and verify pure idle delivery with **`stdin_bytes_written == 0`** after any one-time disposable workspace trust bootstrap; distinguish the **active VT100 viewport** strictly from scrollback.
    - Match TUI text resiliently against ANSI cursor-movement stripping (e.g., `"trust" in out and "folder" in out`, since TUI cursor moves may omit literal ASCII spaces).
-   - Never hardcode `"PASS"` strings in markdown summaries; render every status cell dynamically from measured booleans.
+   - Never hardcode `"PASS"` strings in markdown summaries; render every status cell dynamically from measured booleans and derive `sandbox_mode` / `permission_mode` directly from actual launch flags.
 
 3. **Joint qualification across transport, authority & identity (`ADR-0008`):**
    - Session-authentication probes MUST run over the **exact same `(harness, route, version, sandbox_mode)`** qualified by the sandbox-transport and isolation-audit probes — never mixing a restricted-sandbox transport pass with an unsandboxed identity pass.
 
-4. **Strict machine-readable verdicts (`scripts/verify-milestone.sh`):**
-   - Every probe emits both a human-readable `<group>.md` and a strict `<group>.result.json` with live `--version` stamps, unique `case_id`, matching `group`, milestone-scoped `.md`/`.log` `evidence_file`, and explicit `status` (`pass`, `fallback_verified`, `known_limitation_signed_off`, `candidate_failed`).
+4. **Strict machine-readable verdicts & typed observations (`scripts/verify-milestone.sh`):**
+   - Every probe emits both a structured human-readable `<group>.md` and a strict `<group>.result.json` with live `--version` stamps, unique `case_id` matching the closed milestone manifest, `probe_script_sha256` and `common_lib_sha256` bindings (present in both JSON and Markdown), closed-schema typed `observations` + raw-telemetry cross-checks independently recomputed by `scripts/verify-milestone.sh`, milestone-scoped non-symlinked `.md`/`.log` `evidence_file`, and explicit `status` (`pass`, `fallback_verified`, `known_limitation_signed_off`, `candidate_failed`).
    - Run `/bin/bash ./scripts/test-verifier.sh` whenever modifying verifier rules.
 
 5. **Mandatory redaction before committing:**
-   - Scrub `$HOME`, repo root, raw `/Users/<user>/` and `/home/<user>/` paths (to `<home>` / `<repo>`), API keys, tokens, and email addresses before writing `docs/evidence/`. `scripts/verify-milestone.sh` enforces zero raw home paths automatically.
+   - Scrub `$HOME`, repo root, raw `/Users/<user>` and `/home/<user>` paths (including terminal paths without trailing slash, JSON-escaped `\/Users\/`, `\uXXXX` Unicode character escapes, and URL-encoded `%2FUsers%2F` → `<home>` / `<repo>`), API keys/tokens (including `sk-...`, `github_pat_...`, case-insensitive `Bearer ...`, case-insensitive/short `Authorization: Basic ...`, and case-insensitive quoted JSON / env / YAML `*_API_KEY`/`*_TOKEN`/`*_SECRET` values), emails, and personal signing-identity names (recording only redacted identity counts/flags) before writing `docs/evidence/`. `scripts/verify-milestone.sh` enforces zero raw home paths and zero secret-token patterns automatically (including decoded JSON string literals and parsed `.json` trees).
 
 6. **Inert command-shaped text safety:**
    - Every delivery probe MUST send command-shaped untrusted text (e.g., `/callyard joinas spoofed` and `callyard brb --then 'touch <marker>'`) and verify zero human-origin escalation, zero operator mutation, and zero marker creation.

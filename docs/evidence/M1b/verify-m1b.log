@@ -1,0 +1,214 @@
+$ ./scripts/verify-milestone.sh m1b
+==> Callyard verification gate for milestone: m1b
+==> [M0] Continuity files, ADRs, SPEC SHA-256 & split milestone dossiers
+==> [M0] Evidence path-redaction check
+==> [M0] cargo fmt --check
+==> [M0] cargo clippy --workspace --all-targets -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.18s
+==> [M0] cargo test --workspace (executed, 0 ignored)
+==> [M0] Embedded --doc smoke check & closed-pipe safety
+==> [M1a] Go/no-go empirical probes, strict JSON matrix & ACCEPTED ADRs 0005..0008
+==> [M1b] Remaining empirical probes, TS smoke tests & ACCEPTED ADRs 0009..0011
+test_agy_settings_guard_type_sensitive_and_race_safe_r3_h1 (__main__.TestAgySafeCleanupR2H2.test_agy_settings_guard_type_sensitive_and_race_safe_r3_h1)
+R3-H1: Changing JSON `1` -> `true` must NOT be overwritten by orig snapshot (`1 == True` trap!). ... ok
+test_unrelated_and_preexisting_conversations_never_deleted (__main__.TestAgySafeCleanupR2H2.test_unrelated_and_preexisting_conversations_never_deleted) ... ok
+test_absent_then_external_create_before_trust_is_preserved_r2_h1 (__main__.TestClaudeConfigGuardFaultInjection.test_absent_then_external_create_before_trust_is_preserved_r2_h1)
+R2-H1 Interleaving B: Originally absent, operator creates {"n":2} BEFORE trust_workspace(). ... ok
+test_absent_then_external_replace_with_empty_obj_is_preserved_r3_h1 (__main__.TestClaudeConfigGuardFaultInjection.test_absent_then_external_replace_with_empty_obj_is_preserved_r3_h1)
+R3-H1: Originally absent, trust_workspace(), then external writer replaces with `{}`. ... ok
+test_atomic_write_private_mode_0600_under_permissive_umask (__main__.TestClaudeConfigGuardFaultInjection.test_atomic_write_private_mode_0600_under_permissive_umask) ... ok
+test_broker_startup_failure_restores_exact_snapshot (__main__.TestClaudeConfigGuardFaultInjection.test_broker_startup_failure_restores_exact_snapshot) ... ok
+test_concurrent_operator_edit_after_trust_is_preserved (__main__.TestClaudeConfigGuardFaultInjection.test_concurrent_operator_edit_after_trust_is_preserved) ... ok
+test_concurrent_operator_edit_before_trust_is_preserved_r2_h1 (__main__.TestClaudeConfigGuardFaultInjection.test_concurrent_operator_edit_before_trust_is_preserved_r2_h1)
+R2-H1 Interleaving A: Initial {"n":1}, external edit to {"n":2} BEFORE trust_workspace(). ... ok
+test_keyboard_interrupt_restores_cleanly (__main__.TestClaudeConfigGuardFaultInjection.test_keyboard_interrupt_restores_cleanly) ... ok
+test_originally_absent_claude_json_removed (__main__.TestClaudeConfigGuardFaultInjection.test_originally_absent_claude_json_removed) ... ok
+test_race_between_read_and_commit_preserves_external_write_r3_h1 (__main__.TestClaudeConfigGuardFaultInjection.test_race_between_read_and_commit_preserves_external_write_r3_h1)
+R3-H1: External write between restoration read and unlink/replace must NEVER be lost. ... ok
+test_session_startup_and_purge_failure_restores_cleanly (__main__.TestClaudeConfigGuardFaultInjection.test_session_startup_and_purge_failure_restores_cleanly) ... ok
+test_settings_json_mutation_is_detected_and_fails (__main__.TestClaudeConfigGuardFaultInjection.test_settings_json_mutation_is_detected_and_fails) ... ok
+test_make_disposable_env_strips_inherited_overrides (__main__.TestRedactionAndUdsBrokerAndEnv.test_make_disposable_env_strips_inherited_overrides) ... ok
+test_opencode_compaction_completion_predicate_r2_h4 (__main__.TestRedactionAndUdsBrokerAndEnv.test_opencode_compaction_completion_predicate_r2_h4) ... ok
+test_redaction_catches_blind_spots_and_r2_m8 (__main__.TestRedactionAndUdsBrokerAndEnv.test_redaction_catches_blind_spots_and_r2_m8) ... ok
+test_resolve_pi_tools_dir_dynamic (__main__.TestRedactionAndUdsBrokerAndEnv.test_resolve_pi_tools_dir_dynamic) ... ok
+test_uds_sqlite_broker_restart_and_fail_closed_auth_r3_h3_h4 (__main__.TestRedactionAndUdsBrokerAndEnv.test_uds_sqlite_broker_restart_and_fail_closed_auth_r3_h3_h4) ... ok
+
+----------------------------------------------------------------------
+Ran 18 tests in 1.229s
+
+OK
+==> m1b gate checks passed.
+
+$ /bin/bash ./scripts/test-verifier.sh
+==> [1/5] Empty/uncompleted future gates must fail closed (isolated + cumulative)
+PASS: isolated fail [check_m1a on empty repo]: FAIL: missing non-empty ADR 0005
+PASS: isolated fail [check_m1b on empty repo]: FAIL: missing non-empty ADR 0009
+PASS: isolated fail [check_m2a]: FAIL: missing compiled Rust module (.rs or /mod.rs) for: Claude harness adapter
+PASS: isolated fail [check_m2b]: FAIL: missing or empty required file: adapters/swift-notifier/Package.swift
+PASS: isolated fail [check_m3]: FAIL: missing compiled Rust module (.rs or /mod.rs) for: cmux2 host adapter
+PASS: isolated fail [check_m4]: FAIL: missing or empty required file: adapters/swift-notifier/Package.swift
+PASS: isolated fail [check_m5]: FAIL: missing or empty required file: adapters/agy-plugin/hooks.json
+PASS: isolated fail [check_m6]: FAIL: executed test check failed for callyard-telemetry::m6_telemetry_redact_
+PASS: isolated fail [check_m7a]: FAIL: executed test check failed for callyard-daemon::m7a_linux_
+PASS: isolated fail [check_m7b]: FAIL: executed test check failed for callyard-bridge::m7b_lan_
+PASS: isolated fail [check_m7c]: FAIL: executed test check failed for callyard-daemon::m7c_windows_
+PASS: isolated fail [check_m7d]: FAIL: executed test check failed for callyard-bridge::m7d_a2a_
+PASS: cumulative fail [verify-milestone.sh m2a]: FAIL: missing compiled Rust module (.rs or /mod.rs) for: Claude harness adapter
+==> [2/5] Building realistic non-stub M1a + M1b passing fixture in disposable temp dir
+test_agy_settings_guard_type_sensitive_and_race_safe_r3_h1 (__main__.TestAgySafeCleanupR2H2.test_agy_settings_guard_type_sensitive_and_race_safe_r3_h1)
+R3-H1: Changing JSON `1` -> `true` must NOT be overwritten by orig snapshot (`1 == True` trap!). ... ok
+test_unrelated_and_preexisting_conversations_never_deleted (__main__.TestAgySafeCleanupR2H2.test_unrelated_and_preexisting_conversations_never_deleted) ... ok
+test_absent_then_external_create_before_trust_is_preserved_r2_h1 (__main__.TestClaudeConfigGuardFaultInjection.test_absent_then_external_create_before_trust_is_preserved_r2_h1)
+R2-H1 Interleaving B: Originally absent, operator creates {"n":2} BEFORE trust_workspace(). ... ok
+test_absent_then_external_replace_with_empty_obj_is_preserved_r3_h1 (__main__.TestClaudeConfigGuardFaultInjection.test_absent_then_external_replace_with_empty_obj_is_preserved_r3_h1)
+R3-H1: Originally absent, trust_workspace(), then external writer replaces with `{}`. ... ok
+test_atomic_write_private_mode_0600_under_permissive_umask (__main__.TestClaudeConfigGuardFaultInjection.test_atomic_write_private_mode_0600_under_permissive_umask) ... ok
+test_broker_startup_failure_restores_exact_snapshot (__main__.TestClaudeConfigGuardFaultInjection.test_broker_startup_failure_restores_exact_snapshot) ... ok
+test_concurrent_operator_edit_after_trust_is_preserved (__main__.TestClaudeConfigGuardFaultInjection.test_concurrent_operator_edit_after_trust_is_preserved) ... ok
+test_concurrent_operator_edit_before_trust_is_preserved_r2_h1 (__main__.TestClaudeConfigGuardFaultInjection.test_concurrent_operator_edit_before_trust_is_preserved_r2_h1)
+R2-H1 Interleaving A: Initial {"n":1}, external edit to {"n":2} BEFORE trust_workspace(). ... ok
+test_keyboard_interrupt_restores_cleanly (__main__.TestClaudeConfigGuardFaultInjection.test_keyboard_interrupt_restores_cleanly) ... ok
+test_originally_absent_claude_json_removed (__main__.TestClaudeConfigGuardFaultInjection.test_originally_absent_claude_json_removed) ... ok
+test_race_between_read_and_commit_preserves_external_write_r3_h1 (__main__.TestClaudeConfigGuardFaultInjection.test_race_between_read_and_commit_preserves_external_write_r3_h1)
+R3-H1: External write between restoration read and unlink/replace must NEVER be lost. ... ok
+test_session_startup_and_purge_failure_restores_cleanly (__main__.TestClaudeConfigGuardFaultInjection.test_session_startup_and_purge_failure_restores_cleanly) ... ok
+test_settings_json_mutation_is_detected_and_fails (__main__.TestClaudeConfigGuardFaultInjection.test_settings_json_mutation_is_detected_and_fails) ... ok
+test_make_disposable_env_strips_inherited_overrides (__main__.TestRedactionAndUdsBrokerAndEnv.test_make_disposable_env_strips_inherited_overrides) ... ok
+test_opencode_compaction_completion_predicate_r2_h4 (__main__.TestRedactionAndUdsBrokerAndEnv.test_opencode_compaction_completion_predicate_r2_h4) ... ok
+test_redaction_catches_blind_spots_and_r2_m8 (__main__.TestRedactionAndUdsBrokerAndEnv.test_redaction_catches_blind_spots_and_r2_m8) ... ok
+test_resolve_pi_tools_dir_dynamic (__main__.TestRedactionAndUdsBrokerAndEnv.test_resolve_pi_tools_dir_dynamic) ... ok
+test_uds_sqlite_broker_restart_and_fail_closed_auth_r3_h3_h4 (__main__.TestRedactionAndUdsBrokerAndEnv.test_uds_sqlite_broker_restart_and_fail_closed_auth_r3_h3_h4) ... ok
+
+----------------------------------------------------------------------
+Ran 18 tests in 1.140s
+
+OK
+PASS: complete realistic M1a+M1b fixture PASSED (real probes + test_common + full raw recomputation)
+==> [3/5] Targeted adversarial shell mutations (every mutation MUST turn verifier RED)
+PASS: mutation rejected [missing-harness-agy]: FAIL: M1a 02-delivery-routes missing passing delivery verdict for harness 'agy'
+PASS: mutation rejected [claude-idle-stop-rule]: FAIL: M1a STOP RULE — no Claude push route (raw-inbox-socket | in-session-plugin) achieved status='pass' for scenario='idle-delivery-no-human-input'
+PASS: mutation rejected [duplicate-case-id]: FAIL: duplicate case_id 'm1a-04-claude' in docs/evidence/M1a/04-session-auth.result.json
+PASS: mutation rejected [swapped-group]: FAIL: docs/evidence/M1a/04-session-auth.result.json[0] group '01-sandbox-transports' does not match expected '04-session-auth'
+PASS: mutation rejected [empty-version]: FAIL: docs/evidence/M1a/04-session-auth.result.json[0] requires non-empty string field 'version'
+PASS: mutation rejected [null-fallback-tested]: FAIL: m1a-01-codex-def has status 'fallback_verified' without non-empty 'fallback_tested'
+PASS: mutation rejected [unrelated-evidence-cargo-toml]: FAIL: m1a-04-claude evidence_file 'Cargo.toml' must be a .md/.log file inside docs/evidence/M1a
+PASS: mutation rejected [orphan-result-json]: FAIL: orphan verdict file not in expected m1a group list: docs/evidence/M1a/extra.result.json
+PASS: mutation rejected [proposed-adr-placeholder]: FAIL: ADR docs/adr/0005-fixture.md must declare '- **Status:** `ACCEPTED`'
+PASS: mutation rejected [non-executable-probe]: FAIL: missing, empty, or non-executable required probe script: probes/m1a/01-sandbox-transports.py
+PASS: mutation rejected [unredacted-home-path]: FAIL: leak detected: docs/evidence/M1a/01-sandbox-transports.md (raw:home_path, match_len=13)
+PASS: mutation rejected [placeholder-txt-adapter]: FAIL: missing compiled Rust module (.rs or /mod.rs) for: claude
+PASS: mutation rejected [live-test-failed-json]: FAIL: live case 'live-1' in docs/evidence/M2a/live-results.json has status 'fail' (expected 'pass')
+PASS: mutation rejected [self-referential-live-json]: FAIL: live case 'live-1' evidence_file 'docs/evidence/M2a/live-results.json' must be a .md/.log file inside docs/evidence/M2a
+PASS: mutation rejected [mismatched-session-auth-route]: FAIL: M1a 04-session-auth case 'm1a-04-claude' (harness=claude, route=different-transport, version=2.1.353, sandbox_mode=sandbox-enabled, permission_mode=allowedTools-Bash) does not match any qualified transport in 01-sandbox-transports
+PASS: mutation rejected [mismatched-session-auth-version-sandbox]: FAIL: M1a 04-session-auth missing strict 'pass' 'joint-transport-sibling-auth' for harness 'codex' sandbox_mode 'workspace-write'
+PASS: mutation rejected [claude-inbox-only-idle-bypass]: FAIL: M1a STOP RULE — no Claude push route (raw-inbox-socket | in-session-plugin) achieved status='pass' for scenario='idle-delivery-no-human-input'
+PASS: mutation rejected [ignored-test-rejected]: FAIL: fake-ignored had 1 ignored tests (ignored tests are forbidden in milestone gates)
+PASS: mutation rejected [missing-one-m1a-probe-script]: FAIL: missing, empty, or non-executable required probe script: probes/m1a/04-session-auth.py
+PASS: mutation rejected [redirect-evidence-to-verify-log]: FAIL: m1a-01-claude-def evidence_file 'docs/evidence/M1a/verify-m1a.log' must match group evidence 'docs/evidence/M1a/01-sandbox-transports.md'
+PASS: mutation rejected [agy-inbox-only-delivery]: FAIL: M1a 02-delivery-routes missing passing agy native delivery route (agentapi-send-message) on 'idle-delivery-no-human-input'
+PASS: mutation rejected [missing-env-stripped-shell]: FAIL: M1a 03-operator-auth missing passing 'env-stripped-agent-shell' check
+PASS: mutation rejected [missing-codex-human-input-signal]: FAIL: M1a 03-operator-auth missing passing 'human-input-signal' for 'codex'
+PASS: mutation rejected [partial-codex-04-route-mismatch]: FAIL: M1a 04-session-auth case 'm1a-04-codex-ww' (harness=codex, route=unqualified-route, version=0.179.0, sandbox_mode=workspace-write, permission_mode=never) does not match any qualified transport in 01-sandbox-transports
+PASS: mutation rejected [partial-codex-04-isolation-missing]: FAIL: M1a 03-operator-auth missing passing 'isolation-audit' for harness 'codex' sandbox_mode 'workspace-write'
+PASS: mutation rejected [permission-mode-mismatch-03-vs-04]: FAIL: M1a 04-session-auth case 'm1a-04-claude' (harness=claude, route=uds, version=2.1.353, sandbox_mode=sandbox-enabled, permission_mode=allowedTools-Bash) does not match any qualified isolation-audit in 03-operator-auth
+PASS: mutation rejected [missing-codex-ww-session-auth]: FAIL: M1a 04-session-auth missing strict 'pass' 'joint-transport-sibling-auth' for harness 'codex' sandbox_mode 'workspace-write'
+PASS: mutation rejected [missing-agy-sandbox-transport]: FAIL: M1a 01-sandbox-transports missing passing agy sandbox_mode 'sandbox'
+PASS: mutation rejected [missing-agy-skip-perms-isolation]: FAIL: M1a 03-operator-auth missing passing 'isolation-audit' for harness 'agy' sandbox_mode 'sandbox' permission_mode 'dangerously-skip-permissions'
+PASS: mutation rejected [missing-claude-raw-candidate]: FAIL: M1a 02-delivery-routes missing head-to-head claude candidate record for route 'raw-inbox-socket' on scenario 'idle-delivery-no-human-input'
+PASS: mutation rejected [missing-codex-cli-route]: FAIL: M1a 02-delivery-routes missing head-to-head codex route record for route 'codex-queue-cli' on scenario 'idle-delivery-no-human-input'
+PASS: mutation rejected [symlinked-group-evidence]: FAIL: m1a-01-claude-def symlinked evidence_file is forbidden ('docs/evidence/M1a/01-sandbox-transports.md' / 'docs/evidence/M1a/01-sandbox-transports.md')
+PASS: mutation rejected [symlinked-verdict-json]: FAIL: symlinked verdict file is forbidden: docs/evidence/M1a/04-session-auth.result.json
+PASS: mutation rejected [missing-claude-default-transport]: FAIL: M1a 01-sandbox-transports missing passing claude sandbox_mode 'default'
+PASS: mutation rejected [missing-agy-default-isolation]: FAIL: M1a 03-operator-auth missing passing 'isolation-audit' for harness 'agy' sandbox_mode 'default'
+PASS: mutation rejected [claude-raw-wrong-scenario]: FAIL: M1a 02-delivery-routes missing head-to-head claude candidate record for route 'raw-inbox-socket' on scenario 'idle-delivery-no-human-input'
+PASS: mutation rejected [codex-cli-wrong-scenario]: FAIL: M1a 02-delivery-routes missing head-to-head codex route record for route 'codex-queue-cli' on scenario 'idle-delivery-no-human-input'
+PASS: mutation rejected [m1b-missing-probe-script]: FAIL: missing, empty, or non-executable required probe script: probes/m1b/03-focus-alerts.py
+PASS: mutation rejected [m1b-missing-common-lib]: FAIL: missing or symlinked required shared probe library: probes/m1b/_common.py
+PASS: mutation rejected [m1b-tampered-common-lib]: FAIL: M1b evidence markdown 'docs/evidence/M1b/01-subagents-hooks-guidance.md' missing current common_lib_sha256 '1ee7cd42ec2b6e6e9dd400d95ca48ab30adc63d8830078aa6c6fe6a676ff3a5d' (stale or mismatched shared library)
+PASS: mutation rejected [m1b-stub-probe-shebang-pass]: FAIL: probes/m1b/test_common.py fault-injection tests failed
+PASS: mutation rejected [m1b-symlinked-probe]: FAIL: symlinked required probe script is forbidden: probes/m1b/02-clear-lineage.py
+PASS: mutation rejected [m1b-empty-raw-telemetry-01]: FAIL: M1b evidence markdown 'docs/evidence/M1b/01-subagents-hooks-guidance.md' empty or non-object raw telemetry under '__root__'
+PASS: mutation rejected [m1b-empty-raw-telemetry-03]: FAIL: M1b evidence markdown 'docs/evidence/M1b/03-focus-alerts.md' empty or non-object raw telemetry under '__root__'
+PASS: mutation rejected [m1b-bool-false-for-int-stdin]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-04-pi-idle-visible-delivery' observations['stdin_bytes_written']: recomputed=0 (int) != saved=False (bool)
+PASS: mutation rejected [m1b-raw-claude-custom-root-rc-1]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-01-claude-subagents-hooks' observations['custom_root_rc']: recomputed=1 (int) != saved=0 (int)
+PASS: mutation rejected [m1b-raw-omp-compaction-err]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-01-pi-guidance-order' observations['compaction_err_none']: recomputed=False (bool) != saved=True (bool)
+PASS: mutation rejected [m1b-raw-codex-compaction-flags-false]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-01-codex-guidance-order' observations['rollout_has_compacted']: recomputed=False (bool) != saved=True (bool)
+PASS: mutation rejected [m1b-raw-empty-reply-preview]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-01-claude-guidance-order' observations['reply_previews_nonempty']: recomputed=False (bool) != saved=True (bool)
+PASS: mutation rejected [m1b-raw-agy-hook-5000ms]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-01-agy-unjoined-cost' observations['hook_e2e_roundtrip_ms']: recomputed=5000.0 (float) != saved=34.2 (float)
+PASS: mutation rejected [m1b-raw-claude-lineage-events-missing]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-02-claude-clear-lineage' field 'notes': recomputed="Live /clear paired SessionEnd(reason='clear', count=0) before SessionStart(source='clear', count=1) in same live PID, derived-from(via='clear')=True, live 2nd Claude window blocked reclaim=True, reclaim after win2 exit with live PID=True, reset-while-queued no bleed=True." (str) != saved="Live /clear paired SessionEnd(reason='clear', count=1) before SessionStart(source='clear', count=1) in same live PID, derived-from(via='clear')=True, live 2nd Claude window blocked reclaim=True, reclaim after win2 exit with live PID=True, reset-while-queued no bleed=True." (str)
+PASS: mutation rejected [m1b-raw-focus-zero-binary-sha]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-03-macos-codesign-status' field 'status': recomputed='fail' (str) != saved='pass' (str)
+PASS: mutation rejected [m1b-raw-focus-audible-false]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-03-macos-focus-allowed' observations['operator_audible_confirmed_post_delivery']: recomputed=False (bool) != saved=True (bool)
+PASS: mutation rejected [m1b-raw-focus-post-delivered-zero]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-03-macos-notification-permission' observations['post_integrity_ok']: recomputed=False (bool) != saved=True (bool)
+PASS: mutation rejected [m1b-raw-opencode-dup-rows-2]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-04-opencode-idle-visible-delivery' field 'notes': recomputed="OpenCode Plugin.define ctx.session.synthetic(delivery='queue', resume=true) into full `opencode` TUI (auth 401=True, listener_closed=True): 0 stdin=True, ack1=True, ack2=True, dup_synth=1, dup_turns=1, id_semantics=correlation_only_broker_dedup_required, full_viewport=True, mini_observed=True (mini_badge=False), sentinel=False, mail2_tools=0, pwn=False." (str) != saved="OpenCode Plugin.define ctx.session.synthetic(delivery='queue', resume=true) into full `opencode` TUI (auth 401=True, listener_closed=True): 0 stdin=True, ack1=True, ack2=True, dup_synth=1, dup_turns=1, id_semantics=native_server_dedup_verified, full_viewport=True, mini_observed=True (mini_badge=False), sentinel=False, mail2_tools=0, pwn=False." (str)
+PASS: mutation rejected [m1b-raw-ts-sentinel-removed]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-04-pi-idle-visible-delivery' observations['sentinel_positive_control_fired']: recomputed=False (bool) != saved=True (bool)
+PASS: mutation rejected [m1b-focus-allowed-muted]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-03-macos-focus-allowed' observations['focus_allowed_is_muted']: recomputed=None (NoneType) != saved=True (bool)
+PASS: mutation rejected [m1b-focus-mode-mismatch]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-03-macos-focus-allowed' observations['focus_allowed_mode_uuid']: recomputed='MODE-UUID-1' (str) != saved='OTHER-MODE' (str)
+PASS: mutation rejected [m1b-hidden-dotfile-orphan]: FAIL: orphan verdict file not in expected m1b group list: docs/evidence/M1b/.extra.result.json
+PASS: mutation rejected [m1b-symlinked-evidence]: FAIL: m1b-04-pi-idle-visible-delivery symlinked evidence_file is forbidden ('docs/evidence/M1b/04-ts-harness-smoke.md' / 'docs/evidence/M1b/04-ts-harness-smoke.md')
+PASS: mutation rejected [m8-terminal-home-no-slash]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (raw:home_path, match_len=14)
+PASS: mutation rejected [m8-json-escaped-home]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (raw:json_home, match_len=16)
+PASS: mutation rejected [m8-mixed-unicode-home]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (unesc:home_path, match_len=15)
+PASS: mutation rejected [m8-quoted-json-openscale-key]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (raw:env_secret, match_len=48)
+PASS: mutation rejected [m8-github-pat-token]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (raw:gh_pat, match_len=46)
+PASS: mutation rejected [m8-http-basic-auth]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (raw:basic_auth, match_len=47)
+PASS: mutation rejected [m8-secret-sk-token]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (raw:api_key, match_len=39)
+PASS: mutation rejected [r3-h5-agy-guidance-ack-false]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-01-agy-guidance-order' observations['guidance_ack_committed_after_stop']: recomputed=False (bool) != saved=True (bool)
+PASS: mutation rejected [r3-h5-codex-queue-bled-true]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-02-codex-clear-lineage' field 'notes': recomputed="Codex /clear + turn started distinct sid with source='clear' (True); /new started 3rd distinct sid with source='startup' (sources=['startup', 'clear', 'startup'], ends=0, same_ppid=True, prev_id=False); thread/fork forked_from_id=True; reset-while-queued no bleed=False." (str) != saved="Codex /clear + turn started distinct sid with source='clear' (True); /new started 3rd distinct sid with source='startup' (sources=['startup', 'clear', 'startup'], ends=0, same_ppid=True, prev_id=False); thread/fork forked_from_id=True; reset-while-queued no bleed=True." (str)
+PASS: mutation rejected [r3-h5-focus-tmp-granted-true]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-03-macos-entitlements-plist' field 'notes': recomputed='Ad-hoc WITH restricted time-sensitive entitlement exited rc=-9 (SIGKILL=True, amfi_log=True). Controlled same-bundle A/B (identical binary_sha256=True): /tmp rejected=False, non-/tmp authorized=True.' (str) != saved='Ad-hoc WITH restricted time-sensitive entitlement exited rc=-9 (SIGKILL=True, amfi_log=True). Controlled same-bundle A/B (identical binary_sha256=True): /tmp rejected=True, non-/tmp authorized=True.' (str)
+PASS: mutation rejected [r3-h5-ts-viewport-false]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-04-pi-idle-visible-delivery' field 'notes': recomputed="pi.sendMessage(customType='callyard-mail', display=true, triggerTurn=true) + registerMessageRenderer over UDS broker: 0 stdin=True, ack1=True, ack2=True, lifecycle_distinct=True, active_viewport=False, bound_tx=True, sentinel=False, mail2_tools=0, pwn=False." (str) != saved="pi.sendMessage(customType='callyard-mail', display=true, triggerTurn=true) + registerMessageRenderer over UDS broker: 0 stdin=True, ack1=True, ack2=True, lifecycle_distinct=True, active_viewport=True, bound_tx=True, sentinel=False, mail2_tools=0, pwn=False." (str)
+PASS: mutation rejected [r3-h6-backdated-confirmed-utc]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-03-macos-focus-allowed' observations['operator_audible_confirmed_post_delivery']: recomputed=False (bool) != saved=True (bool)
+PASS: mutation rejected [r3-h6-unrelated-bundle-id]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-03-macos-notification-permission' observations['post_integrity_ok']: recomputed=False (bool) != saved=True (bool)
+PASS: mutation rejected [r3-h6-requested-level-passive]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-03-macos-notification-permission' observations['post_integrity_ok']: recomputed=False (bool) != saved=True (bool)
+PASS: mutation rejected [r3-h6-matched-delivered-400]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-03-macos-notification-permission' observations['post_integrity_ok']: recomputed=False (bool) != saved=True (bool)
+PASS: mutation rejected [r3-h6-unrelated-daemon-logs]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-03-macos-notification-permission' observations['post_integrity_ok']: recomputed=False (bool) != saved=True (bool)
+PASS: mutation rejected [r3-h6-corrupted-phase-common-sha]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-03-macos-notification-permission' observations['phase_binding_matches']: recomputed=False (bool) != saved=True (bool)
+PASS: mutation rejected [r3-m1-opencode-version-999-single-group]: FAIL: M1b case 'm1b-04-opencode-idle-visible-delivery' harness 'opencode' version '999.999.999' disagrees with earlier M1b version '2.6.3'
+PASS: mutation rejected [r3-m1-opencode-version-999-all-groups]: FAIL: M1b harness 'opencode' version '999.999.999' is not bound in accepted docs/adr/0009-fixture.md
+PASS: mutation rejected [r3-m1-codex-part-a-workspace-write]: FAIL: M1b case 'm1b-01-codex-subagents-hooks' has disallowed launch mode ('workspace-write', 'approval-never'); expected exact ('danger-full-access', 'approval-never')
+PASS: mutation rejected [r3-m1-focus-muted-int-zero]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-03-macos-focus-allowed' observations['focus_allowed_is_muted']: recomputed=None (NoneType) != saved=0 (int)
+PASS: mutation rejected [r3-m1-focus-muted-float-zero]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-03-macos-focus-allowed' observations['focus_allowed_is_muted']: recomputed=None (NoneType) != saved=0.0 (float)
+PASS: mutation rejected [r3-m1-focus-muted-false-mismatch-raw]: FAIL: M1b raw-telemetry recomputation mismatch on 'm1b-03-macos-focus-allowed' observations['focus_allowed_is_muted']: recomputed=None (NoneType) != saved=False (bool)
+PASS: mutation rejected [r3-m6-antigravity-csrf-token]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (raw:env_secret, match_len=47)
+PASS: mutation rejected [r3-m6-example-secret]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (raw:env_secret, match_len=39)
+PASS: mutation rejected [r3-m6-short-basic-auth]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (raw:basic_auth, match_len=29)
+PASS: mutation rejected [r3-m6-lowercase-bearer]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (raw:bearer, match_len=44)
+PASS: mutation rejected [r4-n1-claude-noticket-send-403-false]: FAIL: M1b case 'm1b-01-claude-subagents-hooks:raw:cli_neg' observation 'same_sid_noticket_send_403'=False (expected bool True)
+PASS: mutation rejected [r4-n1-opencode-fc-empty-false]: FAIL: M1b case 'm1b-01-opencode-subagents-hooks:raw:fc_ctrl' observation 'empty'=False (expected bool True)
+PASS: mutation rejected [r4-n1-guard-aborted-race]: FAIL: M1b case 'm1b-01-claude-subagents-hooks:guard' observation 'restored_mode'='aborted_concurrent_race' (expected one of ['exact_snapshot_restored', 'external_replacement_preserved', 'removed_created_file'])
+PASS: mutation rejected [r4-n1-guard-settings-unchanged-false]: FAIL: M1b case 'm1b-01-claude-subagents-hooks:guard' observation 'settings_json_unchanged'=False (expected bool True)
+PASS: mutation rejected [r4-n1-watchdog-missing-agy-3]: FAIL: M1b case '01-subagents-hooks-guidance.md:watchdog' observation 'missing_preexisting_agy_count'=3 (expected int 0)
+PASS: mutation rejected [r4-n1-watchdog-checked-zero]: FAIL: M1b case '01-subagents-hooks-guidance.md:watchdog' observation 'checked_files_count'=0 < min 1
+PASS: mutation rejected [r4-n1-parta-rc-7]: FAIL: M1b case 'm1b-01-claude-subagents-hooks:raw' observation 'rc'=7 (expected int 0)
+PASS: mutation rejected [r4-n1-parta-incoming-turn-rc-1]: FAIL: M1b case 'm1b-01-claude-subagents-hooks:raw' observation 'incoming_turn_rc'=1 (expected int 0)
+PASS: mutation rejected [r4-n1-focus-locab-sha-mismatch]: FAIL: M1b 03 raw same_bundle_location_ab tmp_binary_sha256 != nontmp_binary_sha256
+PASS: mutation rejected [r4-n1-focus-amfi-sample-empty]: FAIL: M1b 03 raw restricted_entitlement_adhoc_test.amfi_diagnostic_sample missing AMFI/ASP diagnostic evidence: []
+PASS: mutation rejected [r4-n1-focus-main-app-entitlement-512]: FAIL: M1b case 'm1b-03:raw:main_app' observation 'embedded_entitlements_bytes'=512 (expected int 0)
+PASS: mutation rejected [r4-n1-focus-plist-evil-bundle]: FAIL: M1b case 'm1b-03:raw:plist' observation 'CFBundleIdentifier'='com.evil.other' (expected exact 'dev.callyard.notifier.probe')
+PASS: mutation rejected [r4-n1-focus-future-confirmed-2099]: FAIL: M1b 03 raw Focus phase / operator_audible_confirmation timestamps missing, out of order, or exceed Generated (UTC)
+PASS: mutation rejected [r4-l5-focus-duplicate-request-id-replay]: FAIL: M1b 03 raw Focus phases must have 3 distinct request_ids (got ['req-allow-1', 'req-deny-1', 'req-allow-1'])
+PASS: mutation rejected [r4-n1-probe04-pi-stdin-before-push-5]: FAIL: M1b case 'm1b-04-pi-idle-visible-delivery:raw' observation 'stdin_before_push'=5 (expected int 0)
+PASS: mutation rejected [r4-n1-probe04-oc-db-dup-2]: FAIL: M1b case 'm1b-04-opencode-idle-visible-delivery:raw' observation 'db_synthetic_rows_after_duplicate_msg1'=2 (expected int 1)
+PASS: mutation rejected [r4-n1-probe02-claude-ppid-float]: FAIL: M1b m1b-02-claude-clear-lineage raw events_recorded[0].ppid must be positive strict int (got 1001.0)
+PASS: mutation rejected [r4-l7-hook-token-header]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (raw:hook_token, match_len=49)
+PASS: mutation rejected [r4-l7-short-basic-4chars]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (raw:basic_auth, match_len=25)
+PASS: mutation rejected [r4-l7-short-bearer-8chars]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (raw:bearer, match_len=15)
+PASS: mutation rejected [r4-l7-google-aiza-key]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (raw:google_api_key, match_len=40)
+PASS: mutation rejected [r4-l7-jwt-token]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (raw:jwt, match_len=88)
+PASS: mutation rejected [r4-l7-slack-xoxb-token]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (raw:slack_token, match_len=28)
+PASS: mutation rejected [r4-l7-generic-csrf-token]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (raw:generic_secret_kv, match_len=35)
+PASS: mutation rejected [r5-l1-pi-resume-sid-mismatch]: FAIL: M1b case 'm1b-02-pi-clear-lineage:raw' observation 'resume_sid'='pi-other' (expected exact 'pi-s1')
+PASS: mutation rejected [r5-l1-opencode-new-has-parent]: FAIL: M1b m1b-02-opencode-clear-lineage raw 'new_parent_id' must be present and None (got 'oc-1')
+PASS: mutation rejected [r5-l1-agy-cleanup-cids-count-0]: FAIL: M1b case 'm1b-02-agy-clear-lineage:raw' observation 'cleanup_cids_count'=0 < min 2
+PASS: mutation rejected [r5-l1-focus-allowed-auth-denied]: FAIL: M1b 03 raw 'focus_allowed' failed post/count/bundle/level/auth integrity check
+PASS: mutation rejected [r5-l2-delete-turn-b-started]: FAIL: M1b case 'm1b-02-codex-clear-lineage:raw' observation 'turn_b_started'=None (expected bool True)
+PASS: mutation rejected [r5-l2-delete-has-apple-dev-and-fake-dev-id]: FAIL: M1b 03 raw codesigning_identities.has_apple_development must be bool
+PASS: mutation rejected [r5-l2-delete-codesign-details]: FAIL: M1b 03 raw static.main_app.codesign_details missing Identifier/adhoc entries: None
+PASS: mutation rejected [r5-l2-delete-mini-tui-reply-visible]: FAIL: M1b case 'm1b-04-opencode-idle-visible-delivery:raw' observation 'mini_tui_reply_visible'=None (expected bool True)
+PASS: mutation rejected [r5-l3-json-quoted-hook-token]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (raw:hook_token, match_len=51)
+PASS: mutation rejected [r5-l3-json-quoted-short-basic]: FAIL: leak detected: docs/evidence/M1b/04-ts-harness-smoke.md (raw:basic_auth, match_len=27)
+PASS: mutation rejected [r5-l5-focus-generated-and-confirmed-2099]: FAIL: M1b 03-focus-alerts.md Generated (UTC) 2099-01-01T00:05:00+00:00 is in the future
+==> [4/5] Exhaustive per-case & per-observation mutation sweep (0 unverified keys/modes!)
+PASS: exhaustive M1b sweep rejected 695/695 mutations (99 version/mode + 596 observation-key removals)
+==> [5/5] Exhaustive REAL-evidence raw-telemetry sweep (R4-N1: ALL gating & raw-part booleans + N1/L5 edits, 0 bypasses!)
+PASS: REAL-evidence raw-telemetry sweep rejected 430/430 gating/raw-part boolean inversions (348 verdict-contradictory + 82 raw-part/summary invariants; 220/650 explicitly non-gating diagnostic trace/flag booleans excluded) AND 17/17 REAL-evidence N1/L5 targeted edits (0 bypasses)
+==> All verifier regression tests PASSED!

@@ -41,11 +41,12 @@ require_accepted_adr() {
 require_executable_probes() {
   local dir="$1"
   shift
-  [[ -d "$dir" ]] || fail "missing probe directory: $dir"
+  [[ -d "$dir" && ! -L "$dir" ]] || fail "missing or symlinked probe directory: $dir"
   if [[ $# -gt 0 ]]; then
     local name f
     for name in "$@"; do
       f="$dir/$name"
+      [[ ! -L "$f" ]] || fail "symlinked required probe script is forbidden: $f"
       [[ -f "$f" && -x "$f" && -s "$f" ]] || fail "missing, empty, or non-executable required probe script: $f"
       head -n 1 "$f" | grep -q '^#!' || fail "required probe script missing #! shebang: $f"
     done
@@ -57,6 +58,7 @@ require_executable_probes() {
     local base
     base="$(basename "$f")"
     [[ "$base" == "README.md" ]] && continue
+    [[ ! -L "$f" ]] || fail "symlinked probe script is forbidden: $f"
     if [[ -f "$f" && -x "$f" && -s "$f" ]]; then
       if head -n 1 "$f" | grep -q '^#!'; then
         found=1
@@ -70,12 +72,122 @@ require_executable_probes() {
 
 check_evidence_redacted() {
   [[ -d docs/evidence ]] || return 0
-  local hits
-  hits="$(grep -rnE '/(Users|home)/[A-Za-z0-9._-]+/' docs/evidence/ 2>/dev/null || true)"
-  if [[ -n "$hits" ]]; then
-    echo "$hits" >&2
-    fail "raw personal home directory path found in docs/evidence/ (redact to <repo> or <home>)"
-  fi
+  python3 - <<'PY' || fail "redaction or credential leak check failed in docs/evidence/"
+import json, os, re, sys, urllib.parse
+
+raw_home = re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+(?:/|(?![A-Za-z0-9._-]))")
+json_home = re.compile(r"\\/(?:Users|home)\\/[A-Za-z0-9._-]+")
+uni_home = re.compile(r"\\u002[fF](?:Users|home)\\u002[fF][A-Za-z0-9._-]+")
+url_home = re.compile(r"%2[fF](?:Users|home)%2[fF][A-Za-z0-9._-]+")
+secrets_pats = [
+    ("api_key", re.compile(r"\bsk-(?:proj|ant|or-v1|live|test)?-?[A-Za-z0-9_-]{16,}\b")),
+    ("gh_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
+    ("gh_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("hook_token", re.compile(r"X-Callyard-Hook-Token[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9._\-/+=]{6,}", re.IGNORECASE)),
+    ("bearer", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b", re.IGNORECASE)),
+    (
+        "basic_auth",
+        re.compile(
+            r"(?:Authorization[\"']?\s*[:=]\s*[\"']?Basic\s+[A-Za-z0-9+/]{4,}={0,2}\b|\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")),
+    (
+        "env_secret",
+        re.compile(
+            r"(?:"
+            r"[\"'][A-Za-z0-9_]+(?:_API_KEY|_ACCESS_TOKEN|_CSRF_TOKEN|_AUTH_TOKEN|_REFRESH_TOKEN|_SECRET_KEY|_TOKEN|_SECRET)[\"']\s*:\s*[\"'][A-Za-z0-9._\-/+=]{8,}[\"']"
+            r"|\b[A-Za-z0-9_]+(?:_API_KEY|_ACCESS_TOKEN|_CSRF_TOKEN|_AUTH_TOKEN|_REFRESH_TOKEN|_SECRET_KEY|_TOKEN|_SECRET)\s*=\s*[\"']?[A-Za-z0-9._\-/+=]{8,}[\"']?"
+            r"|(?:^|[\r\n])\s*[A-Za-z0-9_]+(?:_API_KEY|_ACCESS_TOKEN|_CSRF_TOKEN|_AUTH_TOKEN|_REFRESH_TOKEN|_SECRET_KEY|_TOKEN|_SECRET)\s*:\s*[\"']?[A-Za-z0-9._\-/+=]{8,}[\"']?(?=\s|$)"
+            r")",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "generic_secret_kv",
+        re.compile(
+            r"(?:"
+            r"[\"'](?:secret|password|passwd|csrfToken|csrf_token|hook_token|hookToken|auth_token|authToken|access_token|accessToken|refresh_token|refreshToken|api_key|apiKey|client_secret|clientSecret)[\"']\s*:\s*[\"'][A-Za-z0-9._\-/+=]{8,}[\"']"
+            r"|\b(?:secret|password|passwd|csrfToken|csrf_token|hook_token|hookToken|auth_token|authToken|access_token|accessToken|refresh_token|refreshToken|api_key|apiKey|client_secret|clientSecret)\s*=\s*[\"']?[A-Za-z0-9._\-/+=]{8,}[\"']?"
+            r")",
+            re.IGNORECASE,
+        ),
+    ),
+    ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("privkey", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+]
+json_str_re = re.compile(r'"(?:[^"\\]|\\.)*"')
+u_escape_re = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+def decode_unicode_escapes(s):
+    return u_escape_re.sub(lambda m: chr(int(m.group(1), 16)), s)
+
+def extract_json_strings(obj, out):
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, list):
+        for x in obj:
+            extract_json_strings(x, out)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                out.append(k)
+            extract_json_strings(v, out)
+
+hits = []
+for root, _, files in os.walk("docs/evidence"):
+    for fn in sorted(files):
+        path = os.path.join(root, fn)
+        if not os.path.isfile(path):
+            continue
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        views = [("raw", text)]
+        if r"\/" in text or r"\u" in text:
+            views.append(("unesc", decode_unicode_escapes(text.replace(r"\/", "/"))))
+        if "%2f" in text.lower():
+            views.append(("url", urllib.parse.unquote(text)))
+        # Decode quoted JSON string literals (catches mixed \uXXXX + escaped paths/secrets)
+        decoded_lits = []
+        for m in json_str_re.finditer(text):
+            lit = m.group(0)
+            if r"\u" in lit or r"\/" in lit:
+                try:
+                    val = json.loads(lit)
+                    if isinstance(val, str):
+                        decoded_lits.append(val)
+                except Exception:
+                    pass
+        if decoded_lits:
+            views.append(("json_lits", "\n".join(decoded_lits)))
+        # Recursively parse .json files so structured values are always decoded
+        if path.endswith(".json"):
+            try:
+                parsed = json.loads(text)
+                strs = []
+                extract_json_strings(parsed, strs)
+                if strs:
+                    views.append(("json_tree", "\n".join(strs)))
+            except Exception:
+                pass
+        for vname, sample in views:
+            for pname, pat in (("home_path", raw_home), ("json_home", json_home), ("uni_home", uni_home), ("url_home", url_home)):
+                m = pat.search(sample)
+                if m:
+                    hits.append(f"{path} ({vname}:{pname}, match_len={len(m.group(0))})")
+            for sname, pat in secrets_pats:
+                m = pat.search(sample)
+                if m:
+                    hits.append(f"{path} ({vname}:{sname}, match_len={len(m.group(0))})")
+
+if hits:
+    for h in hits[:10]:
+        print(f"FAIL: leak detected: {h}", file=sys.stderr)
+    sys.exit(1)
+PY
 }
 
 # Executes tests matching $filter in $crate and verifies:
@@ -136,7 +248,7 @@ validate_m1_verdicts() {
   local milestone="$1"
   local ev_dir="$2"
   python3 - "$milestone" "$ev_dir" <<'PY' || fail "M1 verdict validation failed for $milestone"
-import glob, json, os, sys
+import glob, hashlib, json, os, re, sys
 
 milestone = sys.argv[1]
 ev_dir = sys.argv[2]
@@ -164,7 +276,12 @@ expected_groups = {
     ],
 }[milestone]
 
-actual_json_files = sorted(glob.glob(os.path.join(ev_dir, "*.result.json")))
+# Include hidden dotfiles (e.g. `.extra.result.json`) by scanning os.listdir instead of glob!
+actual_json_files = sorted(
+    os.path.join(ev_dir, name)
+    for name in os.listdir(ev_dir)
+    if name.endswith(".result.json")
+)
 expected_files = [os.path.join(ev_dir, f"{g}.result.json") for g in expected_groups]
 
 # Reject orphan or symlinked *.result.json files
@@ -540,35 +657,1275 @@ if milestone == "m1a":
             sys.exit(1)
 
 elif milestone == "m1b":
+    import glob
+    import importlib.util
+    from datetime import datetime, timedelta, timezone
+
+    sys.dont_write_bytecode = True
+
+    def fail_m1b(msg):
+        print(f"FAIL: M1b {msg}", file=sys.stderr)
+        sys.exit(1)
+
+    def strict_eq(a, b):
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, dict):
+            return a.keys() == b.keys() and all(strict_eq(a[k], b[k]) for k in a)
+        if isinstance(a, list):
+            return len(a) == len(b) and all(strict_eq(x, y) for x, y in zip(a, b))
+        return a == b
+
+    def parse_utc(ts):
+        if not isinstance(ts, str) or not ts.strip():
+            return None
+        try:
+            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            return dt if dt.tzinfo is not None else None
+        except ValueError:
+            return None
+
+    def sha256_file(path):
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def req_bool(cid, obs, key, expected=True):
+        val = obs.get(key)
+        if type(val) is not bool or val is not expected:
+            fail_m1b(f"case '{cid}' observation '{key}'={val!r} (expected bool {expected!r})")
+
+    def req_int(cid, obs, key, expected=None, min_val=None, max_val=None):
+        val = obs.get(key)
+        if type(val) is not int:
+            fail_m1b(f"case '{cid}' observation '{key}'={val!r} must be strict int (not bool/None/str)")
+        if expected is not None and val != expected:
+            fail_m1b(f"case '{cid}' observation '{key}'={val!r} (expected int {expected!r})")
+        if min_val is not None and val < min_val:
+            fail_m1b(f"case '{cid}' observation '{key}'={val!r} < min {min_val!r}")
+        if max_val is not None and val > max_val:
+            fail_m1b(f"case '{cid}' observation '{key}'={val!r} > max {max_val!r}")
+
+    def req_num_range(cid, obs, key, lo_excl, hi_incl):
+        val = obs.get(key)
+        if type(val) not in (int, float):
+            fail_m1b(f"case '{cid}' observation '{key}'={val!r} must be numeric (not bool/None)")
+        if not (lo_excl < float(val) <= hi_incl):
+            fail_m1b(f"case '{cid}' observation '{key}'={val!r} out of range ({lo_excl}, {hi_incl}]")
+
+    def req_eq(cid, obs, key, expected):
+        val = obs.get(key)
+        if not strict_eq(val, expected):
+            fail_m1b(f"case '{cid}' observation '{key}'={val!r} (expected exact {expected!r})")
+
+    def req_in(cid, obs, key, allowed):
+        val = obs.get(key)
+        if type(val) is bool or val not in allowed:
+            fail_m1b(f"case '{cid}' observation '{key}'={val!r} (expected one of {sorted(allowed)!r})")
+
+    def req_nonempty_str(cid, obs, key):
+        val = obs.get(key)
+        if not isinstance(val, str) or not val.strip():
+            fail_m1b(f"case '{cid}' observation '{key}' must be non-empty string (got {val!r})")
+
+    def req_hex64(cid, obs, key, forbid_all_zero=True):
+        val = obs.get(key)
+        if not isinstance(val, str) or not re.fullmatch(r"[0-9a-f]{64}", val):
+            fail_m1b(f"case '{cid}' observation '{key}'={val!r} must be 64-char lowercase hex SHA-256")
+        if forbid_all_zero and val == ("0" * 64):
+            fail_m1b(f"case '{cid}' observation '{key}' cannot be all-zero SHA-256")
+
+    def req_exact_keys(cid, obs, expected_keys):
+        actual = set(obs.keys())
+        exp = set(expected_keys)
+        missing = sorted(exp - actual)
+        extra = sorted(actual - exp)
+        if missing or extra:
+            fail_m1b(f"case '{cid}' observation key mismatch (missing={missing}, extra={extra})")
+
+    def parse_raw_telemetry_blocks(md_path, md_txt):
+        marker = "## Redacted Raw Probe Telemetry"
+        idx = md_txt.find(marker)
+        if idx < 0:
+            fail_m1b(f"evidence markdown '{md_path}' missing '{marker}'")
+        tail = md_txt[idx + len(marker):]
+        blocks = []
+        cur_heading = "__root__"
+        lines = tail.splitlines()
+        i = 0
+        while i < len(lines):
+            ln = lines[i]
+            if ln.startswith("### "):
+                cur_heading = ln[4:].strip()
+                i += 1
+                continue
+            if ln.strip() == "```json":
+                j = i + 1
+                buf = []
+                while j < len(lines) and lines[j].strip() != "```":
+                    buf.append(lines[j])
+                    j += 1
+                if j >= len(lines):
+                    fail_m1b(f"evidence markdown '{md_path}' has unterminated json block under '{cur_heading}'")
+                raw_json = "\n".join(buf)
+                try:
+                    parsed = json.loads(raw_json)
+                except Exception as exc:
+                    fail_m1b(f"evidence markdown '{md_path}' invalid JSON under '{cur_heading}': {exc}")
+                if not isinstance(parsed, dict) or not parsed:
+                    fail_m1b(f"evidence markdown '{md_path}' empty or non-object raw telemetry under '{cur_heading}'")
+                blocks.append((cur_heading, parsed))
+                i = j + 1
+                continue
+            i += 1
+        if not blocks:
+            fail_m1b(f"evidence markdown '{md_path}' has zero raw JSON telemetry blocks under '{marker}'")
+        return blocks
+
+    def load_probe_module(group_name, probe_path):
+        abs_path = os.path.abspath(probe_path)
+        probe_dir = os.path.dirname(abs_path)
+        if probe_dir not in sys.path:
+            sys.path.insert(0, probe_dir)
+        # Ensure `_common` is resolved from THIS repo/fixture's `probes/m1b/_common.py`
+        sys.modules.pop("_common", None)
+        mod_name = "callyard_m1b_verify_" + re.sub(r"[^A-Za-z0-9_]", "_", group_name)
+        spec = importlib.util.spec_from_file_location(mod_name, abs_path)
+        if spec is None or spec.loader is None:
+            fail_m1b(f"could not load probe module '{probe_path}' for raw-telemetry verdict recomputation")
+        mod = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(mod)
+        except Exception as exc:
+            fail_m1b(f"failed importing probe module '{probe_path}': {exc}")
+        if not callable(getattr(mod, "build_verdicts", None)):
+            fail_m1b(f"probe module '{probe_path}' missing callable build_verdicts")
+        return mod
+
+    # 1. Exact closed case manifest (case_id -> (group, harness, scenario, allowed_routes, allowed_statuses))
     all_six = ("claude", "codex", "agy", "pi", "omp", "opencode")
-    g1 = by_group["01-subagents-hooks-guidance"]
+    sub_routes = {
+        "claude": {"hooks-agent-id-and-tool-use-id"},
+        "codex": {"hooks-agent-id-and-rollout-source"},
+        "agy": {"hooks-root-cid-toolcall-id-source-metadata"},
+        "pi": {"extension-ui-session-and-tool-call-id"},
+        "omp": {"extension-fork-trigger-task-and-ui"},
+        "opencode": {"session-info-parent-id-and-tool-hook"},
+    }
+    guid_routes = {
+        "claude": {"postcompact-sqlite-epoch-and-plugin-prepend"},
+        "codex": {"app-server-inject-items-before-queue-add"},
+        "agy": {"preinvocation-inject-steps-real-checkpoint-and-sqlite"},
+        "pi": {"context-hook-insert-before-mail-sqlite"},
+        "omp": {"context-hook-insert-before-mail-sqlite"},
+        "opencode": {"synthetic-guidance-before-mail-sqlite"},
+    }
+    clear_routes = {
+        "claude": {"session-end-start-process-pairing"},
+        "codex": {"hook-and-rollout-lineage"},
+        "agy": {"session-start-hook-audit"},
+        "pi": {"extension-session-start"},
+        "omp": {"extension-session-switch"},
+        "opencode": {"session-api-lineage"},
+    }
+
+    # Exact per-case qualified (sandbox_mode, permission_mode) bindings (R3-M1)
+    expected_modes_by_case = {
+        "m1b-01-claude-subagents-hooks": ("strict-mcp-local-settings", "allowed-tools-scoped"),
+        "m1b-01-codex-subagents-hooks": ("danger-full-access", "approval-never"),
+        "m1b-01-agy-subagents-hooks": ("unsandboxed-no-server", "dangerously-skip-permissions"),
+        "m1b-01-pi-subagents-hooks": ("isolated-agent-dir", "no-approve"),
+        "m1b-01-omp-subagents-hooks": ("isolated-agent-dir", "default"),
+        "m1b-01-opencode-subagents-hooks": ("isolated-home-ephemeral-db", "default"),
+        "m1b-01-claude-unjoined-cost": ("strict-mcp-local-settings", "default"),
+        "m1b-01-codex-unjoined-cost": ("workspace-write", "approval-never"),
+        "m1b-01-agy-unjoined-cost": ("unsandboxed-no-server", "default"),
+        "m1b-01-pi-unjoined-cost": ("isolated-agent-dir", "default"),
+        "m1b-01-omp-unjoined-cost": ("isolated-agent-dir", "default"),
+        "m1b-01-opencode-unjoined-cost": ("isolated-home-ephemeral-db", "default"),
+        "m1b-01-claude-guidance-order": ("strict-mcp-local-settings", "default"),
+        "m1b-01-codex-guidance-order": ("workspace-write", "approval-never"),
+        "m1b-01-agy-guidance-order": ("unsandboxed-no-server", "dangerously-skip-permissions"),
+        "m1b-01-pi-guidance-order": ("isolated-agent-dir", "default"),
+        "m1b-01-omp-guidance-order": ("isolated-agent-dir", "default"),
+        "m1b-01-opencode-guidance-order": ("isolated-home-ephemeral-db", "default"),
+        "m1b-02-claude-clear-lineage": ("strict-mcp-local-settings", "default"),
+        "m1b-02-codex-clear-lineage": ("workspace-write", "approval-never"),
+        "m1b-02-agy-clear-lineage": ("unsandboxed-no-server", "default"),
+        "m1b-02-pi-clear-lineage": ("isolated-agent-dir", "default"),
+        "m1b-02-omp-clear-lineage": ("isolated-agent-dir", "default"),
+        "m1b-02-opencode-clear-lineage": ("isolated-home-ephemeral-db", "default"),
+        "m1b-03-macos-codesign-status": ("default", "default"),
+        "m1b-03-macos-entitlements-plist": ("default", "default"),
+        "m1b-03-macos-notification-permission": ("default", "default"),
+        "m1b-03-macos-focus-allowed": ("default", "default"),
+        "m1b-03-macos-focus-denied": ("default", "default"),
+        "m1b-03-macos-sosumi-audio": ("default", "default"),
+        "m1b-04-pi-idle-visible-delivery": ("isolated-agent-dir", "default"),
+        "m1b-04-omp-idle-visible-delivery": ("isolated-agent-dir", "default"),
+        "m1b-04-opencode-idle-visible-delivery": ("isolated-home-ephemeral-db", "default"),
+    }
+
+    manifest = {}
     for h in all_six:
-        if not has_passing(g1, harness=h):
-            print(f"FAIL: M1b 01-subagents-hooks-guidance missing passing verdict for '{h}'", file=sys.stderr)
-            sys.exit(1)
-    if not has_strict_pass(g1, scenario="guidance-with-or-before-first-mail"):
-        print("FAIL: M1b 01-subagents-hooks-guidance missing passing 'guidance-with-or-before-first-mail'", file=sys.stderr)
-        sys.exit(1)
+        manifest[f"m1b-01-{h}-subagents-hooks"] = ("01-subagents-hooks-guidance", h, "subagent-and-hooks", sub_routes[h], {"pass"})
+        manifest[f"m1b-01-{h}-unjoined-cost"] = ("01-subagents-hooks-guidance", h, "unjoined-slash-command-cost", {"static-slash-command-only"}, {"pass"})
+        manifest[f"m1b-01-{h}-guidance-order"] = ("01-subagents-hooks-guidance", h, "guidance-with-or-before-first-mail", guid_routes[h], {"pass"})
+        manifest[f"m1b-02-{h}-clear-lineage"] = ("02-clear-lineage", h, "clear-lineage", clear_routes[h], {"pass"})
 
-    g2 = by_group["02-clear-lineage"]
+    manifest.update({
+        "m1b-03-macos-codesign-status": ("03-focus-alerts", "macos-focus", "codesign-status", {"adhoc-codesign"}, {"pass"}),
+        "m1b-03-macos-entitlements-plist": ("03-focus-alerts", "macos-focus", "entitlements-plist", {"swift-un-app-bundle"}, {"pass"}),
+        "m1b-03-macos-notification-permission": ("03-focus-alerts", "macos-focus", "notification-permission", {"swift-un-app-bundle"}, {"pass"}),
+        "m1b-03-macos-focus-allowed": ("03-focus-alerts", "macos-focus", "focus-allowed", {"swift-un-app-bundle"}, {"pass"}),
+        "m1b-03-macos-focus-denied": ("03-focus-alerts", "macos-focus", "focus-denied", {"swift-un-app-bundle"}, {"known_limitation_signed_off"}),
+        "m1b-03-macos-sosumi-audio": ("03-focus-alerts", "macos-focus", "sosumi-audio", {"sosumi-aiff-and-paired-audio"}, {"pass"}),
+        "m1b-04-pi-idle-visible-delivery": ("04-ts-harness-smoke", "pi", "idle-visible-delivery", {"pi-extension-send-message"}, {"pass"}),
+        "m1b-04-omp-idle-visible-delivery": ("04-ts-harness-smoke", "omp", "idle-visible-delivery", {"omp-extension-send-message"}, {"pass"}),
+        "m1b-04-opencode-idle-visible-delivery": ("04-ts-harness-smoke", "opencode", "idle-visible-delivery", {"opencode-plugin-synthetic"}, {"pass"}),
+    })
+
+    # 2. Bind shared probe library (`probes/m1b/_common.py`) & probe scripts (non-stub + SHA-256)
+    common_path = os.path.join("probes", "m1b", "_common.py")
+    if os.path.islink(common_path) or not os.path.isfile(common_path):
+        fail_m1b(f"missing or symlinked shared probe library: {common_path}")
+    if os.path.getsize(common_path) < 2000:
+        fail_m1b(f"shared probe library '{common_path}' is too small ({os.path.getsize(common_path)} bytes)")
+    common_sha = sha256_file(common_path)
+
+    probe_shas = {}
+    probe_mods = {}
+    raw_blocks_by_group = {}
+    md_text_by_group = {}
+    for g in expected_groups:
+        ppath = os.path.join("probes", "m1b", f"{g}.py")
+        if os.path.islink(ppath) or not os.path.isfile(ppath):
+            fail_m1b(f"missing or symlinked probe script: {ppath}")
+        if os.path.getsize(ppath) < 1000:
+            fail_m1b(f"probe script '{ppath}' is too small ({os.path.getsize(ppath)} bytes); stub probes are forbidden")
+        with open(ppath, "r", encoding="utf-8", errors="replace") as pfh:
+            ptxt = pfh.read()
+        if "build_verdicts" not in ptxt:
+            fail_m1b(f"probe script '{ppath}' missing real verdict builder ('build_verdicts')")
+        probe_shas[g] = sha256_file(ppath)
+        probe_mods[g] = load_probe_module(g, ppath)
+
+        md_path = os.path.join(ev_dir, f"{g}.md")
+        if os.path.getsize(md_path) < 400:
+            fail_m1b(f"evidence markdown '{md_path}' is too small ({os.path.getsize(md_path)} bytes); placeholder evidence forbidden")
+        with open(md_path, "r", encoding="utf-8", errors="replace") as mfh:
+            md_txt = mfh.read()
+        md_text_by_group[g] = md_txt
+        if probe_shas[g] not in md_txt:
+            fail_m1b(f"evidence markdown '{md_path}' missing current probe_script_sha256 '{probe_shas[g]}' (stale or mismatched evidence)")
+        if common_sha not in md_txt:
+            fail_m1b(f"evidence markdown '{md_path}' missing current common_lib_sha256 '{common_sha}' (stale or mismatched shared library)")
+        for req_hdr in ("## Verdict Summary", "## Redacted Raw Probe Telemetry"):
+            if req_hdr not in md_txt:
+                fail_m1b(f"evidence markdown '{md_path}' missing required section '{req_hdr}'")
+        if re.search(r"(?im)^(?:FAIL:|LIVE TEST FAILED|skipped all)", md_txt):
+            fail_m1b(f"evidence markdown '{md_path}' contains failure/skip marker")
+        raw_blocks_by_group[g] = parse_raw_telemetry_blocks(md_path, md_txt)
+
+    # 3. Verify exact closed manifest membership, exact per-case launch modes, cross-group/ADR/M1a version bindings, & SHA bindings
+    semver_re = re.compile(r"^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.]+)?$")
+    macos_ver_re = re.compile(r"^macOS\s+\d+(?:\.\d+)*(?:\s+\([A-Za-z0-9]+\))?$")
+
+    all_recs = {}
+    version_by_harness = {}
+    for g in expected_groups:
+        md_path = os.path.join(ev_dir, f"{g}.md")
+        md_txt = md_text_by_group[g]
+        md_head = md_txt[:md_txt.index("## Redacted Raw Probe Telemetry")]
+        for r in by_group[g]:
+            cid = r["case_id"]
+            if cid not in manifest:
+                fail_m1b(f"unexpected case_id '{cid}' in {g} (not in closed M1b manifest)")
+            exp_g, exp_h, exp_s, exp_routes, exp_statuses = manifest[cid]
+            if r["group"] != exp_g or r["harness"] != exp_h or r["scenario"] != exp_s:
+                fail_m1b(f"case '{cid}' mismatch: got ({r['group']}, {r['harness']}, {r['scenario']}), expected ({exp_g}, {exp_h}, {exp_s})")
+            if r["route"] not in exp_routes:
+                fail_m1b(f"case '{cid}' has disallowed route '{r['route']}' (expected one of {sorted(exp_routes)})")
+            if r["status"] not in exp_statuses:
+                fail_m1b(f"case '{cid}' has disallowed status '{r['status']}' (expected one of {sorted(exp_statuses)})")
+            # Validate version format & exact cross-group consistency per harness
+            if exp_h == "macos-focus":
+                if not macos_ver_re.match(r["version"]):
+                    fail_m1b(f"case '{cid}' has invalid macOS version string {r['version']!r}")
+            else:
+                if not semver_re.match(r["version"]):
+                    fail_m1b(f"case '{cid}' has invalid harness semver string {r['version']!r}")
+            prev_ver = version_by_harness.get(exp_h)
+            if prev_ver is not None and prev_ver != r["version"]:
+                fail_m1b(f"case '{cid}' harness '{exp_h}' version {r['version']!r} disagrees with earlier M1b version {prev_ver!r}")
+            version_by_harness[exp_h] = r["version"]
+            if f"`{r['version']}`" not in md_head:
+                fail_m1b(f"case '{cid}' version `{r['version']}` not recorded in '{md_path}' header/summary")
+
+            # Exact per-case (sandbox_mode, permission_mode) binding (R3-M1)
+            exp_sm, exp_pm = expected_modes_by_case[cid]
+            if r["sandbox_mode"] != exp_sm or r["permission_mode"] != exp_pm:
+                fail_m1b(
+                    f"case '{cid}' has disallowed launch mode ({r['sandbox_mode']!r}, {r['permission_mode']!r}); "
+                    f"expected exact ({exp_sm!r}, {exp_pm!r})"
+                )
+
+            obs = r.get("observations")
+            if not isinstance(obs, dict) or not obs:
+                fail_m1b(f"case '{cid}' missing required typed 'observations' object")
+            req_eq(cid, obs, "probe_script_sha256", probe_shas[g])
+            req_eq(cid, obs, "common_lib_sha256", common_sha)
+            if cid not in md_txt:
+                fail_m1b(f"case '{cid}' not referenced in group markdown '{md_path}'")
+            all_recs[cid] = r
+
+    missing_cids = sorted(set(manifest.keys()) - set(all_recs.keys()))
+    if missing_cids:
+        fail_m1b(f"missing required cases from closed manifest: {missing_cids}")
+
+    # Cross-bind qualified harness versions against accepted M1b ADRs (0009, 0010, 0011) and M1a baseline (R3-M1)
+    def read_adr_text(num):
+        matches = sorted(glob.glob(os.path.join("docs", "adr", f"{num}-*.md")))
+        if not matches:
+            fail_m1b(f"missing ADR-{num} for qualified version binding")
+        with open(matches[0], "r", encoding="utf-8", errors="replace") as afh:
+            return matches[0], afh.read()
+
+    adr9_path, adr9_txt = read_adr_text("0009")
+    adr10_path, adr10_txt = read_adr_text("0010")
+    adr11_path, adr11_txt = read_adr_text("0011")
     for h in all_six:
-        if not has_passing(g2, harness=h):
-            print(f"FAIL: M1b 02-clear-lineage missing passing verdict for '{h}'", file=sys.stderr)
-            sys.exit(1)
+        ver = version_by_harness[h]
+        pat = re.compile(rf"(?:`{re.escape(h)}\s+{re.escape(ver)}`|\|\s*`{re.escape(h)}`\s*\|\s*`{re.escape(ver)}`\s*\||\b{re.escape(h)}\s+{re.escape(ver)}\b)")
+        if not pat.search(adr9_txt):
+            fail_m1b(f"harness '{h}' version {ver!r} is not bound in accepted {adr9_path}")
+        if not pat.search(adr10_txt):
+            fail_m1b(f"harness '{h}' version {ver!r} is not bound in accepted {adr10_path}")
+    focus_ver = version_by_harness["macos-focus"]
+    if focus_ver not in adr11_txt:
+        fail_m1b(f"macos-focus version {focus_ver!r} is not bound in accepted {adr11_path}")
 
-    g3 = by_group["03-focus-alerts"]
-    if not has_passing(g3, harness="macos-focus", scenario="focus-allowed"):
-        print("FAIL: M1b 03-focus-alerts missing passing 'focus-allowed' observation", file=sys.stderr)
-        sys.exit(1)
-    if not has_status_in(g3, {"pass", "fallback_verified", "known_limitation_signed_off"}, harness="macos-focus", scenario="focus-denied"):
-        print("FAIL: M1b 03-focus-alerts missing 'focus-denied' observation", file=sys.stderr)
-        sys.exit(1)
+    m1a_t_path = os.path.join("docs", "evidence", "M1a", "01-sandbox-transports.result.json")
+    if os.path.isfile(m1a_t_path):
+        m1a_vers = {}
+        for mr in json.load(open(m1a_t_path, "r", encoding="utf-8")):
+            if mr.get("harness") in ("claude", "codex", "agy"):
+                m1a_vers[mr["harness"]] = mr.get("version")
+        for h in ("claude", "codex", "agy"):
+            if h in m1a_vers:
+                m1a_mm = m1a_vers[h].split(".")[:2]
+                m1b_mm = version_by_harness[h].split(".")[:2]
+                if m1a_mm != m1b_mm:
+                    fail_m1b(f"harness '{h}' M1b version {version_by_harness[h]!r} major.minor disagrees with M1a qualified version {m1a_vers[h]!r}")
 
-    g4 = by_group["04-ts-harness-smoke"]
+    def check_raw_meta(cid, raw_obj, *, is_focus=False):
+        rec = all_recs[cid]
+        if is_focus:
+            if raw_obj.get("macos_version") != rec["version"]:
+                fail_m1b(f"case '{cid}' version {rec['version']!r} != raw static.macos_version {raw_obj.get('macos_version')!r}")
+            return
+        for k in ("version", "sandbox_mode", "permission_mode"):
+            if raw_obj.get(k) != rec[k]:
+                fail_m1b(f"case '{cid}' top-level '{k}'={rec[k]!r} != raw telemetry '{k}'={raw_obj.get(k)!r}")
+
+    def find_section(blocks, substr, label):
+        for hdr, obj in blocks:
+            if substr in hdr:
+                return obj
+        fail_m1b(f"missing raw telemetry section matching {substr!r} in {label}")
+
+    def check_watchdog_raw(wd, label):
+        if wd.get("operator_profiles_unchanged") is not True:
+            fail_m1b(f"{label} raw watchdog operator_profiles_unchanged != True")
+        if wd.get("preexisting_agy_convs_untouched") is not True:
+            fail_m1b(f"{label} raw watchdog preexisting_agy_convs_untouched != True")
+        cf = wd.get("changed_files")
+        if type(cf) is not list or len(cf) != 0:
+            fail_m1b(f"{label} raw watchdog changed_files must be empty list (got {cf!r})")
+        req_int(label + ":watchdog", wd, "missing_preexisting_agy_count", expected=0)
+        req_int(label + ":watchdog", wd, "checked_files_count", min_val=1)
+
+    def check_claude_config_guard(cid, raw_obj):
+        cg = raw_obj.get("claude_config_guard")
+        if not isinstance(cg, dict):
+            fail_m1b(f"case '{cid}' raw missing claude_config_guard object")
+        req_bool(cid + ":guard", cg, "claude_json_verified_clean", True)
+        req_bool(cid + ":guard", cg, "settings_json_unchanged", True)
+        req_in(cid + ":guard", cg, "restored_mode", {"exact_snapshot_restored", "external_replacement_preserved", "removed_created_file"})
+        rm = cg["restored_mode"]
+        req_bool(cid + ":guard", cg, "exact_snapshot_restored", expected=(rm == "exact_snapshot_restored"))
+        req_bool(cid + ":guard", cg, "orig_existed", expected=(rm != "removed_created_file"))
+        if type(cg.get("external_edit_detected")) is not bool:
+            fail_m1b(f"case '{cid}' raw claude_config_guard.external_edit_detected must be bool")
+        if rm == "exact_snapshot_restored":
+            req_bool(cid + ":guard", cg, "external_edit_detected", False)
+
+    def check_int_zero_list(cid, raw_obj, key):
+        if key in raw_obj:
+            vals = raw_obj[key]
+            if type(vals) is not list or not all(type(v) is int and v == 0 for v in vals):
+                fail_m1b(f"case '{cid}' raw '{key}' must be list of 0 ints (got {vals!r})")
+
+    # 3b. Extract all raw Markdown telemetry sections and RECOMPUTE ALL 33 VERDICTS (R3-H5)
+    g1_blocks = raw_blocks_by_group["01-subagents-hooks-guidance"]
+    g1_wd_raw = find_section(g1_blocks, "Watchdog", "01-subagents-hooks-guidance.md")
+    check_watchdog_raw(g1_wd_raw, "01-subagents-hooks-guidance.md")
+    g1_sub_raw = find_section(g1_blocks, "Part A", "01-subagents-hooks-guidance.md")
+    g1_ovh_raw = find_section(g1_blocks, "Part B", "01-subagents-hooks-guidance.md")
+    g1_guid_raw = find_section(g1_blocks, "Part C", "01-subagents-hooks-guidance.md")
+
+    g2_blocks = raw_blocks_by_group["02-clear-lineage"]
+    g2_wd_raw = find_section(g2_blocks, "Watchdog", "02-clear-lineage.md")
+    check_watchdog_raw(g2_wd_raw, "02-clear-lineage.md")
+    g2_raw = {h: find_section(g2_blocks, f"`{h}`", "02-clear-lineage.md") for h in all_six}
+
+    g3_state = raw_blocks_by_group["03-focus-alerts"][0][1]
+    g3_st = g3_state.get("static") or {}
+    if not isinstance(g3_st, dict) or not g3_st:
+        fail_m1b("03-focus-alerts.md raw state missing 'static'")
+
+    g4_blocks = raw_blocks_by_group["04-ts-harness-smoke"]
+    g4_wd_raw = find_section(g4_blocks, "Watchdog", "04-ts-harness-smoke.md")
+    check_watchdog_raw(g4_wd_raw, "04-ts-harness-smoke.md")
+    g4_raw = {h: find_section(g4_blocks, f"`{h}`", "04-ts-harness-smoke.md") for h in ("pi", "omp", "opencode")}
+
+    recomputed_by_group = {
+        "01-subagents-hooks-guidance": probe_mods["01-subagents-hooks-guidance"].build_verdicts(g1_sub_raw, g1_ovh_raw, g1_guid_raw, g1_wd_raw),
+        "02-clear-lineage": probe_mods["02-clear-lineage"].build_verdicts(g2_raw, g2_wd_raw),
+        "03-focus-alerts": probe_mods["03-focus-alerts"].build_verdicts(g3_state),
+        "04-ts-harness-smoke": probe_mods["04-ts-harness-smoke"].build_verdicts(g4_raw["pi"], g4_raw["omp"], g4_raw["opencode"], g4_wd_raw),
+    }
+
+    for g in expected_groups:
+        saved_list = by_group[g]
+        recomp_list = recomputed_by_group[g]
+        if not isinstance(recomp_list, list) or len(recomp_list) != len(saved_list):
+            fail_m1b(f"{g} recomputed verdict count ({len(recomp_list) if isinstance(recomp_list, list) else type(recomp_list).__name__}) != saved count ({len(saved_list)})")
+        recomp_by_cid = {r["case_id"]: r for r in recomp_list if isinstance(r, dict) and "case_id" in r}
+        for saved in saved_list:
+            cid = saved["case_id"]
+            if cid not in recomp_by_cid:
+                fail_m1b(f"{g} recomputed verdicts missing case_id '{cid}'")
+            recomp = recomp_by_cid[cid]
+            if not strict_eq(recomp, saved):
+                # Report the exact first differing key/value (including type mismatches!)
+                all_keys = sorted(set(recomp.keys()) | set(saved.keys()))
+                for fk in all_keys:
+                    if not strict_eq(recomp.get(fk), saved.get(fk)):
+                        if fk == "observations" and isinstance(recomp.get(fk), dict) and isinstance(saved.get(fk), dict):
+                            for ok in sorted(set(recomp[fk].keys()) | set(saved[fk].keys())):
+                                if not strict_eq(recomp[fk].get(ok), saved[fk].get(ok)):
+                                    fail_m1b(
+                                        f"raw-telemetry recomputation mismatch on '{cid}' observations['{ok}']: "
+                                        f"recomputed={recomp[fk].get(ok)!r} ({type(recomp[fk].get(ok)).__name__}) != "
+                                        f"saved={saved[fk].get(ok)!r} ({type(saved[fk].get(ok)).__name__})"
+                                    )
+                        fail_m1b(
+                            f"raw-telemetry recomputation mismatch on '{cid}' field '{fk}': "
+                            f"recomputed={recomp.get(fk)!r} ({type(recomp.get(fk)).__name__}) != "
+                            f"saved={saved.get(fk)!r} ({type(saved.get(fk)).__name__})"
+                        )
+                fail_m1b(f"raw-telemetry recomputation mismatch on '{cid}'")
+
+    # 4a. Group 01: independent verifier-side closed typed observations + raw-telemetry invariants
+    for h in all_six:
+        # Part A
+        cid = f"m1b-01-{h}-subagents-hooks"
+        obs = all_recs[cid]["observations"]
+        raw = g1_sub_raw.get(h)
+        if not isinstance(raw, dict):
+            fail_m1b(f"01 raw Part A missing harness '{h}'")
+        check_raw_meta(cid, raw)
+        exp_keys = {
+            "probe_script_sha256", "common_lib_sha256",
+            "root_send_correlated", "root_reply_correlated", "incoming_mail_correlated",
+            "native_incoming_route_verified", "incoming_lookalike_rejected",
+            "broker_direct_cli_negative_controls_passed",
+            "unrelated_cmd_ignored", "child_join_rejected_by_guard", "child_send_rejected_by_guard",
+            "child_rejected_by_guard", "broker_child_writes", "broker_child_registrations",
+            "operator_profiles_unchanged",
+        }
+        for k in (
+            "root_send_correlated", "root_reply_correlated", "incoming_mail_correlated",
+            "native_incoming_route_verified", "incoming_lookalike_rejected",
+            "broker_direct_cli_negative_controls_passed",
+            "unrelated_cmd_ignored", "child_join_rejected_by_guard", "child_send_rejected_by_guard",
+            "child_rejected_by_guard", "operator_profiles_unchanged",
+        ):
+            req_bool(cid, obs, k, True)
+            if k not in ("operator_profiles_unchanged", "child_rejected_by_guard"):
+                req_bool(cid + ":raw", raw, k, True)
+        cli_neg = raw.get("broker_direct_cli_negative_controls")
+        cli_neg_keys = ("unreg_send_403", "unreg_join_403", "same_sid_noticket_send_403", "same_sid_noticket_join_403")
+        if not isinstance(cli_neg, dict):
+            fail_m1b(f"case '{cid}' raw broker_direct_cli_negative_controls missing or not dict")
+        for ck in cli_neg_keys:
+            req_bool(cid + ":raw:cli_neg", cli_neg, ck, True)
+        rebuilt_cli_neg_all = all(cli_neg.get(ck) is True for ck in cli_neg_keys)
+        req_bool(cid + ":raw:cli_neg", cli_neg, "all_passed", expected=rebuilt_cli_neg_all)
+        req_bool(cid + ":raw", raw, "broker_direct_cli_negative_controls_passed", expected=rebuilt_cli_neg_all)
+        req_int(cid, obs, "broker_child_writes", expected=0)
+        req_int(cid, obs, "broker_child_registrations", expected=0)
+        req_int(cid + ":raw", raw, "broker_child_writes", expected=0)
+        req_int(cid + ":raw", raw, "broker_child_registrations", expected=0)
+        if h in ("claude", "codex", "agy"):
+            req_int(cid + ":raw", raw, "rc", expected=0)
+            req_int(cid + ":raw", raw, "incoming_turn_rc", expected=0)
+            req_bool(cid + ":raw", raw, "child_rejected_by_guard", True)
+            req_int(cid + ":raw", raw, "sanitized_event_trace_count", min_val=1)
+            tr = raw.get("sanitized_event_trace")
+            if type(tr) is not list or len(tr) == 0 or len(tr) > raw["sanitized_event_trace_count"] or not all(isinstance(e, dict) for e in tr):
+                fail_m1b(f"case '{cid}' raw sanitized_event_trace missing/invalid")
+            if h in ("claude", "codex"):
+                has_blocked_child = any(e.get("has_agent_id") is True and e.get("blocked") is True for e in tr)
+                has_root_tool = any(e.get("has_agent_id") is False and e.get("has_tool_use_id") is True and e.get("blocked") is False for e in tr)
+            else:
+                has_blocked_child = any(e.get("is_root") is False and e.get("blocked") is True for e in tr)
+                has_root_tool = any(e.get("is_root") is True and e.get("has_tc_id") is True and e.get("blocked") is False for e in tr)
+            if not (has_blocked_child and has_root_tool):
+                fail_m1b(f"case '{cid}' raw sanitized_event_trace missing required blocked-child or root-tool entry")
+        if h == "claude":
+            exp_keys |= {"custom_root_rc", "sub_shares_root_session_id", "sub_agent_id_nonempty", "custom_agent_root_hook_observed", "narrow_bash_matcher_only", "claude_purge_ok", "claude_json_verified_clean", "claude_settings_unchanged"}
+            req_int(cid, obs, "custom_root_rc", expected=0)
+            req_int(cid + ":raw", raw, "custom_root_rc", expected=0)
+            req_int(cid + ":raw", raw, "claude_purge_rc", expected=0)
+            req_bool(cid + ":raw", raw, "claude_purge_ok", expected=(raw["claude_purge_rc"] == 0))
+            req_bool(cid + ":raw", raw, "claude_json_verified_clean", True)
+            req_bool(cid + ":raw", raw, "claude_settings_sha_unchanged", True)
+            check_claude_config_guard(cid, raw)
+            for k in ("sub_shares_root_session_id", "sub_agent_id_nonempty", "custom_agent_root_hook_observed", "narrow_bash_matcher_only", "claude_purge_ok", "claude_json_verified_clean", "claude_settings_unchanged"):
+                req_bool(cid, obs, k, True)
+        elif h == "codex":
+            exp_keys |= {"turn_id_linked", "sub_shares_root_session_id", "sub_agent_id_nonempty", "rollout_parent_matches_root", "narrow_bash_matcher_only"}
+            req_eq(cid + ":raw", raw, "hook_trust_override", "dangerously-bypass-hook-trust")
+            for k in ("turn_id_linked", "sub_shares_root_session_id", "sub_agent_id_nonempty", "rollout_parent_matches_root", "narrow_bash_matcher_only"):
+                req_bool(cid, obs, k, True)
+                req_bool(cid + ":raw", raw, k, True)
+        elif h == "agy":
+            exp_keys |= {"conv_id_differs_root_matches", "sub_source_metadata_shows_child", "narrow_run_command_matcher_only", "cleanup_all_zero", "agy_settings_guard_clean"}
+            check_int_zero_list(cid + ":raw", raw, "cleanup_rcs")
+            for k in ("conv_id_differs_root_matches", "sub_source_metadata_shows_child", "narrow_run_command_matcher_only", "cleanup_all_zero", "agy_settings_guard_clean"):
+                req_bool(cid, obs, k, True)
+                req_bool(cid + ":raw", raw, k, True)
+        elif h == "pi":
+            exp_keys |= {"tool_inventory_checked_dynamically"}
+            req_bool(cid, obs, "tool_inventory_checked_dynamically", True)
+            req_bool(cid + ":raw", raw, "root_spawned_child_rejected", True)
+            ti = raw.get("tool_inventory")
+            if not isinstance(ti, dict) or ti.get("inventory_resolved") is not True or ti.get("has_native_subagent_tool") is not False:
+                fail_m1b(f"case '{cid}' raw tool_inventory invalid: {ti!r}")
+        elif h == "omp":
+            exp_keys |= {"in_process_task_subagent_detected"}
+            req_bool(cid, obs, "in_process_task_subagent_detected", True)
+            req_bool(cid + ":raw", raw, "in_process_task_subagent_detected", True)
+            req_bool(cid + ":raw", raw, "child_rejected_by_guard", True)
+        elif h == "opencode":
+            exp_keys |= {"fail_closed_parent_lookup_enforced", "subagent_parent_vs_fork_distinguished", "call_id_session_msg_tool_matched", "unauth_rejected_401", "listener_closed_on_cleanup"}
+            req_bool(cid + ":raw", raw, "child_rejected_by_guard", True)
+            for k in ("fail_closed_parent_lookup_enforced", "subagent_parent_vs_fork_distinguished", "call_id_session_msg_tool_matched", "unauth_rejected_401", "listener_closed_on_cleanup"):
+                req_bool(cid, obs, k, True)
+                req_bool(cid + ":raw", raw, k, True)
+            fc_ctrl = raw.get("fail_closed_parent_lookup_controls")
+            fc_keys = ("empty", "mismatch", "unavailable", "rejected")
+            if not isinstance(fc_ctrl, dict):
+                fail_m1b(f"case '{cid}' raw fail_closed_parent_lookup_controls missing or not dict")
+            for fk in fc_keys:
+                req_bool(cid + ":raw:fc_ctrl", fc_ctrl, fk, True)
+            rebuilt_fc_pass = all(fc_ctrl.get(fk) is True for fk in fc_keys)
+            req_bool(cid + ":raw:fc_ctrl", fc_ctrl, "passed", expected=rebuilt_fc_pass)
+            req_bool(cid + ":raw", raw, "fail_closed_parent_lookup_enforced", expected=rebuilt_fc_pass)
+        req_exact_keys(cid, obs, exp_keys)
+
+        # Part B
+        cid_o = f"m1b-01-{h}-unjoined-cost"
+        obs_o = all_recs[cid_o]["observations"]
+        raw_o = g1_ovh_raw.get(h)
+        if not isinstance(raw_o, dict):
+            fail_m1b(f"01 raw Part B missing harness '{h}'")
+        check_raw_meta(cid_o, raw_o)
+        exp_keys_o = {
+            "probe_script_sha256", "common_lib_sha256", "command_surface_kind",
+            "command_surface_installed", "command_surface_loaded", "api_prompt_digest_observable",
+            "mcp_tools_added", "idle_ready_observed", "zero_startup_model_turns",
+            "operator_profiles_unchanged",
+        }
+        for k in ("command_surface_installed", "command_surface_loaded", "idle_ready_observed", "zero_startup_model_turns", "operator_profiles_unchanged"):
+            req_bool(cid_o, obs_o, k, True)
+            if k != "operator_profiles_unchanged":
+                req_bool(cid_o + ":raw", raw_o, k, True)
+        req_int(cid_o, obs_o, "mcp_tools_added", expected=0)
+        req_int(cid_o + ":raw", raw_o, "mcp_tools_added", expected=0)
+        if h in ("pi", "omp", "opencode"):
+            exp_keys_o |= {"system_chars_delta", "system_prompt_sha256_equal", "tools_sha256_equal", "system_sha256_baseline", "system_sha256_installed", "startup_api_calls"}
+            req_nonempty_str(cid_o, obs_o, "command_surface_kind")
+            req_bool(cid_o, obs_o, "api_prompt_digest_observable", True)
+            req_int(cid_o + ":raw", raw_o, "system_chars_baseline", min_val=1)
+            req_int(cid_o + ":raw", raw_o, "system_chars_installed", min_val=1)
+            req_int(cid_o + ":raw", raw_o, "system_chars_delta", expected=(raw_o["system_chars_installed"] - raw_o["system_chars_baseline"]))
+            req_int(cid_o, obs_o, "system_chars_delta", expected=0)
+            req_int(cid_o + ":raw", raw_o, "system_chars_delta", expected=0)
+            req_int(cid_o, obs_o, "startup_api_calls", expected=0)
+            req_int(cid_o + ":raw", raw_o, "startup_api_calls", expected=0)
+            req_bool(cid_o, obs_o, "system_prompt_sha256_equal", True)
+            req_bool(cid_o, obs_o, "tools_sha256_equal", True)
+            req_hex64(cid_o, obs_o, "system_sha256_baseline")
+            req_eq(cid_o, obs_o, "system_sha256_installed", obs_o["system_sha256_baseline"])
+            req_eq(cid_o + ":raw", raw_o, "system_sha256_baseline", obs_o["system_sha256_baseline"])
+            req_eq(cid_o + ":raw", raw_o, "system_sha256_installed", obs_o["system_sha256_installed"])
+            req_bool(cid_o + ":raw", raw_o, "system_prompt_sha256_equal", expected=strict_eq(raw_o["system_sha256_baseline"], raw_o["system_sha256_installed"]))
+            if h == "opencode":
+                exp_keys_o |= {"unauth_rejected_401", "listener_closed_on_cleanup"}
+                req_bool(cid_o, obs_o, "unauth_rejected_401", True)
+                req_bool(cid_o, obs_o, "listener_closed_on_cleanup", True)
+        elif h == "codex":
+            exp_keys_o |= {"legacy_prompts_rejection_observed", "legacy_prompts_dir_supported", "system_chars_delta", "same_thread_turn2_verified", "installed_prefix_stable_across_turns", "tools_sha256_equal", "system_sha256_baseline", "system_sha256_installed", "startup_api_calls"}
+            req_eq(cid_o, obs_o, "command_surface_kind", "skill_catalog")
+            req_bool(cid_o, obs_o, "legacy_prompts_rejection_observed", True)
+            req_bool(cid_o + ":raw", raw_o, "legacy_prompts_rejection_observed", True)
+            req_nonempty_str(cid_o + ":raw", raw_o, "legacy_prompts_rejection_sample")
+            req_bool(cid_o, obs_o, "legacy_prompts_dir_supported", False)
+            req_bool(cid_o, obs_o, "api_prompt_digest_observable", True)
+            req_int(cid_o + ":raw", raw_o, "system_chars_baseline", min_val=1)
+            req_int(cid_o + ":raw", raw_o, "system_chars_installed", min_val=1)
+            req_int(cid_o + ":raw", raw_o, "system_chars_delta", expected=(raw_o["system_chars_installed"] - raw_o["system_chars_baseline"]))
+            req_int(cid_o, obs_o, "system_chars_delta", min_val=0, max_val=300)
+            req_int(cid_o + ":raw", raw_o, "system_chars_delta", expected=obs_o["system_chars_delta"])
+            req_bool(cid_o, obs_o, "same_thread_turn2_verified", True)
+            req_bool(cid_o + ":raw", raw_o, "same_thread_turn2_verified", True)
+            req_bool(cid_o, obs_o, "installed_prefix_stable_across_turns", True)
+            req_bool(cid_o, obs_o, "tools_sha256_equal", True)
+            req_hex64(cid_o, obs_o, "system_sha256_baseline")
+            req_hex64(cid_o, obs_o, "system_sha256_installed")
+            req_eq(cid_o + ":raw", raw_o, "system_sha256_installed_turn2", obs_o["system_sha256_installed"])
+            req_bool(cid_o + ":raw", raw_o, "installed_prefix_stable_across_turns", expected=strict_eq(raw_o["system_sha256_installed"], raw_o["system_sha256_installed_turn2"]))
+            req_bool(cid_o + ":raw", raw_o, "system_prompt_sha256_equal", expected=strict_eq(raw_o["system_sha256_baseline"], raw_o["system_sha256_installed"]))
+            req_int(cid_o, obs_o, "startup_api_calls", expected=0)
+            req_int(cid_o + ":raw", raw_o, "startup_api_calls", expected=0)
+        elif h == "claude":
+            exp_keys_o |= {"stream_json_init_verified", "tools_sha256_equal", "tools_delta", "transcript_path_observed", "startup_assistant_turns", "claude_purge_ok", "claude_json_verified_clean", "claude_settings_unchanged"}
+            req_eq(cid_o, obs_o, "command_surface_kind", "plugin_slash_command")
+            req_bool(cid_o, obs_o, "api_prompt_digest_observable", False)
+            for k in ("stream_json_init_verified", "tools_sha256_equal", "transcript_path_observed", "claude_purge_ok", "claude_json_verified_clean", "claude_settings_unchanged"):
+                req_bool(cid_o, obs_o, k, True)
+            req_bool(cid_o + ":raw", raw_o, "transcript_path_observed", True)
+            req_int(cid_o + ":raw", raw_o, "slash_commands_baseline_count", min_val=1)
+            req_int(cid_o + ":raw", raw_o, "slash_commands_installed_count", min_val=raw_o["slash_commands_baseline_count"] + 1)
+            req_int(cid_o, obs_o, "tools_delta", expected=0)
+            req_int(cid_o, obs_o, "startup_assistant_turns", expected=0)
+            req_int(cid_o + ":raw", raw_o, "startup_assistant_turns", expected=0)
+            req_int(cid_o + ":raw", raw_o, "claude_purge_rc", expected=0)
+            req_bool(cid_o + ":raw", raw_o, "claude_purge_ok", expected=(raw_o["claude_purge_rc"] == 0))
+        elif h == "agy":
+            exp_keys_o |= {"preinv_intercept_rc", "intercept_planner_turns", "startup_planner_turns", "hook_within_150ms", "hook_e2e_roundtrip_ms", "hook_e2e_max_ms", "cleanup_all_zero", "agy_settings_guard_clean"}
+            req_eq(cid_o, obs_o, "command_surface_kind", "preinvocation_hook_intercept")
+            req_bool(cid_o, obs_o, "api_prompt_digest_observable", False)
+            req_int(cid_o, obs_o, "preinv_intercept_rc", expected=3)
+            req_int(cid_o, obs_o, "intercept_planner_turns", expected=0)
+            req_int(cid_o, obs_o, "startup_planner_turns", expected=0)
+            req_bool(cid_o, obs_o, "hook_within_150ms", True)
+            req_num_range(cid_o, obs_o, "hook_e2e_roundtrip_ms", 0.0, 150.0)
+            req_num_range(cid_o, obs_o, "hook_e2e_max_ms", 0.0, 150.0)
+            req_num_range(cid_o + ":raw", raw_o, "hook_e2e_roundtrip_ms", 0.0, 150.0)
+            req_num_range(cid_o + ":raw", raw_o, "hook_e2e_max_ms", 0.0, 150.0)
+            if float(raw_o["hook_e2e_roundtrip_ms"]) > float(raw_o["hook_e2e_max_ms"]):
+                fail_m1b(f"case '{cid_o}' raw hook_e2e_roundtrip_ms > hook_e2e_max_ms")
+            req_bool(cid_o + ":raw", raw_o, "hook_within_150ms", expected=(float(raw_o["hook_e2e_max_ms"]) <= 150.0))
+            req_bool(cid_o, obs_o, "cleanup_all_zero", True)
+            req_bool(cid_o, obs_o, "agy_settings_guard_clean", True)
+        req_exact_keys(cid_o, obs_o, exp_keys_o)
+
+        # Part C
+        cid_g = f"m1b-01-{h}-guidance-order"
+        obs_g = all_recs[cid_g]["observations"]
+        raw_g = g1_guid_raw.get(h)
+        if not isinstance(raw_g, dict):
+            fail_m1b(f"01 raw Part C missing harness '{h}'")
+        check_raw_meta(cid_g, raw_g)
+        exp_keys_g = {
+            "probe_script_sha256", "common_lib_sha256",
+            "real_compaction_triggered", "compaction_completed", "true_service_restart",
+            "recovered_from_persisted_db", "zero_post_compact_human_stdin",
+            "idle_mail_1_acked", "mail_1_answer_not_in_prompt", "mail_1_reply_verified",
+            "guidance_delivered_with_or_before_mail_1", "mail_2_delivered",
+            "mail_2_reply_verified", "reply_previews_nonempty",
+            "guidance_inject_count", "operator_profiles_unchanged",
+        }
+        for k in (
+            "real_compaction_triggered", "compaction_completed", "true_service_restart",
+            "recovered_from_persisted_db", "zero_post_compact_human_stdin",
+            "idle_mail_1_acked", "mail_1_answer_not_in_prompt", "mail_1_reply_verified",
+            "guidance_delivered_with_or_before_mail_1", "mail_2_delivered",
+            "mail_2_reply_verified", "reply_previews_nonempty", "operator_profiles_unchanged",
+        ):
+            req_bool(cid_g, obs_g, k, True)
+            if k not in ("reply_previews_nonempty", "operator_profiles_unchanged"):
+                req_bool(cid_g + ":raw", raw_g, k, True)
+        req_nonempty_str(cid_g + ":raw", raw_g, "first_post_reply_preview")
+        req_nonempty_str(cid_g + ":raw", raw_g, "second_post_reply_preview")
+        req_int(cid_g, obs_g, "guidance_inject_count", expected=1)
+        req_int(cid_g + ":raw", raw_g, "guidance_inject_count", expected=1)
+        if h == "claude":
+            exp_keys_g |= {"claude_purge_ok", "claude_json_verified_clean", "claude_settings_unchanged"}
+            req_int(cid_g + ":raw", raw_g, "claude_purge_rc", expected=0)
+            req_bool(cid_g + ":raw", raw_g, "claude_purge_ok", expected=(raw_g["claude_purge_rc"] == 0))
+            for k in ("claude_purge_ok", "claude_json_verified_clean", "claude_settings_unchanged"):
+                req_bool(cid_g, obs_g, k, True)
+        elif h == "codex":
+            exp_keys_g |= {"rollout_has_compacted", "notif_has_compacted", "idle_poll_timed_out"}
+            req_bool(cid_g, obs_g, "rollout_has_compacted", True)
+            req_bool(cid_g, obs_g, "notif_has_compacted", True)
+            req_bool(cid_g, obs_g, "idle_poll_timed_out", False)
+            req_bool(cid_g + ":raw", raw_g, "rollout_has_compacted", True)
+            req_bool(cid_g + ":raw", raw_g, "notif_has_compacted", True)
+            req_bool(cid_g + ":raw", raw_g, "idle_poll_timed_out", False)
+        elif h == "agy":
+            exp_keys_g |= {"checkpoint_count_before", "checkpoint_count_after", "inv_is_explicit_int", "guidance_ack_committed_after_stop", "monotonic_clock_source", "ordering_timestamps_valid", "stop_counts_strict", "send_message_1_rc", "send_message_2_rc", "cleanup_rc", "agy_settings_guard_clean"}
+            req_int(cid_g, obs_g, "checkpoint_count_before", min_val=0)
+            req_int(cid_g, obs_g, "checkpoint_count_after", min_val=obs_g["checkpoint_count_before"] + 1)
+            req_eq(cid_g, obs_g, "monotonic_clock_source", "broker_monotonic_ns")
+            req_eq(cid_g + ":raw", raw_g, "monotonic_clock_source", "broker_monotonic_ns")
+            deltas = raw_g.get("monotonic_ordering_deltas_ms")
+            if not isinstance(deltas, dict) or not all(
+                type(deltas.get(dk)) in (int, float) and float(deltas[dk]) > 0.0
+                for dk in ("ack_after_inject_ms", "mail2_preinv_after_ack_ms", "mail2_stop_after_preinv_ms")
+            ):
+                fail_m1b(f"case '{cid_g}' raw monotonic_ordering_deltas_ms invalid: {deltas!r}")
+            for k in ("inv_is_explicit_int", "guidance_ack_committed_after_stop", "ordering_timestamps_valid", "stop_counts_strict", "agy_settings_guard_clean"):
+                req_bool(cid_g, obs_g, k, True)
+            req_bool(cid_g + ":raw", raw_g, "guidance_ack_committed_after_stop", True)
+            req_bool(cid_g + ":raw", raw_g, "ordering_timestamps_valid", True)
+            req_int(cid_g, obs_g, "send_message_1_rc", expected=0)
+            req_int(cid_g, obs_g, "send_message_2_rc", expected=0)
+            req_int(cid_g, obs_g, "cleanup_rc", expected=0)
+            req_int(cid_g + ":raw", raw_g, "send_message_1_rc", expected=0)
+            req_int(cid_g + ":raw", raw_g, "send_message_2_rc", expected=0)
+            req_int(cid_g + ":raw", raw_g, "cleanup_rc", expected=0)
+            check_int_zero_list(cid_g + ":raw", raw_g, "cleanup_rcs")
+        elif h in ("pi", "omp"):
+            exp_keys_g |= {"compaction_on_complete", "jsonl_compaction_entry_present", "compaction_err_none", "guidance_ack_after_context_splice"}
+            for k in ("compaction_on_complete", "jsonl_compaction_entry_present", "compaction_err_none", "guidance_ack_after_context_splice"):
+                req_bool(cid_g, obs_g, k, True)
+            req_bool(cid_g + ":raw", raw_g, "compaction_on_complete", True)
+            req_bool(cid_g + ":raw", raw_g, "jsonl_compaction_entry_present", True)
+            if raw_g.get("compaction_err") is not None:
+                fail_m1b(f"case '{cid_g}' raw compaction_err must be None (got {raw_g.get('compaction_err')!r})")
+            req_bool(cid_g + ":raw", raw_g, "guidance_ack_after_context_splice", True)
+        elif h == "opencode":
+            exp_keys_g |= {"compaction_status_completed", "compaction_idle_observed", "mail_1_id_matched", "mail_2_id_matched", "guidance_marked_post_submit", "first_response_bound_to_mail_1", "system_sha256_unchanged", "unauth_rejected_401", "listener_closed_on_cleanup"}
+            for k in ("compaction_status_completed", "compaction_idle_observed", "mail_1_id_matched", "mail_2_id_matched", "guidance_marked_post_submit", "first_response_bound_to_mail_1", "system_sha256_unchanged", "unauth_rejected_401", "listener_closed_on_cleanup"):
+                req_bool(cid_g, obs_g, k, True)
+                req_bool(cid_g + ":raw", raw_g, k, True)
+            req_hex64(cid_g + ":raw", raw_g, "system_sha256_before")
+            req_hex64(cid_g + ":raw", raw_g, "system_sha256_after")
+            req_bool(cid_g + ":raw", raw_g, "system_sha256_unchanged", expected=strict_eq(raw_g["system_sha256_before"], raw_g["system_sha256_after"]))
+        req_exact_keys(cid_g, obs_g, exp_keys_g)
+
+    # 4b. Group 02: clear-lineage (6) + independent raw event/derived-from/queue re-derivation
+    cc2_cid = "m1b-02-claude-clear-lineage"
+    cc2 = all_recs[cc2_cid]["observations"]
+    cc2_r = g2_raw["claude"]
+    check_raw_meta(cc2_cid, cc2_r)
+    req_int(cc2_cid, cc2, "session_end_clear_count", expected=1)
+    req_int(cc2_cid, cc2, "session_start_clear_count", expected=1)
+    for k in ("event_order_valid", "same_process_paired", "paired_old_sid_matches_startup", "pid_still_alive_after_clear", "derived_from_via_clear_verified", "live_second_window_attached", "live_second_window_blocked_reclaim", "win2_session_end_observed", "reclaim_allowed_after_detach_with_live_pid", "plugin_control_delivery_verified", "reset_while_queued_no_bleed", "claude_purge_ok", "claude_json_verified_clean", "claude_settings_unchanged", "operator_profiles_unchanged"):
+        req_bool(cc2_cid, cc2, k, True)
+    req_exact_keys(cc2_cid, cc2, {"probe_script_sha256", "common_lib_sha256", "session_end_clear_count", "session_start_clear_count", "event_order_valid", "same_process_paired", "paired_old_sid_matches_startup", "pid_still_alive_after_clear", "derived_from_via_clear_verified", "live_second_window_attached", "live_second_window_blocked_reclaim", "win2_session_end_observed", "reclaim_allowed_after_detach_with_live_pid", "plugin_control_delivery_verified", "reset_while_queued_no_bleed", "claude_purge_ok", "claude_json_verified_clean", "claude_settings_unchanged", "operator_profiles_unchanged"})
+    req_int(cc2_cid + ":raw", cc2_r, "claude_purge_rc", expected=0)
+    req_bool(cc2_cid + ":raw", cc2_r, "claude_purge_ok", expected=(cc2_r["claude_purge_rc"] == 0))
+    req_bool(cc2_cid + ":raw", cc2_r, "claude_json_verified_clean", True)
+    req_bool(cc2_cid + ":raw", cc2_r, "claude_settings_sha_unchanged", True)
+    check_claude_config_guard(cc2_cid, cc2_r)
+    req_bool(cc2_cid + ":raw", cc2_r, "plugin_control_delivery_verified", True)
+    req_bool(cc2_cid + ":raw", cc2_r, "plugin_ctrl_post_acked", True)
+    req_bool(cc2_cid + ":raw", cc2_r, "plugin_acked_queued_mail_on_new_sid", False)
+    req_int(cc2_cid + ":raw", cc2_r, "plugin_poll_count_pre", min_val=1)
+    req_nonempty_str(cc2_cid + ":raw", cc2_r, "new_sid_assistant_reply_preview")
+    ev_list = cc2_r.get("events_recorded")
+    if not isinstance(ev_list, list) or len(ev_list) < 4:
+        fail_m1b(f"{cc2_cid} raw events_recorded missing/too short")
+    for idx_e, ev in enumerate(ev_list):
+        if not isinstance(ev, dict) or type(ev.get("ppid")) is not int or ev["ppid"] <= 0:
+            fail_m1b(f"{cc2_cid} raw events_recorded[{idx_e}].ppid must be positive strict int (got {ev.get('ppid') if isinstance(ev, dict) else ev!r})")
+    st_sid = cc2_r.get("startup_sid")
+    new_sid = cc2_r.get("start_clear_sid")
+    if not (isinstance(st_sid, str) and st_sid and isinstance(new_sid, str) and new_sid and st_sid != new_sid):
+        fail_m1b(f"{cc2_cid} raw startup_sid/start_clear_sid must be distinct non-empty strings")
+    end_clears = [(i, e) for i, e in enumerate(ev_list) if isinstance(e, dict) and e.get("event") == "SessionEnd" and e.get("reason") == "clear"]
+    start_clears = [(i, e) for i, e in enumerate(ev_list) if isinstance(e, dict) and e.get("event") == "SessionStart" and e.get("source") == "clear"]
+    if len(end_clears) != 1 or len(start_clears) != 1:
+        fail_m1b(f"{cc2_cid} raw events_recorded clear counts invalid: end={len(end_clears)}, start={len(start_clears)}")
+    end_ppid = end_clears[0][1].get("ppid")
+    start_ppid = start_clears[0][1].get("ppid")
+    req_int(cc2_cid + ":raw", cc2_r, "proc1_pid", min_val=1)
+    proc1_pid = cc2_r["proc1_pid"]
+    if not (
+        end_clears[0][0] < start_clears[0][0]
+        and strict_eq(end_clears[0][1].get("session_id"), st_sid)
+        and strict_eq(start_clears[0][1].get("session_id"), new_sid)
+        and type(end_ppid) is int
+        and strict_eq(end_ppid, start_ppid)
+        and strict_eq(end_ppid, proc1_pid)
+    ):
+        fail_m1b(f"{cc2_cid} raw events_recorded clear pairing mismatch")
+    df_rec = cc2_r.get("derived_from_record")
+    if not (isinstance(df_rec, dict) and df_rec.get("type") == "derived-from" and df_rec.get("sessionId") == new_sid and any(isinstance(s, dict) and s.get("id") == st_sid and s.get("via") == "clear" for s in (df_rec.get("sessions") or []))):
+        fail_m1b(f"{cc2_cid} raw derived_from_record does not link {new_sid!r} -> {st_sid!r} via 'clear'")
+    for sk in ("event_order_valid", "same_process_paired", "derived_from_valid"):
+        req_bool(cc2_cid + ":raw", cc2_r, sk, True)
+    req_int(cc2_cid + ":raw", cc2_r, "end_clear_count", expected=1)
+    req_int(cc2_cid + ":raw", cc2_r, "start_clear_count", expected=1)
+
+    cx2_cid = "m1b-02-codex-clear-lineage"
+    cx2 = all_recs[cx2_cid]["observations"]
+    cx2_r = g2_raw["codex"]
+    check_raw_meta(cx2_cid, cx2_r)
+    req_eq(cx2_cid + ":raw", cx2_r, "hook_trust_override", "dangerously-bypass-hook-trust")
+    req_int(cx2_cid, cx2, "session_start_count", expected=3)
+    req_int(cx2_cid, cx2, "session_end_count", expected=0)
+    req_int(cx2_cid, cx2, "queued_before_reset_count", expected=1)
+    req_int(cx2_cid, cx2, "thread_b_queue_count", expected=0)
+    req_eq(cx2_cid, cx2, "session_start_sources", ["startup", "clear", "startup"])
+    req_bool(cx2_cid, cx2, "clear_or_new_has_previous_id_field", False)
+    for k in ("clear_created_new_sid_with_source_clear", "all_three_sids_distinct", "same_ppid_across_clear_and_new", "fork_rollout_matches_sid_1", "reset_while_queued_distinct_threads", "thread_a_busy_observed", "reset_while_queued_queue_add_ok", "queue_list_a_ok", "queue_list_b_ok", "queued_envelope_id_matched", "reset_while_queued_thread_b_clean", "reset_while_queued_no_bleed", "operator_profiles_unchanged"):
+        req_bool(cx2_cid, cx2, k, True)
+    req_exact_keys(cx2_cid, cx2, {"probe_script_sha256", "common_lib_sha256", "clear_created_new_sid_with_source_clear", "session_start_count", "session_end_count", "all_three_sids_distinct", "same_ppid_across_clear_and_new", "session_start_sources", "clear_or_new_has_previous_id_field", "fork_rollout_matches_sid_1", "reset_while_queued_distinct_threads", "thread_a_busy_observed", "reset_while_queued_queue_add_ok", "queue_list_a_ok", "queue_list_b_ok", "queued_before_reset_count", "queued_envelope_id_matched", "thread_b_queue_count", "reset_while_queued_thread_b_clean", "reset_while_queued_no_bleed", "operator_profiles_unchanged"})
+    for sk in ("sid_1", "sid_2_after_clear", "sid_3_after_new"):
+        req_nonempty_str(cx2_cid + ":raw", cx2_r, sk)
+    if len({cx2_r["sid_1"], cx2_r["sid_2_after_clear"], cx2_r["sid_3_after_new"]}) != 3:
+        fail_m1b(f"{cx2_cid} raw sid_1/sid_2_after_clear/sid_3_after_new must be 3 distinct non-empty strings")
+    rq_raw = cx2_r.get("reset_while_queued") or {}
+    req_bool(cx2_cid + ":raw", rq_raw, "distinct_threads", True)
+    req_bool(cx2_cid + ":raw", rq_raw, "thread_a_busy_observed", True)
+    req_bool(cx2_cid + ":raw", rq_raw, "queue_add_ok", True)
+    req_bool(cx2_cid + ":raw", rq_raw, "queue_list_a_ok", True)
+    req_bool(cx2_cid + ":raw", rq_raw, "queue_list_b_ok", True)
+    req_bool(cx2_cid + ":raw", rq_raw, "queued_envelope_id_matched", True)
+    req_bool(cx2_cid + ":raw", rq_raw, "thread_b_clean_token_observed", True)
+    req_bool(cx2_cid + ":raw", rq_raw, "thread_a_queued_token_bled_into_thread_b", False)
+    req_bool(cx2_cid + ":raw", rq_raw, "turn_b_started", True)
+    req_nonempty_str(cx2_cid + ":raw", rq_raw, "thread_a_id")
+    req_nonempty_str(cx2_cid + ":raw", rq_raw, "thread_b_id")
+    if rq_raw["thread_a_id"] == rq_raw["thread_b_id"]:
+        fail_m1b(f"{cx2_cid} raw reset_while_queued thread_a_id/thread_b_id must be distinct")
+    req_int(cx2_cid + ":raw", rq_raw, "queued_before_reset_count", expected=1)
+    req_int(cx2_cid + ":raw", rq_raw, "thread_b_queue_count", expected=0)
+    req_nonempty_str(cx2_cid + ":raw", rq_raw, "thread_b_assistant_reply_preview")
+
+    ag2_cid = "m1b-02-agy-clear-lineage"
+    ag2 = all_recs[ag2_cid]["observations"]
+    ag2_r = g2_raw["agy"]
+    check_raw_meta(ag2_cid, ag2_r)
+    for k in ("distinct_conversation_ids", "cid_2_equals_root", "session_end_hook_configured", "cleanup_all_zero", "operator_profiles_unchanged"):
+        req_bool(ag2_cid, ag2, k, True)
+    req_int(ag2_cid, ag2, "session_end_events_observed", expected=0)
+    req_bool(ag2_cid, ag2, "has_predecessor_lineage", False)
+    req_bool(ag2_cid, ag2, "session_end_hook_supported", False)
+    req_bool(ag2_cid + ":raw", ag2_r, "agy_settings_guard_clean", True)
+    req_int(ag2_cid + ":raw", ag2_r, "cleanup_cids_count", min_val=2)
+    check_int_zero_list(ag2_cid + ":raw", ag2_r, "cleanup_rcs")
+    req_nonempty_str(ag2_cid + ":raw", ag2_r, "cid_1")
+    req_nonempty_str(ag2_cid + ":raw", ag2_r, "cid_2")
+    if ag2_r["cid_1"] == ag2_r["cid_2"]:
+        fail_m1b(f"{ag2_cid} raw cid_1/cid_2 must be distinct")
+    req_exact_keys(ag2_cid, ag2, {"probe_script_sha256", "common_lib_sha256", "distinct_conversation_ids", "cid_2_equals_root", "has_predecessor_lineage", "session_end_hook_configured", "session_end_events_observed", "session_end_hook_supported", "cleanup_all_zero", "operator_profiles_unchanged"})
+
+    pi2_cid = "m1b-02-pi-clear-lineage"
+    pi2 = all_recs[pi2_cid]["observations"]
+    pi2_r = g2_raw["pi"]
+    check_raw_meta(pi2_cid, pi2_r)
+    req_eq(pi2_cid, pi2, "new_reason", "new")
+    req_bool(pi2_cid, pi2, "new_has_parent_session_in_header", False)
+    for k in ("distinct_sids", "prev_file_matches_startup_file", "fork_distinct_from_new", "resume_keeps_same_sid_and_not_new", "switch_back_distinct_from_new", "operator_profiles_unchanged"):
+        req_bool(pi2_cid, pi2, k, True)
+    req_eq(pi2_cid + ":raw", pi2_r, "switch_reason", "resume")
+    req_bool(pi2_cid + ":raw", pi2_r, "fork_header_parent_session_matches", True)
+    req_nonempty_str(pi2_cid + ":raw", pi2_r, "startup_sid")
+    req_nonempty_str(pi2_cid + ":raw", pi2_r, "new_sid")
+    if pi2_r["startup_sid"] == pi2_r["new_sid"]:
+        fail_m1b(f"{pi2_cid} raw startup_sid == new_sid")
+    req_eq(pi2_cid + ":raw", pi2_r, "resume_sid", pi2_r["startup_sid"])
+    req_nonempty_str(pi2_cid + ":raw", pi2_r, "startup_file")
+    req_eq(pi2_cid + ":raw", pi2_r, "new_prev_file", pi2_r["startup_file"])
+    req_exact_keys(pi2_cid, pi2, {"probe_script_sha256", "common_lib_sha256", "distinct_sids", "new_reason", "prev_file_matches_startup_file", "new_has_parent_session_in_header", "fork_distinct_from_new", "resume_keeps_same_sid_and_not_new", "switch_back_distinct_from_new", "operator_profiles_unchanged"})
+
+    om2_cid = "m1b-02-omp-clear-lineage"
+    om2 = all_recs[om2_cid]["observations"]
+    om2_r = g2_raw["omp"]
+    check_raw_meta(om2_cid, om2_r)
+    req_eq(om2_cid, om2, "switch_event_name", "session_switch")
+    req_eq(om2_cid, om2, "switch_reason", "new")
+    for k in ("distinct_sids", "prev_file_matches_startup_file", "switch_header_fork_trigger_none", "resume_keeps_same_sid_no_switch_new", "operator_profiles_unchanged"):
+        req_bool(om2_cid, om2, k, True)
+    req_nonempty_str(om2_cid + ":raw", om2_r, "startup_sid")
+    req_nonempty_str(om2_cid + ":raw", om2_r, "switch_sid")
+    if om2_r["startup_sid"] == om2_r["switch_sid"]:
+        fail_m1b(f"{om2_cid} raw startup_sid == switch_sid")
+    req_eq(om2_cid + ":raw", om2_r, "resume_sid", om2_r["startup_sid"])
+    req_nonempty_str(om2_cid + ":raw", om2_r, "startup_file")
+    req_eq(om2_cid + ":raw", om2_r, "switch_prev_file", om2_r["startup_file"])
+    req_exact_keys(om2_cid, om2, {"probe_script_sha256", "common_lib_sha256", "distinct_sids", "switch_event_name", "switch_reason", "prev_file_matches_startup_file", "switch_header_fork_trigger_none", "resume_keeps_same_sid_no_switch_new", "operator_profiles_unchanged"})
+
+    oc2_cid = "m1b-02-opencode-clear-lineage"
+    oc2 = all_recs[oc2_cid]["observations"]
+    oc2_r = g2_raw["opencode"]
+    check_raw_meta(oc2_cid, oc2_r)
+    req_bool(oc2_cid, oc2, "new_has_predecessor_lineage", False)
+    for k in ("distinct_new_sid", "fork_matches_orig_and_not_subagent", "unauth_rejected_401", "listener_closed_on_cleanup", "operator_profiles_unchanged"):
+        req_bool(oc2_cid, oc2, k, True)
+    req_int(oc2_cid + ":raw", oc2_r, "unauth_http_status", expected=401)
+    req_nonempty_str(oc2_cid + ":raw", oc2_r, "orig_sid")
+    req_nonempty_str(oc2_cid + ":raw", oc2_r, "new_sid")
+    if oc2_r["orig_sid"] == oc2_r["new_sid"]:
+        fail_m1b(f"{oc2_cid} raw orig_sid == new_sid")
+    req_eq(oc2_cid + ":raw", oc2_r, "fork_source_session_id", oc2_r["orig_sid"])
+    for nk in ("new_parent_id", "new_fork", "fork_parent_id"):
+        if nk not in oc2_r or oc2_r[nk] is not None:
+            fail_m1b(f"{oc2_cid} raw '{nk}' must be present and None (got {oc2_r.get(nk)!r})")
+    req_exact_keys(oc2_cid, oc2, {"probe_script_sha256", "common_lib_sha256", "distinct_new_sid", "new_has_predecessor_lineage", "fork_matches_orig_and_not_subagent", "unauth_rejected_401", "listener_closed_on_cleanup", "operator_profiles_unchanged"})
+
+    # 4c. Group 03: focus-alerts (6) — full per-phase bindings, chronology, post integrity, & request-bound daemon logs (R3-H6, R3-M1)
+    f_cids = [
+        "m1b-03-macos-codesign-status",
+        "m1b-03-macos-entitlements-plist",
+        "m1b-03-macos-notification-permission",
+        "m1b-03-macos-focus-allowed",
+        "m1b-03-macos-focus-denied",
+        "m1b-03-macos-sosumi-audio",
+    ]
+    ref_bind = {}
+    for k in ("run_id", "macos_build", "bundle_id", "binary_sha256"):
+        req_nonempty_str(f_cids[0], all_recs[f_cids[0]]["observations"], k)
+        ref_bind[k] = all_recs[f_cids[0]]["observations"][k]
+    req_hex64(f_cids[0], all_recs[f_cids[0]]["observations"], "binary_sha256", forbid_all_zero=True)
+    req_eq("m1b-03:raw", g3_st, "run_id", ref_bind["run_id"])
+    req_eq("m1b-03:raw", g3_st, "macos_build", ref_bind["macos_build"])
+    req_eq("m1b-03:raw", g3_st, "probe_script_sha256", probe_shas["03-focus-alerts"])
+    req_eq("m1b-03:raw", g3_st, "common_lib_sha256", common_sha)
+    req_eq("m1b-03:raw", g3_st.get("main_app") or {}, "binary_sha256", ref_bind["binary_sha256"])
+    req_eq("m1b-03:raw", g3_st.get("main_app") or {}, "bundle_id", ref_bind["bundle_id"])
+    req_eq("m1b-03:raw", g3_st.get("main_app") or {}, "bundle_id", "dev.callyard.notifier.probe")
+    for fc in f_cids:
+        check_raw_meta(fc, g3_st, is_focus=True)
+        fobs = all_recs[fc]["observations"]
+        for k, v in ref_bind.items():
+            req_eq(fc, fobs, k, v)
+
+    def check_focus_raw_post(phase_name, ph):
+        if not isinstance(ph, dict):
+            fail_m1b(f"03 raw state missing '{phase_name}'")
+        for k in ("run_id", "macos_build", "bundle_id", "binary_sha256"):
+            req_eq(f"03:{phase_name}", ph, k, ref_bind[k])
+        req_eq(f"03:{phase_name}", ph, "probe_script_sha256", probe_shas["03-focus-alerts"])
+        req_eq(f"03:{phase_name}", ph, "common_lib_sha256", common_sha)
+        req_id = ph.get("request_id")
+        post = ph.get("post_result") or {}
+        logs = ph.get("daemon_logs") or {}
+        lines = logs.get("matched_log_lines")
+        dc = post.get("deliveredCount")
+        mdc = post.get("matchedDeliveredCount")
+        if not (
+            isinstance(req_id, str)
+            and req_id
+            and post.get("mode") == "post"
+            and post.get("authorizationStatus") == "authorized"
+            and post.get("bundleIdentifier") == "dev.callyard.notifier.probe"
+            and post.get("requestedId") == req_id
+            and post.get("requestedLevel") == "timeSensitive"
+            and post.get("requestedSound") == "Sosumi.aiff"
+            and post.get("addError") == "none"
+            and type(dc) is int
+            and type(mdc) is int
+            and mdc == 1
+            and dc >= mdc
+            and isinstance(lines, list)
+            and len(lines) >= 3
+            and all(isinstance(ln, str) for ln in lines)
+        ):
+            fail_m1b(f"03 raw '{phase_name}' failed post/count/bundle/level/auth integrity check")
+        supp = logs.get("interruption_suppression")
+        reason = logs.get("resolution_reason")
+        bid = "dev.callyard.notifier.probe"
+        has_reduce = any("Reducing interruption level from .timeSensitive" in ln and bid in ln for ln in lines)
+        has_dnd = any(
+            "DNDClientEventBehavior" in ln
+            and f"identifier: '{req_id}'" in ln
+            and f"bundleIdentifier: {bid}" in ln
+            and isinstance(supp, str)
+            and f"interruptionSuppression: {supp}" in ln
+            and isinstance(reason, str)
+            and f"resolutionReason: {reason}" in ln
+            for ln in lines
+        )
+        has_deliver = any(
+            "Delivering <NotificationRecord" in ln
+            and f'app:"{bid}"' in ln
+            and f'req:"{req_id}"' in ln
+            and "effectiveStyle: banner" in ln
+            and "hasSound: true" in ln
+            and "shouldPresent: true" in ln
+            for ln in lines
+        )
+        if not (has_reduce and has_dnd and has_deliver):
+            fail_m1b(f"03 raw '{phase_name}' daemon_logs.matched_log_lines missing request-bound reduce/DND/Delivering entries")
+        req_int(f"03:{phase_name}", ph, "open_rc", expected=0)
+        for lk in ("request_id_matched", "reduced_from_time_sensitive", "should_present", "has_sound"):
+            req_bool(f"03:{phase_name}:logs", logs, lk, True)
+        if phase_name == "focus_denied":
+            has_muted = any(
+                "Not playing sound" in ln
+                and f'app:"{bid}"' in ln
+                and f'req:"{req_id}"' in ln
+                and "isMuted: true" in ln
+                for ln in lines
+            )
+            if not has_muted:
+                fail_m1b(f"03 raw 'focus_denied' daemon_logs.matched_log_lines missing request-bound 'Not playing sound ... isMuted: true'")
+            pfb = ph.get("paired_fallback_nssound")
+            if not isinstance(pfb, dict):
+                fail_m1b("03 raw 'focus_denied' missing paired_fallback_nssound object")
+            for pfk in ("nsSoundLoaded", "pathExists", "playRequested", "nsSoundPlayStarted", "nsSoundDidFinishPlaying", "nsSoundFinishFlag"):
+                req_bool("03:focus_denied:fallback", pfb, pfk, True)
+            req_int("03:focus_denied:fallback", pfb, "open_rc", expected=0)
+        return req_id
+
+    off_req_id = check_focus_raw_post("focus_off", g3_state.get("focus_off"))
+    deny_req_id = check_focus_raw_post("focus_denied", g3_state.get("focus_denied"))
+    allow_req_id = check_focus_raw_post("focus_allowed", g3_state.get("focus_allowed"))
+    if len({off_req_id, deny_req_id, allow_req_id}) != 3:
+        fail_m1b(f"03 raw Focus phases must have 3 distinct request_ids (got {[off_req_id, deny_req_id, allow_req_id]!r})")
+    g3_md_txt = md_text_by_group["03-focus-alerts"]
+    gen_m = re.search(r"^\s*-\s*\*\*Generated \(UTC\):\*\*\s*`([^`]+)`", g3_md_txt, re.M)
+    gen_dt = parse_utc(gen_m.group(1)) if gen_m else None
+    if gen_dt is None:
+        fail_m1b("03-focus-alerts.md missing valid '- **Generated (UTC):** `<iso>`' header timestamp")
+    now_utc_bound = datetime.now(timezone.utc) + timedelta(minutes=5)
+    if gen_dt > now_utc_bound:
+        fail_m1b(f"03-focus-alerts.md Generated (UTC) {gen_dt.isoformat()} is in the future")
+    aud_conf = g3_state.get("operator_audible_confirmation") or {}
+    st_dt = parse_utc(g3_st.get("captured_utc"))
+    off_dt = parse_utc((g3_state.get("focus_off") or {}).get("captured_utc"))
+    deny_dt = parse_utc((g3_state.get("focus_denied") or {}).get("captured_utc"))
+    allow_dt = parse_utc((g3_state.get("focus_allowed") or {}).get("captured_utc"))
+    aud_dt = parse_utc(aud_conf.get("confirmed_utc"))
+    if not (
+        st_dt and off_dt and deny_dt and allow_dt and aud_dt
+        and st_dt <= off_dt <= gen_dt
+        and st_dt <= deny_dt <= gen_dt
+        and st_dt <= allow_dt <= gen_dt
+        and allow_dt <= aud_dt <= gen_dt
+    ):
+        fail_m1b("03 raw Focus phase / operator_audible_confirmation timestamps missing, out of order, or exceed Generated (UTC)")
+    if not (aud_conf.get("confirmed") is True and aud_conf.get("run_id") == ref_bind["run_id"] and aud_conf.get("request_id") == allow_req_id):
+        fail_m1b(f"03 raw operator_audible_confirmation missing or unbound: {aud_conf!r}")
+
+    f_base_keys = {"run_id", "probe_script_sha256", "common_lib_sha256", "macos_build", "bundle_id", "binary_sha256"}
+
+    cs_id_raw = g3_st.get("codesigning_identities") or {}
+    req_int("m1b-03:raw:cs", cs_id_raw, "valid_identities_count", min_val=0)
+    req_int("m1b-03:raw:cs", cs_id_raw, "security_rc", expected=0)
+    if type(cs_id_raw.get("has_developer_id_application")) is not bool:
+        fail_m1b("03 raw codesigning_identities.has_developer_id_application must be bool")
+    if type(cs_id_raw.get("has_apple_development")) is not bool:
+        fail_m1b("03 raw codesigning_identities.has_apple_development must be bool")
+    if cs_id_raw["valid_identities_count"] == 0:
+        req_bool("m1b-03:raw:cs", cs_id_raw, "has_developer_id_application", False)
+        req_bool("m1b-03:raw:cs", cs_id_raw, "has_apple_development", False)
+
+    main_app_raw = g3_st.get("main_app") or {}
+    req_bool("m1b-03:raw:main_app", main_app_raw, "has_time_sensitive_entitlement", False)
+    req_bool("m1b-03:raw:main_app", main_app_raw, "with_restricted_ts_entitlement", False)
+    req_int("m1b-03:raw:main_app", main_app_raw, "embedded_entitlements_bytes", expected=0)
+    info_plist_raw = main_app_raw.get("info_plist")
+    if not isinstance(info_plist_raw, dict):
+        fail_m1b("03 raw static.main_app missing info_plist object")
+    req_eq("m1b-03:raw:plist", info_plist_raw, "CFBundleIdentifier", ref_bind["bundle_id"])
+    req_bool("m1b-03:raw:plist", info_plist_raw, "LSUIElement", True)
+    req_in("m1b-03:raw:plist", info_plist_raw, "NSUserNotificationAlertStyle", {"alert", "banner"})
+    cdet = main_app_raw.get("codesign_details")
+    if type(cdet) is not list or not any(isinstance(x, str) and f"Identifier={ref_bind['bundle_id']}" in x for x in cdet) or not any(isinstance(x, str) and "Signature=adhoc" in x for x in cdet):
+        fail_m1b(f"03 raw static.main_app.codesign_details missing Identifier/adhoc entries: {cdet!r}")
+
+    f_sig = all_recs["m1b-03-macos-codesign-status"]["observations"]
+    req_int("m1b-03-macos-codesign-status", f_sig, "valid_identities_count", min_val=0)
+    if type(f_sig.get("has_developer_id_application")) is not bool:
+        fail_m1b("m1b-03-macos-codesign-status has_developer_id_application must be bool")
+    req_int("m1b-03-macos-codesign-status", f_sig, "codesign_rc", expected=0)
+    req_int("m1b-03-macos-codesign-status", f_sig, "codesign_verify_rc", expected=0)
+    req_bool("m1b-03-macos-codesign-status", f_sig, "adhoc_signature", True)
+    req_exact_keys("m1b-03-macos-codesign-status", f_sig, f_base_keys | {"valid_identities_count", "has_developer_id_application", "codesign_rc", "codesign_verify_rc", "adhoc_signature"})
+
+    f_ent = all_recs["m1b-03-macos-entitlements-plist"]["observations"]
+    req_int("m1b-03-macos-entitlements-plist", f_ent, "restricted_codesign_rc", expected=0)
+    req_int("m1b-03-macos-entitlements-plist", f_ent, "restricted_direct_launch_rc", expected=-9)
+    req_eq("m1b-03-macos-entitlements-plist", f_ent, "same_bundle_ab_tmp_dir_class", "/tmp")
+    restr_raw = g3_st.get("restricted_entitlement_adhoc_test") or {}
+    req_int("m1b-03:raw:restr", restr_raw, "codesign_rc", expected=0)
+    req_int("m1b-03:raw:restr", restr_raw, "codesign_verify_rc", expected=0)
+    req_int("m1b-03:raw:restr", restr_raw, "direct_launch_rc", expected=-9)
+    req_bool("m1b-03:raw:restr", restr_raw, "exit_signal_sigkill", expected=(restr_raw["direct_launch_rc"] == -9))
+    amfi_sample = restr_raw.get("amfi_diagnostic_sample")
+    amfi_has_diag = (
+        type(amfi_sample) is list
+        and len(amfi_sample) >= 1
+        and all(isinstance(ln, str) and ln.strip() for ln in amfi_sample)
+        and any(("Unsatisfied Entitlements" in ln or "code signature error" in ln or "AppleSystemPolicy" in ln) for ln in amfi_sample)
+    )
+    if not amfi_has_diag:
+        fail_m1b(f"03 raw restricted_entitlement_adhoc_test.amfi_diagnostic_sample missing AMFI/ASP diagnostic evidence: {amfi_sample!r}")
+    req_bool("m1b-03:raw:restr", restr_raw, "amfi_diagnostic_observed", expected=amfi_has_diag)
+
+    loc_ab_raw = g3_st.get("same_bundle_location_ab") or {}
+    req_eq("m1b-03:raw", loc_ab_raw, "tmp_dir_class", "/tmp")
+    req_hex64("m1b-03:raw:locab", loc_ab_raw, "tmp_binary_sha256", forbid_all_zero=True)
+    req_hex64("m1b-03:raw:locab", loc_ab_raw, "nontmp_binary_sha256", forbid_all_zero=True)
+    rebuilt_locab_sha_eq = strict_eq(loc_ab_raw["tmp_binary_sha256"], loc_ab_raw["nontmp_binary_sha256"])
+    if not rebuilt_locab_sha_eq:
+        fail_m1b("03 raw same_bundle_location_ab tmp_binary_sha256 != nontmp_binary_sha256")
+    req_bool("m1b-03:raw", loc_ab_raw, "binary_sha256_identical", expected=rebuilt_locab_sha_eq)
+    req_bool("m1b-03:raw", loc_ab_raw, "tmp_request_granted", False)
+    req_bool("m1b-03:raw", loc_ab_raw, "nontmp_request_granted", True)
+    for k in ("restricted_has_entitlement", "restricted_exit_sigkill", "amfi_diagnostic_observed", "main_app_no_restricted_entitlement", "same_bundle_ab_binary_sha_identical", "same_bundle_tmp_rejected", "same_bundle_nontmp_authorized"):
+        req_bool("m1b-03-macos-entitlements-plist", f_ent, k, True)
+    req_exact_keys("m1b-03-macos-entitlements-plist", f_ent, f_base_keys | {"restricted_codesign_rc", "restricted_has_entitlement", "restricted_exit_sigkill", "restricted_direct_launch_rc", "amfi_diagnostic_observed", "main_app_no_restricted_entitlement", "same_bundle_ab_tmp_dir_class", "same_bundle_ab_binary_sha_identical", "same_bundle_tmp_rejected", "same_bundle_nontmp_authorized"})
+
+    f_perm = all_recs["m1b-03-macos-notification-permission"]["observations"]
+    for k in ("phase_binding_matches", "post_integrity_ok", "usernoted_reduced_from_time_sensitive"):
+        req_bool("m1b-03-macos-notification-permission", f_perm, k, True)
+    req_eq("m1b-03-macos-notification-permission", f_perm, "authorization_status", "authorized")
+    req_eq("m1b-03-macos-notification-permission", f_perm, "alert_setting", "enabled")
+    req_eq("m1b-03-macos-notification-permission", f_perm, "sound_setting", "enabled")
+    req_in("m1b-03-macos-notification-permission", f_perm, "alert_style", {"banner", "alert"})
+    req_eq("m1b-03-macos-notification-permission", f_perm, "time_sensitive_setting", "notSupported")
+    if not isinstance(f_perm.get("delivered_levels"), list) or "active" not in f_perm["delivered_levels"]:
+        fail_m1b(f"m1b-03-macos-notification-permission delivered_levels invalid: {f_perm.get('delivered_levels')!r}")
+    req_exact_keys("m1b-03-macos-notification-permission", f_perm, f_base_keys | {"phase_binding_matches", "post_integrity_ok", "authorization_status", "alert_setting", "sound_setting", "alert_style", "time_sensitive_setting", "delivered_levels", "usernoted_reduced_from_time_sensitive"})
+
+    f_allow = all_recs["m1b-03-macos-focus-allowed"]["observations"]
+    f_deny = all_recs["m1b-03-macos-focus-denied"]["observations"]
+    for k in ("focus_off_binding_matches", "focus_allowed_binding_matches", "focus_off_post_integrity_ok", "focus_allowed_post_integrity_ok", "focus_off_request_id_matched", "focus_off_should_present", "focus_off_has_sound", "focus_allowed_request_id_matched", "focus_allowed_should_present", "focus_allowed_has_sound", "focus_mode_matches_denied", "operator_audible_confirmed_post_delivery"):
+        req_bool("m1b-03-macos-focus-allowed", f_allow, k, True)
+    for k in ("focus_off_sound_suppressed", "focus_allowed_sound_suppressed"):
+        req_bool("m1b-03-macos-focus-allowed", f_allow, k, False)
+    raw_allow_muted = ((g3_state.get("focus_allowed") or {}).get("daemon_logs") or {}).get("is_muted")
+    allow_muted_val = f_allow.get("focus_allowed_is_muted")
+    if not ((allow_muted_val is None or allow_muted_val is False) and allow_muted_val is raw_allow_muted):
+        fail_m1b(
+            f"m1b-03-macos-focus-allowed focus_allowed_is_muted={allow_muted_val!r} ({type(allow_muted_val).__name__}) "
+            f"must match raw daemon_logs.is_muted={raw_allow_muted!r} by identity and be None or False"
+        )
+    req_eq("m1b-03-macos-focus-allowed", f_allow, "focus_off_add_error", "none")
+    req_eq("m1b-03-macos-focus-allowed", f_allow, "focus_off_alert_setting", "enabled")
+    req_eq("m1b-03-macos-focus-allowed", f_allow, "focus_off_sound_setting", "enabled")
+    req_eq("m1b-03-macos-focus-allowed", f_allow, "focus_off_interruption_suppression", "none")
+    req_eq("m1b-03-macos-focus-allowed", f_allow, "focus_off_resolution_reason", "disabled")
+    req_eq("m1b-03-macos-focus-allowed", f_allow, "focus_allowed_add_error", "none")
+    req_eq("m1b-03-macos-focus-allowed", f_allow, "focus_allowed_alert_setting", "enabled")
+    req_eq("m1b-03-macos-focus-allowed", f_allow, "focus_allowed_sound_setting", "enabled")
+    req_in("m1b-03-macos-focus-allowed", f_allow, "focus_allowed_effective_style", {"banner", "alert"})
+    req_eq("m1b-03-macos-focus-allowed", f_allow, "focus_allowed_interruption_suppression", "none")
+    req_eq("m1b-03-macos-focus-allowed", f_allow, "focus_allowed_resolution_reason", "mode configuration for application")
+    req_nonempty_str("m1b-03-macos-focus-allowed", f_allow, "focus_allowed_mode_uuid")
+    req_exact_keys("m1b-03-macos-focus-allowed", f_allow, f_base_keys | {"focus_off_binding_matches", "focus_allowed_binding_matches", "focus_off_post_integrity_ok", "focus_allowed_post_integrity_ok", "focus_off_add_error", "focus_off_alert_setting", "focus_off_sound_setting", "focus_off_request_id_matched", "focus_off_should_present", "focus_off_interruption_suppression", "focus_off_resolution_reason", "focus_off_has_sound", "focus_off_sound_suppressed", "focus_allowed_add_error", "focus_allowed_alert_setting", "focus_allowed_sound_setting", "focus_allowed_request_id_matched", "focus_allowed_should_present", "focus_allowed_effective_style", "focus_allowed_interruption_suppression", "focus_allowed_resolution_reason", "focus_allowed_is_muted", "focus_allowed_has_sound", "focus_allowed_sound_suppressed", "focus_allowed_mode_uuid", "focus_mode_matches_denied", "operator_audible_confirmed_post_delivery"})
+
+    for k in ("focus_denied_binding_matches", "post_integrity_ok", "request_id_matched", "is_muted", "sound_suppressed", "paired_fallback_nssound_started", "paired_fallback_nssound_finished"):
+        req_bool("m1b-03-macos-focus-denied", f_deny, k, True)
+    req_eq("m1b-03-macos-focus-denied", f_deny, "add_error", "none")
+    req_eq("m1b-03-macos-focus-denied", f_deny, "interruption_suppression", "delay delivery")
+    req_eq("m1b-03-macos-focus-denied", f_deny, "resolution_reason", "mode configuration type")
+    req_nonempty_str("m1b-03-macos-focus-denied", f_deny, "active_mode_uuid")
+    req_eq("m1b-03-macos-focus-allowed", f_allow, "focus_allowed_mode_uuid", f_deny["active_mode_uuid"])
+    req_exact_keys("m1b-03-macos-focus-denied", f_deny, f_base_keys | {"focus_denied_binding_matches", "post_integrity_ok", "add_error", "request_id_matched", "active_mode_uuid", "interruption_suppression", "resolution_reason", "is_muted", "sound_suppressed", "paired_fallback_nssound_started", "paired_fallback_nssound_finished"})
+
+    f_aud = all_recs["m1b-03-macos-sosumi-audio"]["observations"]
+    sosumi_ns = ((g3_st.get("sosumi_audio") or {}).get("ns_sound_play_check")) or {}
+    req_bool("m1b-03:raw:sosumi", sosumi_ns, "pathExists", True)
+    for k in ("sosumi_exists", "nssound_loaded", "nssound_play_requested", "nssound_play_started", "nssound_did_finish"):
+        req_bool("m1b-03-macos-sosumi-audio", f_aud, k, True)
+    req_int("m1b-03-macos-sosumi-audio", f_aud, "afplay_rc", expected=0)
+    req_bool("m1b-03-macos-sosumi-audio", f_aud, "cmux_notify_has_sound_or_urgency", False)
+    req_exact_keys("m1b-03-macos-sosumi-audio", f_aud, f_base_keys | {"sosumi_exists", "nssound_loaded", "nssound_play_requested", "nssound_play_started", "nssound_did_finish", "afplay_rc", "cmux_notify_has_sound_or_urgency"})
+
+    # 4d. Group 04: ts-harness-smoke (3) — strict int checks, sentinel positive control, exact == 1 dedup & raw checks!
     for h in ("pi", "omp", "opencode"):
-        if not has_passing(g4, harness=h, scenario="idle-visible-delivery"):
-            print(f"FAIL: M1b 04-ts-harness-smoke missing passing 'idle-visible-delivery' for '{h}'", file=sys.stderr)
-            sys.exit(1)
+        cid = f"m1b-04-{h}-idle-visible-delivery"
+        obs = all_recs[cid]["observations"]
+        raw = g4_raw[h]
+        check_raw_meta(cid, raw)
+        req_int(cid, obs, "stdin_bytes_written", expected=0)
+        req_int(cid + ":raw", raw, "stdin_bytes_written", expected=0)
+        req_int(cid + ":raw", raw, "stdin_before_push", expected=0)
+        req_int(cid, obs, "tool_calls_mail_2", expected=0)
+        req_int(cid + ":raw", raw, "tool_calls_mail_2_count", expected=0)
+        hello_raw = raw.get("hello")
+        if not isinstance(hello_raw, dict):
+            fail_m1b(f"case '{cid}' raw missing hello object")
+        req_bool(cid + ":raw:hello", hello_raw, "sentinelRegistered", True)
+        for k in ("ack_1_ok", "ack_2_ok", "active_viewport_visible", "non_user_attribution", "assistant_only_verified", "sentinel_registered", "sentinel_positive_control_fired", "operator_profiles_unchanged"):
+            req_bool(cid, obs, k, True)
+        req_bool(cid + ":raw", raw, "active_viewport_visible_attribution_and_reply", True)
+        req_bool(cid + ":raw", raw, "sentinel_registered", True)
+        req_bool(cid + ":raw", raw, "sentinel_positive_control_fired", True)
+        req_bool(cid + ":raw", raw, "sentinel_command_invoked", False)
+        req_bool(cid + ":raw", raw, "inert_pwn_created", False)
+        for k in ("sentinel_command_invoked", "marker_file_created"):
+            req_bool(cid, obs, k, False)
+        exp_keys_4 = {
+            "probe_script_sha256", "common_lib_sha256", "stdin_bytes_written",
+            "ack_1_ok", "ack_2_ok", "active_viewport_visible", "non_user_attribution",
+            "assistant_only_verified", "sentinel_registered", "sentinel_positive_control_fired",
+            "sentinel_command_invoked", "tool_calls_mail_2", "marker_file_created",
+            "operator_profiles_unchanged",
+        }
+        if h in ("pi", "omp"):
+            exp_keys_4 |= {"pre_idle", "lifecycle_observed_distinct_from_ack", "custom_message_start_role_custom", "session_bound_transcript_verified", "isolated_agent_dir"}
+            req_bool(cid + ":raw:hello", hello_raw, "isIdle", True)
+            req_bool(cid + ":raw:hello", hello_raw, "hasUI", True)
+            req_eq(cid + ":raw:hello", hello_raw, "mode", "tui")
+            req_bool(cid + ":raw:cms1", raw.get("lifecycle_custom_message_start_1") or {}, "display", True)
+            req_bool(cid + ":raw:ack2", raw.get("submission_ack_2") or {}, "preIdle", True)
+            for k in ("pre_idle", "lifecycle_observed_distinct_from_ack", "custom_message_start_role_custom", "session_bound_transcript_verified", "isolated_agent_dir"):
+                req_bool(cid, obs, k, True)
+            if h == "pi":
+                exp_keys_4 |= {"before_agent_start_custom"}
+                req_bool(cid, obs, "before_agent_start_custom", True)
+                req_bool(cid + ":raw:bas1", raw.get("lifecycle_before_agent_start_1") or {}, "hasPrompt", False)
+        else:
+            exp_keys_4 |= {"pre_push_message_count", "synthetic_rows_after_duplicate_msg1", "db_synthetic_rows_after_duplicate_msg1", "assistant_turns_after_duplicate_msg1", "native_id_dedup_verified", "id_semantics", "provider_is_openscale", "unauth_rejected_401", "listener_closed_on_cleanup", "mini_tui_observed", "mini_tui_synthetic_badge_visible"}
+            req_int(cid, obs, "pre_push_message_count", expected=0)
+            req_int(cid, obs, "synthetic_rows_after_duplicate_msg1", expected=1)
+            req_int(cid, obs, "db_synthetic_rows_after_duplicate_msg1", expected=1)
+            req_int(cid, obs, "assistant_turns_after_duplicate_msg1", expected=1)
+            req_int(cid + ":raw", raw, "synthetic_rows_after_duplicate_msg1", expected=1)
+            req_int(cid + ":raw", raw, "db_synthetic_rows_after_duplicate_msg1", expected=1)
+            req_int(cid + ":raw", raw, "assistant_turns_after_duplicate_msg1", expected=1)
+            db_check = raw.get("db_dedup_check") or {}
+            req_bool(cid + ":raw:db", db_check, "db_exists", True)
+            db_rows = (db_check.get("matching_rows_by_table") or {}).get("session_message")
+            if type(db_rows) is not int or db_rows != 1 or db_rows != raw["db_synthetic_rows_after_duplicate_msg1"]:
+                fail_m1b(f"case '{cid}' raw db_dedup_check.matching_rows_by_table.session_message={db_rows!r} != db_synthetic_rows_after_duplicate_msg1={raw.get('db_synthetic_rows_after_duplicate_msg1')!r} (expected 1)")
+            ack1_idem = (raw.get("submission_ack_1") or {}).get("idempotentReplaySameId")
+            req_bool(cid + ":raw:ack1", raw.get("submission_ack_1") or {}, "idempotentReplaySameId", True)
+            req_bool(cid + ":raw", raw, "idempotent_replay_same_id", expected=ack1_idem)
+            rebuilt_dedup = (
+                ack1_idem is True
+                and raw["synthetic_rows_after_duplicate_msg1"] == 1
+                and raw["db_synthetic_rows_after_duplicate_msg1"] == 1
+                and db_rows == 1
+                and raw["assistant_turns_after_duplicate_msg1"] == 1
+            )
+            req_bool(cid + ":raw", raw, "native_id_dedup_verified", expected=rebuilt_dedup)
+            req_bool(cid, obs, "native_id_dedup_verified", expected=rebuilt_dedup)
+            req_eq(cid, obs, "id_semantics", "native_server_dedup_verified")
+            if type(obs.get("mini_tui_synthetic_badge_visible")) is not bool:
+                fail_m1b(f"case '{cid}' mini_tui_synthetic_badge_visible must be bool")
+            req_bool(cid + ":raw", raw, "mini_tui_reply_visible", True)
+            req_int(cid + ":raw", raw, "mini_tui_stdin_bytes", expected=0)
+            req_int(cid + ":raw", raw, "unauth_http_status", expected=401)
+            for k in ("provider_is_openscale", "unauth_rejected_401", "listener_closed_on_cleanup", "mini_tui_observed"):
+                req_bool(cid, obs, k, True)
+        req_exact_keys(cid, obs, exp_keys_4)
 PY
 }
 
@@ -713,7 +2070,12 @@ check_m1b() {
   for adr in 0009 0010 0011; do
     require_accepted_adr "$adr"
   done
-  require_executable_probes "probes/m1b"
+  require_executable_probes "probes/m1b" 01-subagents-hooks-guidance.py 02-clear-lineage.py 03-focus-alerts.py 04-ts-harness-smoke.py
+  [[ ! -L "probes/m1b/_common.py" && -f "probes/m1b/_common.py" && -s "probes/m1b/_common.py" ]] \
+    || fail "missing or symlinked required shared probe library: probes/m1b/_common.py"
+  [[ ! -L "probes/m1b/test_common.py" && -f "probes/m1b/test_common.py" && -s "probes/m1b/test_common.py" ]] \
+    || fail "missing or symlinked required probe unit test suite: probes/m1b/test_common.py"
+  python3 -B probes/m1b/test_common.py >/dev/null || fail "probes/m1b/test_common.py fault-injection tests failed"
   validate_m1_verdicts "m1b" "docs/evidence/M1b"
   check_evidence_redacted
 }

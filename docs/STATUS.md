@@ -4,28 +4,30 @@
 
 ## Resume Pointer
 
-- **Active Milestone:** `M1a` — `AWAITING_REVIEW` (Go/No-Go Empirical Probes passed — **GO**; 40 verdicts: 26 `pass`, 5 `fallback_verified`, 6 `candidate_failed`, 3 `known_limitation_signed_off`, 0 `fail`/`blocked`; pause gate per `ADR-0002`)
-- **Milestone Tag:** `milestone/m1a` (target tag for this review packet; prior approved tag `milestone/m0.3`)
+- **Active Milestone:** `M1b` — `AWAITING_REVIEW` (Remaining Empirical Probes & `pi`/`omp`/`opencode` Smoke Tests; tag `milestone/m1b`, awaiting operator sign-off before `M2a`)
+- **Milestone Tag:** `milestone/m1b` (awaiting operator sign-off; prior approved tag `milestone/m1a`)
 - **Branch:** `main`
-- **Next Concrete Action:** Operator reviews `M1a` (`git diff milestone/m0.3..milestone/m1a`, `ADR-0005`..`ADR-0008`, `docs/PROBE_PLAYBOOK.md`, and `./scripts/verify-milestone.sh m1a && /bin/bash ./scripts/test-verifier.sh`). Once approved, update `M1a` status to `APPROVED` and begin **`M1b`** (`docs/milestones/M1b-remaining-probes.md`).
-- **Open Blockers:** Awaiting operator sign-off on `M1a` before starting `M1b`.
+- **Next Concrete Action:** Await operator sign-off on the `milestone/m1b` Review Packet ([`docs/milestones/M1b-remaining-probes.md`](milestones/M1b-remaining-probes.md)) before starting `M2a` (and adding `rex` `1.0.1` as a 4th `TerminalHost` in [`docs/milestones/M3-hosts-and-restarts.md`](milestones/M3-hosts-and-restarts.md) once signed off).
+- **Open Blockers:** None (`M1b` verification gate + cross-vendor audit passed with `VERDICT: APPROVE`).
 
 ## Open Operator Items
 
 - **Employment-terms check (`OPEN`):** Per `docs/SPEC.md` L132 and `ADR-0001`, verify that employment terms allow a personal successor to `session-link` (no `session-link` code is copied in this repo).
-- **Apple Developer membership (`DEFERRED → M1b-03`):** Decide after `M1b-03` (`ADR-0011`) tests ad-hoc signed Focus (`timeSensitive`) delivery.
+- **Leftover probe `agy` `.db` cleanup (`DOCUMENTED — 52 DELETED WITH APPROVAL; 6 DEV-RUN LEFTOVERS RECORDED`):** Round 5 audit (`R5-M1`) found `safe_clean_agy_conversations()` matched `<cid>.pb` only while `agy 1.6.1` stores conversations as `<cid>.db`. With explicit operator approval, `52` confirmed probe-owned `.db` files were deleted from `~/.gemini/antigravity-cli/conversations/` (`263` → `211` `.db` files, removing the final `M1b` evidence-run leftovers). Round 6 (`R6-M1`) identified `6` further development/debug-run `.db` conversations (`07c78bfc`, `544e3de2`, `10d090df`, `1c4190ac`, `37c89088`, `77b6a665` from earlier `cy-diag*`/`cy-dbg*`/`cy1sub`/`cy-agy-cmp` runs) plus some earlier dev-run `brain/` folders, which remain untouched as known leftovers pending any further operator cleanup decision. Updating `safe_clean_agy_conversations()` + adding a `.db` unit test remains a mandatory pre-run requirement before any future `agy` probe run (`docs/PROBE_PLAYBOOK.md`, `M5`).
+- **Apple Developer membership (`RESOLVED — NOT REQUIRED` per `ADR-0011`):** `M1b-03` (`docs/evidence/M1b/03-focus-alerts.md`, run `m1b03-1797883760-88f265f9`) empirically confirmed that ad-hoc signing + Focus **Allowed Apps** on an urgent-dedicated `CallyardNotifier.app` (installed outside `/tmp`, verified by controlled same-bundle literal `/tmp` A/B) delivers live Focus breakthrough (`interruptionSuppression: none`, `shouldPresent: true`, `effectiveStyle: banner`, `hasSound: true`, `focus_allowed_is_muted: null`, post-delivery `operator_audible_confirmed_post_delivery: true` bound to `cy-m1b03-focus-allowed-1797884135` with verified UTC chronology and request-bound daemon logs) at `$0/yr`, plus live paired `NSSound` fallback during denied Focus, while keeping an optional untested `$99/yr` Developer ID `.timeSensitive` upgrade path preserved in code.
 
 ## Milestone Tracker
 
 | ID | Spec Step | Title | Status | Tag | Commit Range | Dossier |
 |---|---|---|---|---|---|---|
 | `M0` / `M0.3` | Prep | Repo Foundation, Continuity, Revised Plan, Hardened Verifier & Cargo Skeleton | `APPROVED` | `milestone/m0.3` | root..`milestone/m0.3` | [M0-foundation.md](milestones/M0-foundation.md) |
-| `M1a` | Step 1a | Go/No-Go Empirical Probes (Joint Transport+Identity, Delivery, Authority, `!callyard`) | `AWAITING_REVIEW` | `milestone/m1a` | `milestone/m0.3`..`milestone/m1a` | [M1a-go-no-go-probes.md](milestones/M1a-go-no-go-probes.md) |
-| `M1b` | Step 1b | Remaining Probes (Subagents, Hooks, Guidance Order, `/clear`, Focus & TS Smoke) | `NOT_STARTED` | — | — | [M1b-remaining-probes.md](milestones/M1b-remaining-probes.md) |
+| `M1a` | Step 1a | Go/No-Go Empirical Probes (Joint Transport+Identity, Delivery, Authority, `!callyard`) | `APPROVED` | `milestone/m1a` | `milestone/m0.3`..`milestone/m1a` | [M1a-go-no-go-probes.md](milestones/M1a-go-no-go-probes.md) |
+| `M1b` | Step 1b | Remaining Probes (Subagents, Hooks, Guidance Order, `/clear`, Focus & TS Smoke) | `AWAITING_REVIEW` | `milestone/m1b` | `milestone/m1a`..`milestone/m1b` | [M1b-remaining-probes.md](milestones/M1b-remaining-probes.md) |
 | `M2a` | Step 2a | Minimal Core, Fake-Adapter Crash Suite, Retention Sweep, `confirm`, Dev Installer & Claude↔Codex | `NOT_STARTED` | — | — | [M2a-minimal-claude-codex.md](milestones/M2a-minimal-claude-codex.md) |
 | `M2b` | Step 2b | Full Core, Fan-Out, Join Events, Pause, Reclaim & Minimal Notifier | `NOT_STARTED` | — | — | [M2b-full-core-events-notifier.md](milestones/M2b-full-core-events-notifier.md) |
 | `M3` | Step 3 | Terminal Hosts (`cmux 2`, `tmux`, plain), Minimal `launchd` & Restarts/`brb` | `NOT_STARTED` | — | — | [M3-hosts-and-restarts.md](milestones/M3-hosts-and-restarts.md) |
 | `M4` | Step 4 | Full Alerts, Swift Notifier, `watch`, DND Overlap & Open Requests (`owed`) | `NOT_STARTED` | — | — | [M4-alerts-and-watch.md](milestones/M4-alerts-and-watch.md) |
+| *Checkpoint* | *Post-`M4` Aside* | *Formal Midpoint Review: evaluate [`BRAINSTORM_SIDEBAR_APP.md`](BRAINSTORM_SIDEBAR_APP.md) & any new brainstorms before `M5`* | `QUEUED` | — | — | [BRAINSTORM_SIDEBAR_APP.md](BRAINSTORM_SIDEBAR_APP.md) |
 | `M5` | Step 5 | `agy`, `pi`, `omp` & OpenCode Adapters (Full Matrix + `tsc`) | `NOT_STARTED` | — | — | [M5-agy-pi-omp-opencode.md](milestones/M5-agy-pi-omp-opencode.md) |
 | `M6` | Step 6 | Full Installer, Self-Check, `doctor`, Upgrades, Retention & OTel | `NOT_STARTED` | — | — | [M6-packaging-doctor-otel.md](milestones/M6-packaging-doctor-otel.md) |
 | `M7` | Step 7 | Linux (`M7a`), LAN Bridge (`M7b`), Windows (`M7c`) & A2A Bridge (`M7d`) | `NOT_STARTED` | — | — | [M7-cross-platform-federation.md](milestones/M7-cross-platform-federation.md) |
@@ -42,6 +44,9 @@
 | [ADR-0006](adr/0006-delivery-routes-and-ack-semantics.md) | Live Delivery Routes, Idle Restoration & Acknowledgement Semantics | `ACCEPTED` |
 | [ADR-0007](adr/0007-operator-authority-and-isolation.md) | Hybrid Operator Authority, `!callyard` Distinguishability & Per-Mode Isolation Audit | `ACCEPTED` |
 | [ADR-0008](adr/0008-speaking-session-auth.md) | Speaking-Session Caller↔Attachment Authentication Binding | `ACCEPTED` |
+| [ADR-0009](adr/0009-subagents-hooks-and-compaction-guidance.md) | Subagent Discrimination, Hook Correlation, Unjoined Overhead & Post-Compaction Guidance Ordering | `ACCEPTED` |
+| [ADR-0010](adr/0010-clear-lineage-and-attachment-liveness.md) | `/clear` Predecessor Lineage & Attachment-Based Reclaim Liveness | `ACCEPTED` |
+| [ADR-0011](adr/0011-macos-focus-notifications-and-signing.md) | macOS Focus Notifications, Ad-Hoc Signing, `timeSensitive` & `Sosumi` Audio Policy | `ACCEPTED` |
 
 ## Archived Pre-M1 Reviews
 

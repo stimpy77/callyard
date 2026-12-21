@@ -5,6 +5,11 @@
 - **Predecessor Tag:** `milestone/m4`
 - **Target Tag:** `milestone/m5`
 
+> [!NOTE]
+> **Pre-`M5` Prerequisites:**
+> 1. **Post-`M4` Midpoint Design Checkpoint:** Before beginning `M5` implementation, confirm the **Post-`M4` Midpoint Design Checkpoint** (see [`docs/milestones/M4-alerts-and-watch.md`](M4-alerts-and-watch.md) & [`docs/BRAINSTORM_SIDEBAR_APP.md`](../BRAINSTORM_SIDEBAR_APP.md)) has been reviewed with the operator so any new brainstorms, `watch` stream additions, or companion-app ADRs are weighed in before locking `M5`–`M6`.
+> 2. **`agy` `.db` Cleanup Pre-Run Fix (`M1b` Round 5):** Before running any `agy` probe or live `M5` qualification, update `safe_clean_agy_conversations()` in `probes/m1b/_common.py` to match & delete probe-owned `<cid>.db` files (not only `<cid>.pb`) and add a `.db` unit test in `probes/m1b/test_common.py` (per `docs/PROBE_PLAYBOOK.md`).
+
 ## Scope IN
 Extend `callyard-harnesses` and build thin harness-native plugins/extensions for the remaining four harnesses (guided by `M1a`/`M1b` ADRs `0005`–`0010` and reusing the exact `M1` capability/qualification table):
 - **`adapters/agy-plugin/` (`agy 1.6.x`):**

@@ -7,7 +7,7 @@
 
 ## Scope IN
 - **Full `adapters/swift-notifier/` (`CallyardNotifier.app`, expanded from `M2b`'s minimal notifier, applying `ADR-0011`):**
-  - Normal (`active`) and urgent (`timeSensitive`) notifications with distinct sound (`Sosumi` default).
+  - Normal (`active`) and urgent (`timeSensitive`) notifications with a **configurable alert sound** (`alerts.urgent_sound`: any system sound name, custom path, or `none`; `Sosumi` is only an optional default, never hardcoded into code, CLI flags, or symbol/notice names).
   - Full OOB operator confirmation actions and click-to-focus callbacks.
   - Qualification separates signing, entitlement, notification permission, Focus allowed/denied policy, and audio observations (`Codex #9`).
 - **Full `callyard-notify`:**
@@ -34,12 +34,12 @@
 - Linux/Windows/LAN/A2A (`M7a..d`)
 
 ## Task Checklist
-- [ ] `M4-01`: Expand `adapters/swift-notifier` (`CallyardNotifier.app`) to full `active`/`timeSensitive` + `Sosumi` + stale-safe click-to-focus + OOB confirmation actions per `ADR-0011`.
+- [ ] `M4-01`: Expand `adapters/swift-notifier` (`CallyardNotifier.app`) to full `active`/`timeSensitive` + configurable alert sound + stale-safe click-to-focus + OOB confirmation actions per `ADR-0011`.
 - [ ] `M4-02`: Implement full `callyard-notify` router, mute, urgent ACLs, quiet hours, coalescing, rate cap, and stale-click-after-surface-reuse protection.
 - [ ] `M4-03`: Implement per-member `dnd` using orthogonal `HoldFlags` (`paused`, `dnd`) + `resume --drop-held --include-dnd` + complete 4-way overlap/expiry tests (`m4_dnd_*`).
 - [ ] `M4-04`: Implement `request_obligations` table, `callyard owed`, and single sleep-aware reminder (suppressing approval-pending/unknown/expired/departed targets) + race/crash tests (`m4_owed_*`: A → B & C; race C's reply vs. reminder; crash between schedule & submit).
 - [ ] `M4-05`: Implement operator-gated `callyard-watch` Ratatui live panel with narrow-column `cmux 2` Dock layout, slow-reader sequence gap display, and guardrail-mode banner.
-- [ ] `M4-06`: Run unit/integration tests + live verification (Focus OFF / Focus ON allowed & denied, `Sosumi` audio, live click vs. offline click vs. reused-surface stale click, `pause` bypass, 4-way DND+pause overlap, single Type-2 reminder, `callyard watch` in `cmux 2` Dock & plain terminal) and record structured verdict `docs/evidence/M4/live-results.json`.
+- [ ] `M4-06`: Run unit/integration tests + live verification (Focus OFF / Focus ON allowed & denied, configurable alert sound, live click vs. offline click vs. reused-surface stale click, `pause` bypass, 4-way DND+pause overlap, single Type-2 reminder, `callyard watch` in `cmux 2` Dock & plain terminal) and record structured verdict `docs/evidence/M4/live-results.json`.
 - [ ] `M4-07`: Save redacted evidence, pass `./scripts/verify-milestone.sh m4`, update `docs/STATUS.md`, fill Review Packet, commit, tag `milestone/m4`, pause for review.
 
 ## Hard Exit Gate
@@ -61,3 +61,11 @@ Must pass:
 - **ADRs Created:** *(pending)*
 - **Deviations / Notes:** *(pending)*
 - **Operator Sign-Off:** `PENDING`
+
+---
+
+> [!IMPORTANT]
+> **Post-`M4` Midpoint Design Checkpoint (Before Starting `M5`):**
+> Right after `milestone/m4` sign-off — once the core broker (`M2a`/`M2b`), terminal hosts (`M3`), and live `callyard watch` UDS event stream (`M4`) are working in Rust — **pause and formally re-evaluate before proceeding to `M5`:**
+> - Review [`docs/BRAINSTORM_SIDEBAR_APP.md`](../BRAINSTORM_SIDEBAR_APP.md) (native `gpui` + `gpui-kit` magnetic companion sidebar, Vorssaint-plus agent window organizing, hierarchical group vs. nested-agent messaging, and kinetic telemetry visualization) and **any other new ideas or brainstorms** accumulated during `M2a`–`M4`.
+> - Decide with the operator whether to formalize any new ADRs, refine the `watch` event schema / group routing / host window metadata before `M5`–`M6`, or fold a companion prototype in alongside `M5`.

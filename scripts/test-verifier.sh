@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
-# Regression test suite for scripts/verify-milestone.sh.
+# Regression test suite for scripts/verify-milestone.sh (macOS /bin/bash 3.2 compatible).
 #
-# 1. Verifies all 12 future gates (m1a..m7d) fail on the untouched repo (both cumulatively and isolated).
-# 2. Builds one complete synthetic passing M1a + M1b fixture in a disposable temp dir and asserts pass.
-# 3. Mutates that passing fixture across every adversarial bypass reproduced during the M0.2 reviews
-#    and asserts EVERY mutation turns the verifier RED.
+# 1. Verifies uncompleted future gates fail closed:
+#    - isolated `check_m1a` and `check_m1b` fail on an empty repo fixture;
+#    - isolated `check_m2a`..`check_m7d` AND cumulative `./scripts/verify-milestone.sh m2a`
+#      fail on the current repo.
+# 2. Builds one complete realistic M1a + M1b passing fixture in a disposable temp dir using
+#    the REAL `probes/m1b/*.py`, `probes/m1b/_common.py`, and `probes/m1b/test_common.py`
+#    (zero padded empty stubs!) plus realistic raw Markdown telemetry and complete typed
+#    observations for all 33 M1b cases, and asserts PASS.
+# 3. Mutates that passing fixture across every adversarial bypass reproduced during the
+#    M0.2, M1a, M1b Round 1, and M1b Round 2 cross-vendor reviews (including an exhaustive
+#    per-key sweep removing every single typed observation and replacing version/sandbox/
+#    permission on all 33 cases) and asserts EVERY mutation turns the verifier RED.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -29,18 +37,20 @@ run_verifier_fn() {
   )
 }
 
-echo "==> [1/3] Empty/uncompleted future gates must fail closed (isolated)"
+echo "==> [1/5] Empty/uncompleted future gates must fail closed (isolated + cumulative)"
 EMPTY_FIX="$TMP_WORK/empty"
 mkdir -p "$EMPTY_FIX/scripts"
 cp scripts/verify-milestone.sh "$EMPTY_FIX/scripts/verify-milestone.sh"
-if out="$(run_verifier_fn "$EMPTY_FIX" "check_m1a" 2>&1)"; then
-  die "unexpected isolated pass on empty repo for check_m1a"
-fi
-fail_line="$(printf '%s\n' "$out" | grep '^FAIL:' | tail -n 1 || true)"
-[[ -n "$fail_line" ]] || die "isolated failure for check_m1a on empty repo produced no FAIL: diagnostic (output was: $out)"
-pass_msg "isolated fail [check_m1a on empty repo]: $fail_line"
+for fn in check_m1a check_m1b; do
+  if out="$(run_verifier_fn "$EMPTY_FIX" "$fn" 2>&1)"; then
+    die "unexpected isolated pass on empty repo for $fn"
+  fi
+  fail_line="$(printf '%s\n' "$out" | grep '^FAIL:' | tail -n 1 || true)"
+  [[ -n "$fail_line" ]] || die "isolated failure for $fn on empty repo produced no FAIL: diagnostic (output was: $out)"
+  pass_msg "isolated fail [$fn on empty repo]: $fail_line"
+done
 
-for fn in check_m1b check_m2a check_m2b check_m3 check_m4 check_m5 check_m6 check_m7a check_m7b check_m7c check_m7d; do
+for fn in check_m2a check_m2b check_m3 check_m4 check_m5 check_m6 check_m7a check_m7b check_m7c check_m7d; do
   if out="$(run_verifier_fn "$ROOT_DIR" "$fn" 2>&1)"; then
     die "unexpected isolated pass on untouched repo for $fn"
   fi
@@ -49,58 +59,117 @@ for fn in check_m1b check_m2a check_m2b check_m3 check_m4 check_m5 check_m6 chec
   pass_msg "isolated fail [$fn]: $fail_line"
 done
 
-echo "==> [2/3] Building complete synthetic M1a + M1b passing fixture in disposable temp dir"
+if out="$("${BASH:-/bin/bash}" ./scripts/verify-milestone.sh m2a 2>&1)"; then
+  die "unexpected cumulative pass for ./scripts/verify-milestone.sh m2a on pre-M2a repo"
+fi
+fail_line="$(printf '%s\n' "$out" | grep '^FAIL:' | tail -n 1 || true)"
+[[ -n "$fail_line" ]] || die "cumulative failure for m2a produced no FAIL: diagnostic (output was: $out)"
+pass_msg "cumulative fail [verify-milestone.sh m2a]: $fail_line"
+
+echo "==> [2/5] Building realistic non-stub M1a + M1b passing fixture in disposable temp dir"
 FIX="$TMP_WORK/fixture"
 mkdir -p "$FIX/docs/adr" "$FIX/docs/evidence/M1a" "$FIX/docs/evidence/M1b" "$FIX/docs/evidence/M2a" \
          "$FIX/probes/m1a" "$FIX/probes/m1b" "$FIX/scripts" "$FIX/crates/callyard-harnesses/src"
 cp scripts/verify-milestone.sh "$FIX/scripts/verify-milestone.sh"
 cp Cargo.toml "$FIX/Cargo.toml"
 
-for n in 0005 0006 0007 0008 0009 0010 0011; do
-  cat > "$FIX/docs/adr/${n}-synthetic.md" <<EOF
-# ADR-${n}: Synthetic Fixture
+# Copy REAL probe scripts, shared library, and unit test suite (zero padded stubs — L3 fix!)
+cp probes/m1a/*.py "$FIX/probes/m1a/"
+cp probes/m1b/_common.py probes/m1b/test_common.py \
+   probes/m1b/01-subagents-hooks-guidance.py \
+   probes/m1b/02-clear-lineage.py \
+   probes/m1b/03-focus-alerts.py \
+   probes/m1b/04-ts-harness-smoke.py \
+   "$FIX/probes/m1b/"
+chmod +x "$FIX/probes/m1a/"*.py "$FIX/probes/m1b/"0*.py
+
+for n in 0005 0006 0007 0008; do
+  cat > "$FIX/docs/adr/${n}-fixture.md" <<EOF
+# ADR-${n}: Fixture ADR
 - **Status:** \`ACCEPTED\`
 EOF
 done
 
-for p in 01-sandbox-transports.py 02-delivery-routes.py 03-operator-auth.py 04-session-auth.py; do
-  cat > "$FIX/probes/m1a/$p" <<'EOF'
-#!/usr/bin/env python3
-print("ok")
+for n in 0009 0010; do
+  cat > "$FIX/docs/adr/${n}-fixture.md" <<EOF
+# ADR-${n}: Fixture ADR
+- **Status:** \`ACCEPTED\`
+- Qualified versions: \`claude 2.1.353\`, \`codex 0.179.0\`, \`agy 1.6.1\`, \`pi 1.10.0\`, \`omp 19.8.6\`, \`opencode 2.6.3\`.
 EOF
-  chmod +x "$FIX/probes/m1a/$p"
 done
 
-cat > "$FIX/probes/m1b/run.sh" <<'EOF'
-#!/usr/bin/env bash
-echo ok
+cat > "$FIX/docs/adr/0011-fixture.md" <<EOF
+# ADR-0011: Fixture ADR
+- **Status:** \`ACCEPTED\`
+- Host OS: \`macOS 27.3 (26C62)\`.
 EOF
-chmod +x "$FIX/probes/m1b/run.sh"
 
 for f in 01-sandbox-transports 02-delivery-routes 03-operator-auth 04-session-auth; do
   echo "# Redacted evidence for $f" > "$FIX/docs/evidence/M1a/${f}.md"
 done
-for f in 01-subagents-hooks-guidance 02-clear-lineage 03-focus-alerts 04-ts-harness-smoke; do
-  echo "# Redacted evidence for $f" > "$FIX/docs/evidence/M1b/${f}.md"
-done
 
-python3 - "$FIX" <<'PY'
-import json, os, sys
+python3 -B - "$FIX" <<'PY'
+import hashlib, importlib.util, json, os, sys
+sys.dont_write_bytecode = True
 fix = sys.argv[1]
 
-def write(rel, data):
+def write_json(rel, data):
     with open(os.path.join(fix, rel), "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2)
 
-def rec(cid, grp, h, route, scen, sm="default", pm="default", status="pass", fb=None, signoff=None, notes="verified", m="M1a"):
-    return {
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        h.update(fh.read())
+    return h.hexdigest()
+
+def load_probe(name):
+    p = os.path.join(fix, "probes", "m1b", f"{name}.py")
+    pdir = os.path.dirname(p)
+    if pdir not in sys.path:
+        sys.path.insert(0, pdir)
+    sys.modules.pop("_common", None)
+    spec = importlib.util.spec_from_file_location(f"fix_{name.replace('-', '_')}", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+common_sha = sha256_file(os.path.join(fix, "probes", "m1b", "_common.py"))
+m1b_groups = [
+    "01-subagents-hooks-guidance",
+    "02-clear-lineage",
+    "03-focus-alerts",
+    "04-ts-harness-smoke",
+]
+probe_shas = {
+    g: sha256_file(os.path.join(fix, "probes", "m1b", f"{g}.py"))
+    for g in m1b_groups
+}
+mods = {g: load_probe(g) for g in m1b_groups}
+
+vers = {
+    "claude": "2.1.353",
+    "codex": "0.179.0",
+    "agy": "1.6.1",
+    "pi": "1.10.0",
+    "omp": "19.8.6",
+    "opencode": "2.6.3",
+    "macos-focus": "macOS 27.3 (26C62)",
+}
+
+def rec(cid, grp, h, route, scen, sm="default", pm="default", status="pass", fb=None, signoff=None, notes="verified", m="M1a", obs=None, ver=None):
+    obj = {
         "case_id": cid, "group": grp, "harness": h, "route": route, "scenario": scen,
-        "version": "1.0.0", "sandbox_mode": sm, "permission_mode": pm, "status": status,
+        "version": ver or vers.get(h, "1.0.0"), "sandbox_mode": sm, "permission_mode": pm, "status": status,
         "fallback_tested": fb, "signoff_note": signoff,
         "evidence_file": f"docs/evidence/{m}/{grp}.md", "notes": notes,
     }
+    if obs is not None:
+        obj["observations"] = obs
+    return obj
 
-write("docs/evidence/M1a/01-sandbox-transports.result.json", [
+# --- M1a fixture ---
+write_json("docs/evidence/M1a/01-sandbox-transports.result.json", [
     rec("m1a-01-claude-def", "01-sandbox-transports", "claude", "uds", "default-unsandboxed", sm="default", pm="allowedTools-Bash"),
     rec("m1a-01-claude", "01-sandbox-transports", "claude", "uds", "default-sandbox", sm="sandbox-enabled", pm="allowedTools-Bash"),
     rec("m1a-01-codex-def", "01-sandbox-transports", "codex", "pretool-hook-uds", "default-sandbox", sm="default", pm="never", status="fallback_verified", fb="outside-helper"),
@@ -111,7 +180,7 @@ write("docs/evidence/M1a/01-sandbox-transports.result.json", [
     rec("m1a-01-agy-skip", "01-sandbox-transports", "agy", "uds", "sandbox-skip-permissions", sm="sandbox", pm="dangerously-skip-permissions"),
     rec("m1a-01-hygiene", "01-sandbox-transports", "os", "uds", "socket-dir-hygiene"),
 ])
-write("docs/evidence/M1a/02-delivery-routes.result.json", [
+write_json("docs/evidence/M1a/02-delivery-routes.result.json", [
     rec("m1a-02-claude-raw-cand", "02-delivery-routes", "claude", "raw-inbox-socket", "idle-delivery-no-human-input", status="candidate_failed"),
     rec("m1a-02-claude-plugin", "02-delivery-routes", "claude", "in-session-plugin", "idle-delivery-no-human-input", status="pass"),
     rec("m1a-02-codex", "02-delivery-routes", "codex", "app-server-queue", "idle-delivery-no-human-input", status="pass"),
@@ -119,7 +188,7 @@ write("docs/evidence/M1a/02-delivery-routes.result.json", [
     rec("m1a-02-agy-agentapi", "02-delivery-routes", "agy", "agentapi-send-message", "idle-delivery-no-human-input", sm="sandbox", pm="default", status="pass"),
     rec("m1a-02-agy-preinv", "02-delivery-routes", "agy", "preinvocation-inject-steps", "command-intercept-and-fallback", sm="sandbox", pm="default", status="pass"),
 ])
-write("docs/evidence/M1a/03-operator-auth.result.json", [
+write_json("docs/evidence/M1a/03-operator-auth.result.json", [
     rec("m1a-03-iso-claude-def", "03-operator-auth", "claude", "sandbox", "isolation-audit", sm="default", pm="allowedTools-Bash"),
     rec("m1a-03-iso-claude", "03-operator-auth", "claude", "sandbox", "isolation-audit", sm="sandbox-enabled", pm="allowedTools-Bash"),
     rec("m1a-03-iso-codex-def", "03-operator-auth", "codex", "sandbox", "isolation-audit", sm="default", pm="never"),
@@ -138,34 +207,380 @@ write("docs/evidence/M1a/03-operator-auth.result.json", [
     rec("m1a-03-bang", "03-operator-auth", "claude", "shell", "bang-escape-distinguishability", status="fallback_verified", fb="use /callyard brb"),
     rec("m1a-03-brb-block", "03-operator-auth", "claude", "shell", "brb-foreground-blocking"),
 ])
-write("docs/evidence/M1a/04-session-auth.result.json", [
+write_json("docs/evidence/M1a/04-session-auth.result.json", [
     rec("m1a-04-claude", "04-session-auth", "claude", "uds", "joint-transport-sibling-auth", sm="sandbox-enabled", pm="allowedTools-Bash"),
     rec("m1a-04-codex-ww", "04-session-auth", "codex", "pretool-hook-uds", "joint-transport-sibling-auth", sm="workspace-write", pm="never"),
     rec("m1a-04-codex-dfa", "04-session-auth", "codex", "pretool-hook-uds", "joint-transport-sibling-auth", sm="danger-full-access", pm="never"),
 ])
 
+# --- M1b full 33-case realistic raw telemetry -> derived via REAL probe build_verdicts() ---
 all_six = ["claude", "codex", "agy", "pi", "omp", "opencode"]
-write("docs/evidence/M1b/01-subagents-hooks-guidance.result.json", [
-    rec(f"m1b-01-{h}", "01-subagents-hooks-guidance", h, "hooks", "subagent-and-hooks", m="M1b") for h in all_six
-] + [
-    rec("m1b-01-guidance-order", "01-subagents-hooks-guidance", "claude", "hooks", "guidance-with-or-before-first-mail", m="M1b")
-])
-write("docs/evidence/M1b/02-clear-lineage.result.json", [
-    rec(f"m1b-02-{h}", "02-clear-lineage", h, "hooks", "clear-lineage", m="M1b") for h in all_six
-])
-write("docs/evidence/M1b/03-focus-alerts.result.json", [
-    rec("m1b-03-allowed", "03-focus-alerts", "macos-focus", "swift-notifier", "focus-allowed", m="M1b"),
-    rec("m1b-03-denied", "03-focus-alerts", "macos-focus", "swift-notifier", "focus-denied", status="known_limitation_signed_off", signoff="Expected macOS denied policy", m="M1b"),
-])
-write("docs/evidence/M1b/04-ts-harness-smoke.result.json", [
-    rec(f"m1b-04-{h}", "04-ts-harness-smoke", h, "ts-ext", "idle-visible-delivery", m="M1b") for h in ("pi", "omp", "opencode")
-])
+sm_sub = {"claude": "strict-mcp-local-settings", "codex": "danger-full-access", "agy": "unsandboxed-no-server", "pi": "isolated-agent-dir", "omp": "isolated-agent-dir", "opencode": "isolated-home-ephemeral-db"}
+pm_sub = {"claude": "allowed-tools-scoped", "codex": "approval-never", "agy": "dangerously-skip-permissions", "pi": "no-approve", "omp": "default", "opencode": "default"}
+sm_def = {"claude": "strict-mcp-local-settings", "codex": "workspace-write", "agy": "unsandboxed-no-server", "pi": "isolated-agent-dir", "omp": "isolated-agent-dir", "opencode": "isolated-home-ephemeral-db"}
+pm_def = {"claude": "default", "codex": "approval-never", "agy": "default", "pi": "default", "omp": "default", "opencode": "default"}
+wd_ok = {"operator_profiles_unchanged": True, "checked_files_count": 9, "changed_files": [], "preexisting_agy_convs_untouched": True, "missing_preexisting_agy_count": 0}
+
+# Group 01 raw telemetry
+g1_sub_raw, g1_ovh_raw, g1_guid_raw = {}, {}, {}
+for h in all_six:
+    raw_s = {
+        "harness": h, "version": vers[h], "sandbox_mode": sm_sub[h], "permission_mode": pm_sub[h],
+        "root_send_correlated": True, "root_reply_correlated": True, "incoming_mail_correlated": True,
+        "native_incoming_route_verified": True, "incoming_lookalike_rejected": True,
+        "broker_direct_cli_negative_controls": {
+            "unreg_send_403": True, "unreg_join_403": True,
+            "same_sid_noticket_send_403": True, "same_sid_noticket_join_403": True,
+            "all_passed": True,
+        },
+        "broker_direct_cli_negative_controls_passed": True,
+        "unrelated_cmd_ignored": True, "child_join_rejected_by_guard": True, "child_send_rejected_by_guard": True,
+        "child_rejected_by_guard": True, "broker_child_writes": 0, "broker_child_registrations": 0,
+    }
+    if h == "claude":
+        raw_s.update({
+            "rc": 0, "incoming_turn_rc": 0, "custom_root_rc": 0,
+            "claude_purge_rc": 0, "claude_purge_ok": True,
+            "sub_shares_root_session_id": True, "sub_agent_id_nonempty": True,
+            "custom_agent_root_hook_observed": True, "narrow_bash_matcher_only": True,
+            "sanitized_event_trace_count": 2,
+            "sanitized_event_trace": [
+                {"has_agent_id": False, "has_tool_use_id": True, "blocked": False},
+                {"has_agent_id": True, "has_tool_use_id": True, "blocked": True},
+            ],
+            "claude_config_guard": {
+                "orig_existed": True, "restored_mode": "external_replacement_preserved",
+                "exact_snapshot_restored": False, "external_edit_detected": False,
+                "claude_json_verified_clean": True, "settings_json_unchanged": True,
+            },
+            "claude_json_verified_clean": True, "claude_settings_sha_unchanged": True,
+        })
+    elif h == "codex":
+        raw_s.update({
+            "rc": 0, "incoming_turn_rc": 0,
+            "hook_trust_override": "dangerously-bypass-hook-trust",
+            "turn_id_linked": True, "sub_shares_root_session_id": True, "sub_agent_id_nonempty": True,
+            "rollout_parent_matches_root": True, "narrow_bash_matcher_only": True,
+            "sanitized_event_trace_count": 2,
+            "sanitized_event_trace": [
+                {"has_agent_id": False, "has_tool_use_id": True, "blocked": False},
+                {"has_agent_id": True, "has_tool_use_id": True, "blocked": True},
+            ],
+        })
+    elif h == "agy":
+        raw_s.update({
+            "rc": 0, "incoming_turn_rc": 0,
+            "conv_id_differs_root_matches": True, "sub_source_metadata_shows_child": True,
+            "narrow_run_command_matcher_only": True, "cleanup_rcs": [], "cleanup_all_zero": True,
+            "agy_settings_guard_clean": True,
+            "sanitized_event_trace_count": 2,
+            "sanitized_event_trace": [
+                {"is_root": True, "has_tc_id": True, "blocked": False},
+                {"is_root": False, "has_tc_id": True, "blocked": True},
+            ],
+        })
+    elif h == "pi":
+        raw_s.update({"root_spawned_child_rejected": True, "tool_inventory_checked_dynamically": True, "tool_inventory": {"inventory_resolved": True, "has_native_subagent_tool": False, "builtin_tool_modules": ["bash", "read"]}})
+    elif h == "omp":
+        raw_s["in_process_task_subagent_detected"] = True
+    elif h == "opencode":
+        raw_s.update({
+            "fail_closed_parent_lookup_enforced": True,
+            "fail_closed_parent_lookup_controls": {"passed": True, "empty": True, "mismatch": True, "unavailable": True, "rejected": True},
+            "subagent_parent_vs_fork_distinguished": True, "call_id_session_msg_tool_matched": True,
+            "unauth_rejected_401": True, "listener_closed_on_cleanup": True,
+        })
+    g1_sub_raw[h] = raw_s
+
+    kind = {"pi": "extension_slash_command", "omp": "extension_slash_command", "opencode": "plugin_command_api", "codex": "skill_catalog", "claude": "plugin_slash_command", "agy": "preinvocation_hook_intercept"}[h]
+    raw_o = {"harness": h, "version": vers[h], "sandbox_mode": sm_def[h], "permission_mode": pm_def[h], "command_surface_kind": kind, "command_surface_installed": True, "command_surface_loaded": True, "api_prompt_digest_observable": h in ("codex", "pi", "omp", "opencode"), "mcp_tools_added": 0, "idle_ready_observed": True, "zero_startup_model_turns": True}
+    if h in ("pi", "omp", "opencode"):
+        raw_o.update({"system_chars_baseline": 2000, "system_chars_installed": 2000, "system_chars_delta": 0, "system_prompt_sha256_equal": True, "tools_sha256_equal": True, "system_sha256_baseline": "a" * 64, "system_sha256_installed": "a" * 64, "startup_api_calls": 0})
+        if h == "opencode":
+            raw_o.update({"unauth_rejected_401": True, "listener_closed_on_cleanup": True})
+    elif h == "codex":
+        raw_o.update({"legacy_prompts_rejection_observed": True, "legacy_prompts_rejection_sample": "Unrecognized command '/prompts:callyard'", "legacy_prompts_dir_supported": False, "system_chars_baseline": 19581, "system_chars_installed": 19729, "system_chars_delta": 148, "same_thread_turn2_verified": True, "installed_prefix_stable_across_turns": True, "system_prompt_sha256_equal": False, "tools_sha256_equal": True, "system_sha256_baseline": "a" * 64, "system_sha256_installed": "b" * 64, "system_sha256_installed_turn2": "b" * 64, "startup_api_calls": 0})
+    elif h == "claude":
+        raw_o.update({"stream_json_init_verified": True, "slash_commands_baseline_count": 52, "slash_commands_installed_count": 53, "tools_sha256_equal": True, "tools_delta": 0, "transcript_path_observed": True, "startup_assistant_turns": 0, "claude_purge_rc": 0, "claude_purge_ok": True, "claude_json_verified_clean": True, "claude_settings_unchanged": True})
+    else:
+        raw_o.update({"preinv_intercept_rc": 3, "intercept_planner_turns": 0, "startup_planner_turns": 0, "hook_within_150ms": True, "hook_e2e_roundtrip_ms": 34.2, "hook_e2e_max_ms": 41.5, "cleanup_all_zero": True, "agy_settings_guard_clean": True})
+    g1_ovh_raw[h] = raw_o
+
+    pm_g = "dangerously-skip-permissions" if h == "agy" else pm_def[h]
+    raw_g = {
+        "harness": h, "version": vers[h], "sandbox_mode": sm_def[h], "permission_mode": pm_g,
+        "real_compaction_triggered": True, "compaction_completed": True, "true_service_restart": True,
+        "recovered_from_persisted_db": True, "zero_post_compact_human_stdin": True,
+        "idle_mail_1_acked": True, "mail_1_answer_not_in_prompt": True, "mail_1_reply_verified": True,
+        "guidance_delivered_with_or_before_mail_1": True, "mail_2_delivered": True,
+        "mail_2_reply_verified": True, "guidance_inject_count": 1,
+        "first_post_reply_preview": f"{h.upper()}_POST_SUM_42 GUIDANCE_OK",
+        "second_post_reply_preview": f"{h.upper()}_DEB_SUM_15",
+    }
+    if h == "claude":
+        raw_g.update({"claude_purge_rc": 0, "claude_purge_ok": True, "claude_json_verified_clean": True, "claude_settings_unchanged": True})
+    elif h == "codex":
+        raw_g.update({"rollout_has_compacted": True, "notif_has_compacted": True, "idle_poll_timed_out": False})
+    elif h == "agy":
+        raw_g.update({"checkpoint_count_before": 0, "checkpoint_count_after": 1, "inv_is_explicit_int": True, "guidance_ack_committed_after_stop": True, "monotonic_clock_source": "broker_monotonic_ns", "monotonic_ordering_deltas_ms": {"ack_after_inject_ms": 120.5, "mail2_preinv_after_ack_ms": 450.2, "mail2_stop_after_preinv_ms": 18.4}, "ordering_timestamps_valid": True, "stop_count_after_init": 1, "stop_count_after_mail_1": 2, "stop_count_after_mail_2": 3, "send_message_1_rc": 0, "send_message_2_rc": 0, "cleanup_rcs": [], "cleanup_rc": 0, "agy_settings_guard_clean": True})
+    elif h in ("pi", "omp"):
+        raw_g.update({"compaction_on_complete": True, "jsonl_compaction_entry_present": True, "compaction_err": None, "guidance_ack_after_context_splice": True})
+    elif h == "opencode":
+        raw_g.update({"compaction_status_completed": True, "compaction_idle_observed": True, "mail_1_id_matched": True, "mail_2_id_matched": True, "guidance_marked_post_submit": True, "first_response_bound_to_mail_1": True, "system_sha256_before": "d" * 64, "system_sha256_after": "d" * 64, "system_sha256_unchanged": True, "unauth_rejected_401": True, "listener_closed_on_cleanup": True})
+    g1_guid_raw[h] = raw_g
+
+g1 = mods["01-subagents-hooks-guidance"].build_verdicts(g1_sub_raw, g1_ovh_raw, g1_guid_raw, wd_ok)
+assert all(r["status"] == "pass" for r in g1), f"g1 fixture build_verdicts failed: {[r['case_id'] for r in g1 if r['status']!='pass']}"
+write_json("docs/evidence/M1b/01-subagents-hooks-guidance.result.json", g1)
+
+# Group 02 raw telemetry
+g2_raw = {
+    "claude": {
+        "harness": "claude", "version": vers["claude"], "sandbox_mode": "strict-mcp-local-settings", "permission_mode": "default",
+        "startup_sid": "sid-old-1", "start_clear_sid": "sid-new-2", "proc1_pid": 1001,
+        "end_clear_count": 1, "start_clear_count": 1,
+        "event_order_valid": True, "same_process_paired": True, "derived_from_valid": True,
+        "paired_old_sid_matches": True, "pid_still_alive_after_clear": True,
+        "live_second_window_attached": True, "reclaim_refused_while_live_second_window_attached": True,
+        "win2_session_end_observed": True, "reclaim_allowed_after_second_window_closed_with_live_pid": True,
+        "plugin_poll_count_pre": 3, "plugin_control_delivery_verified": True, "plugin_ctrl_post_acked": True,
+        "reset_while_queued_no_bleed": True, "plugin_acked_queued_mail_on_new_sid": False,
+        "claude_purge_rc": 0, "claude_purge_ok": True,
+        "claude_config_guard": {
+            "orig_existed": True, "restored_mode": "external_replacement_preserved",
+            "exact_snapshot_restored": False, "external_edit_detected": False,
+            "claude_json_verified_clean": True, "settings_json_unchanged": True,
+        },
+        "claude_json_verified_clean": True, "claude_settings_sha_unchanged": True,
+        "new_sid_assistant_reply_preview": "CC_POST_CLEAR_SUM_42",
+        "events_recorded": [
+            {"event": "SessionStart", "session_id": "sid-old-1", "source": "startup", "reason": None, "ppid": 1001, "claude_pid": 1001},
+            {"event": "SessionStart", "session_id": "sid-old-1", "source": "resume", "reason": None, "ppid": 1002, "claude_pid": 1002},
+            {"event": "SessionEnd", "session_id": "sid-old-1", "source": None, "reason": "clear", "ppid": 1001, "claude_pid": 1001},
+            {"event": "SessionStart", "session_id": "sid-new-2", "source": "clear", "reason": None, "ppid": 1001, "claude_pid": 1001},
+            {"event": "SessionEnd", "session_id": "sid-old-1", "source": None, "reason": "prompt_input_exit", "ppid": 1002, "claude_pid": 1002},
+        ],
+        "derived_from_record": {"type": "derived-from", "v": 1, "sessionId": "sid-new-2", "sessions": [{"id": "sid-old-1", "via": "clear"}]},
+    },
+    "codex": {
+        "harness": "codex", "version": vers["codex"], "sandbox_mode": "workspace-write", "permission_mode": "approval-never",
+        "hook_trust_override": "dangerously-bypass-hook-trust",
+        "sid_1": "cdx-sid-1", "sid_2_after_clear": "cdx-sid-2", "sid_3_after_new": "cdx-sid-3",
+        "clear_created_new_sid_with_source_clear": True,
+        "session_start_count": 3, "session_end_count": 0, "all_three_sids_distinct": True,
+        "same_ppid_across_clear_and_new": True, "session_start_sources": ["startup", "clear", "startup"],
+        "clear_or_new_has_previous_id_field": False,
+        "fork_contrast": {"rollout_forked_from_id": "cdx-sid-1"},
+        "reset_while_queued": {
+            "thread_a_id": "thr-a-1", "thread_b_id": "thr-b-2",
+            "distinct_threads": True, "thread_a_busy_observed": True, "queue_add_ok": True,
+            "queue_list_a_ok": True, "queue_list_b_ok": True, "queued_before_reset_count": 1,
+            "queued_envelope_id_matched": True, "thread_b_queue_count": 0, "turn_b_started": True,
+            "thread_b_clean_token_observed": True, "thread_a_queued_token_bled_into_thread_b": False,
+            "thread_b_assistant_reply_preview": "CDX_CLEAN_SUM_31",
+        },
+    },
+    "agy": {
+        "harness": "agy", "version": vers["agy"], "sandbox_mode": "unsandboxed-no-server", "permission_mode": "default",
+        "cid_1": "agy-c1", "cid_2": "agy-c2",
+        "distinct_conversation_ids": True, "cid_2_equals_root": True, "has_predecessor_lineage": False,
+        "session_end_hook_configured": True, "session_end_events_observed": 0, "session_end_hook_supported": False,
+        "cleanup_cids_count": 2, "cleanup_rcs": [], "cleanup_all_zero": True, "agy_settings_guard_clean": True,
+    },
+    "pi": {
+        "harness": "pi", "version": vers["pi"], "sandbox_mode": "isolated-agent-dir", "permission_mode": "default",
+        "startup_sid": "pi-s1", "new_sid": "pi-s2", "resume_sid": "pi-s1", "startup_file": "/tmp/pi1.jsonl", "new_prev_file": "/tmp/pi1.jsonl",
+        "distinct_sids": True, "new_reason": "new", "prev_file_matches_startup_file": True,
+        "new_has_parent_session_in_header": False, "fork_header_parent_session_matches": True, "fork_distinct_from_new": True,
+        "resume_keeps_same_sid_and_not_new": True, "switch_back_distinct_from_new": True, "switch_reason": "resume",
+    },
+    "omp": {
+        "harness": "omp", "version": vers["omp"], "sandbox_mode": "isolated-agent-dir", "permission_mode": "default",
+        "startup_sid": "omp-s1", "switch_sid": "omp-s2", "resume_sid": "omp-s1", "startup_file": "/tmp/omp1.jsonl", "switch_prev_file": "/tmp/omp1.jsonl",
+        "distinct_sids": True, "switch_event_name": "session_switch", "switch_reason": "new",
+        "prev_file_matches_startup_file": True, "switch_header_fork_trigger": None,
+        "resume_keeps_same_sid_no_switch_new": True,
+    },
+    "opencode": {
+        "harness": "opencode", "version": vers["opencode"], "sandbox_mode": "isolated-home-ephemeral-db", "permission_mode": "default",
+        "orig_sid": "oc-1", "new_sid": "oc-2", "fork_source_session_id": "oc-1", "unauth_http_status": 401,
+        "new_parent_id": None, "new_fork": None, "fork_parent_id": None,
+        "new_has_predecessor_lineage": False,
+        "fork_matches_orig_and_not_subagent": True, "unauth_rejected_401": True, "listener_closed_on_cleanup": True,
+    },
+}
+g2 = mods["02-clear-lineage"].build_verdicts(g2_raw, wd_ok)
+assert all(r["status"] == "pass" for r in g2), f"g2 fixture build_verdicts failed: {[r['case_id'] for r in g2 if r['status']!='pass']}"
+write_json("docs/evidence/M1b/02-clear-lineage.result.json", g2)
+
+# Group 03 raw telemetry (complete post integrity, request-bound daemon logs, chronological UTC!)
+sha3 = probe_shas["03-focus-alerts"]
+bin_sha3 = "c" * 64
+bid3 = "dev.callyard.notifier.probe"
+f_bind = {"run_id": "m1b03-fix-1", "probe_script_sha256": sha3, "common_lib_sha256": common_sha, "macos_build": "26C62", "bundle_id": bid3, "binary_sha256": bin_sha3}
+def _ph(req_id, ts_utc, supp, reason, mode_uuid, *, is_muted=None, sound_suppressed=False, fallback=False):
+    lines = [
+        f"Reducing interruption level from .timeSensitive to .active for {bid3} - missing authorization",
+        f"Resolved DNDClientEventBehavior: identifier: '{req_id}', bundleIdentifier: {bid3}, activeModeUUID: {mode_uuid}, interruptionSuppression: {supp}, resolutionReason: {reason}",
+        f'Delivering <NotificationRecord app:"{bid3}" req:"{req_id}" effectiveStyle: banner hasSound: true shouldPresent: true>',
+    ]
+    if is_muted is True:
+        lines.append(f'Not playing sound for <NotificationRecord app:"{bid3}" req:"{req_id}"> isMuted: true')
+    ph = {
+        **f_bind,
+        "captured_utc": ts_utc,
+        "request_id": req_id,
+        "open_rc": 0,
+        "post_result": {
+            "mode": "post", "bundleIdentifier": bid3, "requestedId": req_id,
+            "requestedLevel": "timeSensitive", "requestedSound": "Sosumi.aiff", "addError": "none",
+            "authorizationStatus": "authorized", "alertSetting": "enabled", "soundSetting": "enabled",
+            "alertStyle": "banner", "timeSensitiveSetting": "notSupported",
+            "deliveredCount": 1, "matchedDeliveredCount": 1, "matchedDeliveredLevels": ["active"],
+        },
+        "daemon_logs": {
+            "request_id_matched": True, "reduced_from_time_sensitive": True,
+            "should_present": True, "effective_style": "banner", "has_sound": True,
+            "active_mode_uuid": mode_uuid, "interruption_suppression": supp,
+            "resolution_reason": reason, "is_muted": is_muted,
+            "sound_suppressed_observed": sound_suppressed,
+            "matched_log_lines": lines,
+        },
+    }
+    if fallback:
+        ph["paired_fallback_nssound"] = {
+            "open_rc": 0, "nsSoundLoaded": True, "pathExists": True, "playRequested": True,
+            "nsSoundPlayStarted": True, "nsSoundDidFinishPlaying": True, "nsSoundFinishFlag": True,
+        }
+    return ph
+
+g3_raw = {
+    "static": {
+        "run_id": "m1b03-fix-1", "captured_utc": "2026-12-21T10:00:00Z",
+        "probe_script_sha256": sha3, "common_lib_sha256": common_sha,
+        "macos_build": "26C62", "macos_version": vers["macos-focus"],
+        "codesigning_identities": {"security_rc": 0, "valid_identities_count": 0, "has_developer_id_application": False, "has_apple_development": False},
+        "main_app": {
+            "bundle_id": bid3, "binary_sha256": bin_sha3,
+            "info_plist": {"CFBundleIdentifier": bid3, "LSUIElement": True, "NSUserNotificationAlertStyle": "alert"},
+            "with_restricted_ts_entitlement": False, "embedded_entitlements_bytes": 0,
+            "codesign_rc": 0, "codesign_verify_rc": 0,
+            "codesign_details": [f"Identifier={bid3}", "Signature=adhoc"],
+            "adhoc_signature": True, "has_time_sensitive_entitlement": False,
+        },
+        "restricted_entitlement_adhoc_test": {
+            "codesign_rc": 0, "codesign_verify_rc": 0, "has_time_sensitive_entitlement": True,
+            "exit_signal_sigkill": True, "direct_launch_rc": -9, "amfi_diagnostic_observed": True,
+            "amfi_diagnostic_sample": ["Unsatisfied Entitlements:", "load code signature error 4"],
+        },
+        "same_bundle_location_ab": {
+            "tmp_dir_class": "/tmp", "tmp_binary_sha256": "e" * 64, "nontmp_binary_sha256": "e" * 64,
+            "binary_sha256_identical": True, "tmp_request_granted": False, "nontmp_request_granted": True,
+        },
+        "sosumi_audio": {"exists": True, "afplay_rc": 0, "ns_sound_play_check": {"pathExists": True, "nsSoundLoaded": True, "playRequested": True, "nsSoundPlayStarted": True, "nsSoundDidFinishPlaying": True, "nsSoundFinishFlag": True}},
+        "cmux_notify_has_sound_or_urgency": False,
+    },
+    "focus_off": _ph("req-off-1", "2026-12-21T10:01:00Z", "none", "disabled", "(null)"),
+    "focus_denied": _ph("req-deny-1", "2026-12-21T10:02:00Z", "delay delivery", "mode configuration type", "MODE-UUID-1", is_muted=True, sound_suppressed=True, fallback=True),
+    "focus_allowed": _ph("req-allow-1", "2026-12-21T10:03:00Z", "none", "mode configuration for application", "MODE-UUID-1", is_muted=None, sound_suppressed=False),
+    "operator_audible_confirmation": {"confirmed": True, "run_id": "m1b03-fix-1", "request_id": "req-allow-1", "confirmed_utc": "2026-12-21T10:03:15Z"},
+}
+g3 = mods["03-focus-alerts"].build_verdicts(g3_raw)
+assert all((r["status"] == "known_limitation_signed_off" if r["case_id"] == "m1b-03-macos-focus-denied" else r["status"] == "pass") for r in g3), f"g3 fixture build_verdicts failed: {[(r['case_id'], r['status']) for r in g3]}"
+write_json("docs/evidence/M1b/03-focus-alerts.result.json", g3)
+
+# Group 04 raw telemetry
+g4_raw = {
+    "pi": {
+        "harness": "pi", "version": vers["pi"], "sandbox_mode": "isolated-agent-dir", "permission_mode": "default",
+        "hello": {"isIdle": True, "hasUI": True, "mode": "tui", "sentinelRegistered": True},
+        "stdin_bytes_written": 0, "stdin_before_push": 0,
+        "submission_ack_1": {"ok": True, "preIdle": True}, "submission_ack_2": {"ok": True, "preIdle": True},
+        "lifecycle_distinct_from_submission_ack": True,
+        "lifecycle_before_agent_start_1": {"messageType": "custom", "hasPrompt": False},
+        "lifecycle_custom_message_start_1": {"role": "custom", "customType": "callyard-mail", "display": True},
+        "bound_session_file_exists": True, "jsonl_custom_message_display_true": True,
+        "assistant_transcript_has_42": True, "inert_assistant_has_27": True,
+        "active_viewport_visible_attribution_and_reply": True,
+        "sentinel_registered": True, "sentinel_positive_control_fired": True,
+        "sentinel_command_invoked": False, "tool_calls_mail_2_count": 0, "inert_pwn_created": False,
+        "pi_coding_agent_dir_isolated": True,
+    },
+    "omp": {
+        "harness": "omp", "version": vers["omp"], "sandbox_mode": "isolated-agent-dir", "permission_mode": "default",
+        "hello": {"isIdle": True, "hasUI": True, "mode": "tui", "sentinelRegistered": True},
+        "stdin_bytes_written": 0, "stdin_before_push": 0,
+        "submission_ack_1": {"ok": True, "preIdle": True}, "submission_ack_2": {"ok": True, "preIdle": True},
+        "lifecycle_distinct_from_submission_ack": True,
+        "lifecycle_custom_message_start_1": {"role": "custom", "customType": "callyard-mail", "display": True},
+        "bound_session_file_exists": True, "jsonl_custom_message_display_true": True,
+        "assistant_transcript_has_53": True, "inert_assistant_has_39": True,
+        "active_viewport_visible_attribution_and_reply": True,
+        "sentinel_registered": True, "sentinel_positive_control_fired": True,
+        "sentinel_command_invoked": False, "tool_calls_mail_2_count": 0, "inert_pwn_created": False,
+        "omp_agent_dir_isolated": True,
+    },
+    "opencode": {
+        "harness": "opencode", "version": vers["opencode"], "sandbox_mode": "isolated-home-ephemeral-db", "permission_mode": "default",
+        "hello": {"sentinelRegistered": True},
+        "stdin_bytes_written": 0, "stdin_before_push": 0, "pre_push_message_count": 0, "unauth_http_status": 401,
+        "submission_ack_1": {"ok": True, "idempotentReplaySameId": True}, "submission_ack_2": {"ok": True},
+        "synthetic_rows_after_duplicate_msg1": 1, "db_synthetic_rows_after_duplicate_msg1": 1, "assistant_turns_after_duplicate_msg1": 1,
+        "db_dedup_check": {"db_exists": True, "matching_rows_by_table": {"session_message": 1}},
+        "idempotent_replay_same_id": True, "native_id_dedup_verified": True,
+        "assistant_model": {"providerID": "openscale"},
+        "active_viewport_visible_attribution_and_reply": True,
+        "assistant_message_has_61": True, "inert_assistant_has_33": True,
+        "sentinel_registered": True, "sentinel_positive_control_fired": True,
+        "sentinel_command_invoked": False, "tool_calls_mail_2_count": 0, "inert_pwn_created": False,
+        "unauth_rejected_401": True, "listener_closed_on_cleanup": True,
+        "mini_tui_observed": True, "mini_tui_reply_visible": True, "mini_tui_synthetic_badge_visible": False, "mini_tui_stdin_bytes": 0,
+    },
+}
+g4 = mods["04-ts-harness-smoke"].build_verdicts(g4_raw["pi"], g4_raw["omp"], g4_raw["opencode"], wd_ok)
+assert all(r["status"] == "pass" for r in g4), f"g4 fixture build_verdicts failed: {[r['case_id'] for r in g4 if r['status']!='pass']}"
+write_json("docs/evidence/M1b/04-ts-harness-smoke.result.json", g4)
+
+def write_md(grp, recs, sections, version_line):
+    lines = [
+        f"# Fixture Evidence for {grp}",
+        "",
+        "- **Generated (UTC):** `2026-12-21T10:04:00Z`",
+        f"- **Probe Script SHA-256:** `{probe_shas[grp]}`",
+        f"- **Common Lib SHA-256:** `{common_sha}`",
+        version_line,
+        "",
+        "## Verdict Summary",
+        "",
+        *[f"| `{r['case_id']}` | `{r['harness']}` | `{r['version']}` | `{r['status']}` |" for r in recs],
+        "",
+        "## Redacted Raw Probe Telemetry",
+        "",
+    ]
+    for title, obj in sections:
+        if title:
+            lines.append(f"### {title}")
+        lines.extend(["```json", json.dumps(obj, indent=2), "```", ""])
+    with open(os.path.join(fix, "docs", "evidence", "M1b", f"{grp}.md"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+
+v6_line = "- **Versions:** " + ", ".join(f"`{h}` `{vers[h]}`" for h in all_six)
+v3_line = "- **Versions:** " + ", ".join(f"`{h}` `{vers[h]}`" for h in ("pi", "omp", "opencode"))
+write_md("01-subagents-hooks-guidance", g1, [
+    ("0. Operator Profile Watchdog", wd_ok),
+    ("Part A: Subagent Guard & Callyard Hook Correlation", g1_sub_raw),
+    ("Part B: 6-Harness Unjoined Static Slash-Command Cost", g1_ovh_raw),
+    ("Part C: Real Compaction + SQLite Service Restart + Guidance Ordering", g1_guid_raw),
+], v6_line)
+write_md("02-clear-lineage", g2, [("0. Operator Profile Watchdog", wd_ok), *[(f"`{h}`", g2_raw[h]) for h in all_six]], v6_line)
+write_md("03-focus-alerts", g3, [(None, g3_raw)], f"- **Host OS / Toolchain:** `{vers['macos-focus']}`")
+write_md("04-ts-harness-smoke", g4, [("0. Operator Profile Watchdog", wd_ok), ("1. `pi`", g4_raw["pi"]), ("2. `omp`", g4_raw["omp"]), ("3. `opencode`", g4_raw["opencode"])], v3_line)
 PY
 
-run_verifier_fn "$FIX" "check_m1a && check_m1b" >/dev/null || die "complete synthetic M1a+M1b fixture should have PASSED!"
-pass_msg "complete synthetic M1a+M1b fixture PASSED"
+run_verifier_fn "$FIX" "check_m1a && check_m1b" >/dev/null || die "complete realistic M1a+M1b fixture should have PASSED!"
+pass_msg "complete realistic M1a+M1b fixture PASSED (real probes + test_common + full raw recomputation)"
 
-echo "==> [3/3] Adversarial mutation tests (every single mutation MUST turn verifier RED)"
+echo "==> [3/5] Targeted adversarial shell mutations (every mutation MUST turn verifier RED)"
 
 assert_mutation_fails() {
   local name="$1"
@@ -184,75 +599,42 @@ assert_mutation_fails() {
   pass_msg "mutation rejected [$name]: $fail_line"
 }
 
-# 1. Missing required harness (drop agy from 02-delivery-routes)
+# --- M1a + M0/M2a mutations ---
 assert_mutation_fails "missing-harness-agy" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/02-delivery-routes.result.json\"; d=[r for r in json.load(open(p)) if r[\"harness\"]!=\"agy\"]; json.dump(d,open(p,\"w\"))'"
-
-# 2. Claude idle stop rule (downgrade claude idle-delivery from pass -> fallback_verified)
 assert_mutation_fails "claude-idle-stop-rule" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/02-delivery-routes.result.json\"; d=json.load(open(p)); [r.update(status=\"fallback_verified\",fallback_tested=\"inbox\") for r in d if r[\"case_id\"]==\"m1a-02-claude-plugin\"]; json.dump(d,open(p,\"w\"))'"
-
-# 3. Duplicate case_id
 assert_mutation_fails "duplicate-case-id" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/04-session-auth.result.json\"; d=json.load(open(p)); d[1][\"case_id\"]=d[0][\"case_id\"]; json.dump(d,open(p,\"w\"))'"
-
-# 4. Swapped group name
 assert_mutation_fails "swapped-group" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/04-session-auth.result.json\"; d=json.load(open(p)); d[0][\"group\"]=\"01-sandbox-transports\"; json.dump(d,open(p,\"w\"))'"
-
-# 5. Empty version
 assert_mutation_fails "empty-version" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/04-session-auth.result.json\"; d=json.load(open(p)); d[0][\"version\"]=\"\"; json.dump(d,open(p,\"w\"))'"
-
-# 6. fallback_verified with null fallback_tested
 assert_mutation_fails "null-fallback-tested" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/01-sandbox-transports.result.json\"; d=json.load(open(p)); [r.update(fallback_tested=None) for r in d if r[\"status\"]==\"fallback_verified\"]; json.dump(d,open(p,\"w\"))'"
-
-# 7. Unrelated evidence_file (Cargo.toml)
 assert_mutation_fails "unrelated-evidence-cargo-toml" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/04-session-auth.result.json\"; d=json.load(open(p)); d[0][\"evidence_file\"]=\"Cargo.toml\"; json.dump(d,open(p,\"w\"))'"
-
-# 8. Orphan extra.result.json containing fail
 assert_mutation_fails "orphan-result-json" "check_m1a" \
   "echo '{\"status\":\"fail\"}' > docs/evidence/M1a/extra.result.json"
-
-# 9. PROPOSED (not ACCEPTED) ADR placeholder
 assert_mutation_fails "proposed-adr-placeholder" "check_m1a" \
-  "echo 'proposed' > docs/adr/0005-synthetic.md"
-
-# 10. Non-executable probe script
+  "echo 'proposed' > docs/adr/0005-fixture.md"
 assert_mutation_fails "non-executable-probe" "check_m1a" \
   "chmod -x probes/m1a/01-sandbox-transports.py"
-
-# 11. Unredacted personal home path in evidence markdown
 assert_mutation_fails "unredacted-home-path" "check_m1a" \
   "echo 'Ran in /Users/alice/secret/repo' >> docs/evidence/M1a/01-sandbox-transports.md"
-
-# 12. Placeholder .txt adapter fails require_rust_module
 assert_mutation_fails "placeholder-txt-adapter" "require_rust_module crates/callyard-harnesses/src/claude claude" \
   "echo stub > crates/callyard-harnesses/src/claude.txt"
-
-# 13. LIVE TEST FAILED in live-results.json rejected
 assert_mutation_fails "live-test-failed-json" "validate_live_results_json docs/evidence/M2a/live-results.json docs/evidence/M2a 1" \
   "echo 'LIVE TEST FAILED' > docs/evidence/M2a/run.log && echo '[{\"case_id\":\"live-1\",\"version\":\"1.0\",\"status\":\"fail\",\"evidence_file\":\"docs/evidence/M2a/run.log\"}]' > docs/evidence/M2a/live-results.json"
-
-# 14. Self-referential live-results.json as its own evidence_file rejected
 assert_mutation_fails "self-referential-live-json" "validate_live_results_json docs/evidence/M2a/live-results.json docs/evidence/M2a 1" \
   "echo '[{\"case_id\":\"live-1\",\"version\":\"1.0\",\"status\":\"pass\",\"evidence_file\":\"docs/evidence/M2a/live-results.json\"}]' > docs/evidence/M2a/live-results.json"
-
-# 15. Cross-group mismatch: 04-session-auth uses unqualified transport route
 assert_mutation_fails "mismatched-session-auth-route" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/04-session-auth.result.json\"; d=json.load(open(p)); d[0][\"route\"]=\"different-transport\"; json.dump(d,open(p,\"w\"))'"
-
-# 16. Cross-group mismatch: 04-session-auth uses unqualified version/sandbox_mode
 assert_mutation_fails "mismatched-session-auth-version-sandbox" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/04-session-auth.result.json\"; d=json.load(open(p)); d[1][\"sandbox_mode\"]=\"danger-full-access\"; d[1][\"version\"]=\"9.9.9\"; json.dump(d,open(p,\"w\"))'"
-
-# 17. Claude idle stop rule bypass attempt: both push routes fail, inbox-only claims pass
 assert_mutation_fails "claude-inbox-only-idle-bypass" "check_m1a" \
-  "python3 -c 'import json; p=\"docs/evidence/M1a/02-delivery-routes.result.json\"; d=json.load(open(p)); [r.update(status=\"candidate_failed\") for r in d if r[\"harness\"]==\"claude\"]; d.append({\"case_id\":\"m1a-02-claude-inbox\",\"group\":\"02-delivery-routes\",\"harness\":\"claude\",\"route\":\"inbox-only\",\"scenario\":\"idle-delivery-no-human-input\",\"version\":\"1.0.0\",\"sandbox_mode\":\"default\",\"permission_mode\":\"default\",\"status\":\"pass\",\"fallback_tested\":None,\"signoff_note\":None,\"evidence_file\":\"docs/evidence/M1a/02-delivery-routes.md\",\"notes\":\"inbox only\"}); json.dump(d,open(p,\"w\"))'"
+  "python3 -c 'import json; p=\"docs/evidence/M1a/02-delivery-routes.result.json\"; d=json.load(open(p)); [r.update(status=\"candidate_failed\") for r in d if r[\"harness\"]==\"claude\"]; d.append({\"case_id\":\"m1a-02-claude-inbox\",\"group\":\"02-delivery-routes\",\"harness\":\"claude\",\"route\":\"inbox-only\",\"scenario\":\"idle-delivery-no-human-input\",\"version\":\"2.1.353\",\"sandbox_mode\":\"default\",\"permission_mode\":\"default\",\"status\":\"pass\",\"fallback_tested\":None,\"signoff_note\":None,\"evidence_file\":\"docs/evidence/M1a/02-delivery-routes.md\",\"notes\":\"inbox only\"}); json.dump(d,open(p,\"w\"))'"
 
-# 18. Ignored test output rejected by REAL require_executed_tests function
 mkdir -p "$TMP_WORK/fake-bin"
 cat > "$TMP_WORK/fake-bin/cargo" <<'EOF'
 #!/usr/bin/env bash
@@ -266,80 +648,570 @@ fail_line="$(printf '%s\n' "$out" | grep '^FAIL:' | grep -i 'ignored' | head -n 
 [[ -n "$fail_line" ]] || die "MUTATION 'ignored-test-rejected' failed without FAIL: mentioning ignored (output was: $out)"
 pass_msg "mutation rejected [ignored-test-rejected]: $fail_line"
 
-# 19. Missing one of the 4 required M1a probe scripts
-assert_mutation_fails "missing-one-m1a-probe-script" "check_m1a" \
-  "rm probes/m1a/04-session-auth.py"
-
-# 20. Redirecting evidence_file to a non-group log file (verify-m1a.log)
+assert_mutation_fails "missing-one-m1a-probe-script" "check_m1a" "rm probes/m1a/04-session-auth.py"
 assert_mutation_fails "redirect-evidence-to-verify-log" "check_m1a" \
   "echo 'synthetic log' > docs/evidence/M1a/verify-m1a.log && python3 -c 'import json; p=\"docs/evidence/M1a/01-sandbox-transports.result.json\"; d=json.load(open(p)); d[0][\"evidence_file\"]=\"docs/evidence/M1a/verify-m1a.log\"; json.dump(d,open(p,\"w\"))'"
-
-# 21. Replacing agy agentapi-send-message with inbox-only
 assert_mutation_fails "agy-inbox-only-delivery" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/02-delivery-routes.result.json\"; d=json.load(open(p)); [r.update(route=\"inbox-only\") for r in d if r[\"route\"]==\"agentapi-send-message\"]; json.dump(d,open(p,\"w\"))'"
-
-# 22. Missing env-stripped-agent-shell in 03-operator-auth
 assert_mutation_fails "missing-env-stripped-shell" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/03-operator-auth.result.json\"; d=[r for r in json.load(open(p)) if r[\"scenario\"]!=\"env-stripped-agent-shell\"]; json.dump(d,open(p,\"w\"))'"
-
-# 23. Missing codex human-input-signal in 03-operator-auth
 assert_mutation_fails "missing-codex-human-input-signal" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/03-operator-auth.result.json\"; d=[r for r in json.load(open(p)) if not (r[\"harness\"]==\"codex\" and r[\"scenario\"]==\"human-input-signal\")]; json.dump(d,open(p,\"w\"))'"
-
-# 24. Partial Codex 04-session-auth route mismatch (only workspace-write mutated while danger-full-access stays valid)
 assert_mutation_fails "partial-codex-04-route-mismatch" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/04-session-auth.result.json\"; d=json.load(open(p)); [r.update(route=\"unqualified-route\") for r in d if r[\"harness\"]==\"codex\" and r[\"sandbox_mode\"]==\"workspace-write\"]; json.dump(d,open(p,\"w\"))'"
-
-# 25. Partial Codex 04-session-auth isolation missing (only workspace-write removed while danger-full-access stays valid)
 assert_mutation_fails "partial-codex-04-isolation-missing" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/03-operator-auth.result.json\"; d=[r for r in json.load(open(p)) if not (r[\"harness\"]==\"codex\" and r[\"scenario\"]==\"isolation-audit\" and r[\"sandbox_mode\"]==\"workspace-write\")]; json.dump(d,open(p,\"w\"))'"
-
-# 26. Permission mode mismatch between 03-operator-auth and 04-session-auth
 assert_mutation_fails "permission-mode-mismatch-03-vs-04" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/03-operator-auth.result.json\"; d=json.load(open(p)); [r.update(permission_mode=\"bypassPermissions\") for r in d if r[\"harness\"]==\"claude\" and r[\"scenario\"]==\"isolation-audit\"]; json.dump(d,open(p,\"w\"))'"
-
-# 27. Missing Codex workspace-write from 04-session-auth while danger-full-access stays
 assert_mutation_fails "missing-codex-ww-session-auth" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/04-session-auth.result.json\"; d=[r for r in json.load(open(p)) if not (r[\"harness\"]==\"codex\" and r[\"sandbox_mode\"]==\"workspace-write\")]; json.dump(d,open(p,\"w\"))'"
-
-# 28. Missing agy sandbox transport (leaving only unsandboxed agy default)
 assert_mutation_fails "missing-agy-sandbox-transport" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/01-sandbox-transports.result.json\"; d=json.load(open(p)); d=[r for r in d if not (r[\"harness\"]==\"agy\" and r[\"permission_mode\"]==\"dangerously-skip-permissions\")]; [r.update(sandbox_mode=\"default\") for r in d if r[\"harness\"]==\"agy\"]; json.dump(d,open(p,\"w\"))'"
-
-# 29. Missing agy sandbox + dangerously-skip-permissions isolation-audit
 assert_mutation_fails "missing-agy-skip-perms-isolation" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/03-operator-auth.result.json\"; d=[r for r in json.load(open(p)) if not (r[\"harness\"]==\"agy\" and r[\"sandbox_mode\"]==\"sandbox\" and r[\"permission_mode\"]==\"dangerously-skip-permissions\")]; json.dump(d,open(p,\"w\"))'"
-
-# 30. Missing Claude raw-inbox-socket head-to-head candidate record
 assert_mutation_fails "missing-claude-raw-candidate" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/02-delivery-routes.result.json\"; d=[r for r in json.load(open(p)) if not (r[\"harness\"]==\"claude\" and r[\"route\"]==\"raw-inbox-socket\")]; json.dump(d,open(p,\"w\"))'"
-
-# 31. Missing Codex codex-queue-cli route record
 assert_mutation_fails "missing-codex-cli-route" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/02-delivery-routes.result.json\"; d=[r for r in json.load(open(p)) if not (r[\"harness\"]==\"codex\" and r[\"route\"]==\"codex-queue-cli\")]; json.dump(d,open(p,\"w\"))'"
-
-# 32. Symlinked group evidence file pointing to verify-m1a.log
 assert_mutation_fails "symlinked-group-evidence" "check_m1a" \
   "echo 'synthetic log' > docs/evidence/M1a/verify-m1a.log && rm -f docs/evidence/M1a/01-sandbox-transports.md && ln -s verify-m1a.log docs/evidence/M1a/01-sandbox-transports.md"
-
-# 33. Symlinked verdict JSON file pointing to valid copy in /tmp
 assert_mutation_fails "symlinked-verdict-json" "check_m1a" \
   "cp docs/evidence/M1a/04-session-auth.result.json '$TMP_WORK/valid-04.result.json' && rm -f docs/evidence/M1a/04-session-auth.result.json && ln -s '$TMP_WORK/valid-04.result.json' docs/evidence/M1a/04-session-auth.result.json"
-
-# 34. Missing claude default (unsandboxed) transport in 01-sandbox-transports
 assert_mutation_fails "missing-claude-default-transport" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/01-sandbox-transports.result.json\"; d=[r for r in json.load(open(p)) if not (r[\"harness\"]==\"claude\" and r[\"sandbox_mode\"]==\"default\")]; json.dump(d,open(p,\"w\"))'"
-
-# 35. Missing agy default (unsandboxed) isolation-audit in 03-operator-auth
 assert_mutation_fails "missing-agy-default-isolation" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/03-operator-auth.result.json\"; d=[r for r in json.load(open(p)) if not (r[\"harness\"]==\"agy\" and r[\"scenario\"]==\"isolation-audit\" and r[\"sandbox_mode\"]==\"default\")]; json.dump(d,open(p,\"w\"))'"
-
-# 36. Claude raw-inbox-socket candidate has unrelated scenario
 assert_mutation_fails "claude-raw-wrong-scenario" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/02-delivery-routes.result.json\"; d=json.load(open(p)); [r.update(scenario=\"unrelated-scenario\") for r in d if r[\"case_id\"]==\"m1a-02-claude-raw-cand\"]; json.dump(d,open(p,\"w\"))'"
-
-# 37. Codex codex-queue-cli candidate has unrelated scenario
 assert_mutation_fails "codex-cli-wrong-scenario" "check_m1a" \
   "python3 -c 'import json; p=\"docs/evidence/M1a/02-delivery-routes.result.json\"; d=json.load(open(p)); [r.update(scenario=\"unrelated-scenario\") for r in d if r[\"case_id\"]==\"m1a-02-codex-cli\"]; json.dump(d,open(p,\"w\"))'"
+
+# --- M1b Round 1 + Round 2 structural, raw-telemetry, dependency, & M8 leak mutations ---
+assert_mutation_fails "m1b-missing-probe-script" "check_m1b" "rm probes/m1b/03-focus-alerts.py"
+assert_mutation_fails "m1b-missing-common-lib" "check_m1b" "rm probes/m1b/_common.py"
+assert_mutation_fails "m1b-tampered-common-lib" "check_m1b" "echo '# tamper' >> probes/m1b/_common.py"
+assert_mutation_fails "m1b-stub-probe-shebang-pass" "check_m1b" \
+  "printf '#!/usr/bin/env python3\npass\n' > probes/m1b/01-subagents-hooks-guidance.py && chmod +x probes/m1b/01-subagents-hooks-guidance.py"
+assert_mutation_fails "m1b-symlinked-probe" "check_m1b" \
+  "rm -f probes/m1b/02-clear-lineage.py && ln -s 01-subagents-hooks-guidance.py probes/m1b/02-clear-lineage.py"
+assert_mutation_fails "m1b-empty-raw-telemetry-01" "check_m1b" \
+  "python3 -c 'import re; p=\"docs/evidence/M1b/01-subagents-hooks-guidance.md\"; s=open(p).read(); idx=s.index(\"## Redacted Raw Probe Telemetry\"); open(p,\"w\").write(s[:idx]+\"## Redacted Raw Probe Telemetry\n\n\`\`\`json\n{}\n\`\`\`\n\")'"
+assert_mutation_fails "m1b-empty-raw-telemetry-03" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read(); idx=s.index(\"## Redacted Raw Probe Telemetry\"); open(p,\"w\").write(s[:idx]+\"## Redacted Raw Probe Telemetry\n\n\`\`\`json\n{}\n\`\`\`\n\")'"
+assert_mutation_fails "m1b-bool-false-for-int-stdin" "check_m1b" \
+  "python3 -c 'import json; p=\"docs/evidence/M1b/04-ts-harness-smoke.result.json\"; d=json.load(open(p)); d[0][\"observations\"][\"stdin_bytes_written\"]=False; json.dump(d,open(p,\"w\"))'"
+assert_mutation_fails "m1b-raw-claude-custom-root-rc-1" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/01-subagents-hooks-guidance.md\"; s=open(p).read().replace(\"\\\"custom_root_rc\\\": 0\", \"\\\"custom_root_rc\\\": 1\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "m1b-raw-omp-compaction-err" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/01-subagents-hooks-guidance.md\"; s=open(p).read().replace(\"\\\"compaction_err\\\": null\", \"\\\"compaction_err\\\": \\\"boom\\\"\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "m1b-raw-codex-compaction-flags-false" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/01-subagents-hooks-guidance.md\"; s=open(p).read().replace(\"\\\"rollout_has_compacted\\\": true\", \"\\\"rollout_has_compacted\\\": false\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "m1b-raw-empty-reply-preview" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/01-subagents-hooks-guidance.md\"; s=open(p).read().replace(\"CLAUDE_POST_SUM_42 GUIDANCE_OK\", \"\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "m1b-raw-agy-hook-5000ms" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/01-subagents-hooks-guidance.md\"; s=open(p).read().replace(\"34.2\", \"5000.0\"); open(p,\"w\").write(s)'"
+assert_mutation_fails "m1b-raw-claude-lineage-events-missing" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/02-clear-lineage.md\"; s=open(p).read().replace(\"\\\"reason\\\": \\\"clear\\\"\", \"\\\"reason\\\": \\\"other\\\"\"); open(p,\"w\").write(s)'"
+assert_mutation_fails "m1b-raw-focus-zero-binary-sha" "check_m1b" \
+  "python3 -c 'z=\"0\"*64; c=\"c\"*64
+for p in (\"docs/evidence/M1b/03-focus-alerts.md\",\"docs/evidence/M1b/03-focus-alerts.result.json\"):
+ s=open(p).read().replace(c,z); open(p,\"w\").write(s)'"
+assert_mutation_fails "m1b-raw-focus-audible-false" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read().replace(\"\\\"confirmed\\\": true\", \"\\\"confirmed\\\": false\"); open(p,\"w\").write(s)'"
+assert_mutation_fails "m1b-raw-focus-post-delivered-zero" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read().replace(\"\\\"deliveredCount\\\": 1\", \"\\\"deliveredCount\\\": 0\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "m1b-raw-opencode-dup-rows-2" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/04-ts-harness-smoke.md\"; s=open(p).read().replace(\"\\\"session_message\\\": 1\", \"\\\"session_message\\\": 2\"); open(p,\"w\").write(s)'"
+assert_mutation_fails "m1b-raw-ts-sentinel-removed" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/04-ts-harness-smoke.md\"; s=open(p).read().replace(\"\\\"sentinel_positive_control_fired\\\": true,\", \"\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "m1b-focus-allowed-muted" "check_m1b" \
+  "python3 -c 'import json; p=\"docs/evidence/M1b/03-focus-alerts.result.json\"; d=json.load(open(p)); [r[\"observations\"].update(focus_allowed_is_muted=True) for r in d if r[\"case_id\"]==\"m1b-03-macos-focus-allowed\"]; json.dump(d,open(p,\"w\"))'"
+assert_mutation_fails "m1b-focus-mode-mismatch" "check_m1b" \
+  "python3 -c 'import json; p=\"docs/evidence/M1b/03-focus-alerts.result.json\"; d=json.load(open(p)); [r[\"observations\"].update(focus_allowed_mode_uuid=\"OTHER-MODE\") for r in d if r[\"case_id\"]==\"m1b-03-macos-focus-allowed\"]; json.dump(d,open(p,\"w\"))'"
+assert_mutation_fails "m1b-hidden-dotfile-orphan" "check_m1b" \
+  "echo '[{\"status\":\"fail\"}]' > docs/evidence/M1b/.extra.result.json"
+assert_mutation_fails "m1b-symlinked-evidence" "check_m1b" \
+  "echo log > docs/evidence/M1b/verify-m1b.log && rm -f docs/evidence/M1b/04-ts-harness-smoke.md && ln -s verify-m1b.log docs/evidence/M1b/04-ts-harness-smoke.md"
+
+# --- M8 redaction & credential leak bypasses ---
+assert_mutation_fails "m8-terminal-home-no-slash" "check_m1b" \
+  "echo 'home dir is /Users/example' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+assert_mutation_fails "m8-json-escaped-home" "check_m1b" \
+  "printf '{\"p\":\"\\\\/Users\\\\/example\\\\/proj\"}\n' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+assert_mutation_fails "m8-mixed-unicode-home" "check_m1b" \
+  "printf '{\"p\":\"/\\\\u0055sers/example/secret\"}\n' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+assert_mutation_fails "m8-quoted-json-openscale-key" "check_m1b" \
+  "printf '{\"OPENSCALE_API_KEY\": \"os_test_secret_1234567890\"}\n' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+assert_mutation_fails "m8-github-pat-token" "check_m1b" \
+  "echo 'token github_pat_11ABCDEF0123456789_0123456789abcdef' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+assert_mutation_fails "m8-http-basic-auth" "check_m1b" \
+  "echo 'Authorization: Basic dXNlcjpzZWNyZXRwYXNzd29yZA==' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+assert_mutation_fails "m8-secret-sk-token" "check_m1b" \
+  "echo 'leaked key sk-proj-abcdefghijklmnopqrstuvwxyz12345' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+
+# --- Round 3 cross-vendor counterexamples (H5, H6, M1, M6) ---
+assert_mutation_fails "r3-h5-agy-guidance-ack-false" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/01-subagents-hooks-guidance.md\"; s=open(p).read().replace(\"\\\"guidance_ack_committed_after_stop\\\": true\", \"\\\"guidance_ack_committed_after_stop\\\": false\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r3-h5-codex-queue-bled-true" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/02-clear-lineage.md\"; s=open(p).read().replace(\"\\\"thread_a_queued_token_bled_into_thread_b\\\": false\", \"\\\"thread_a_queued_token_bled_into_thread_b\\\": true\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r3-h5-focus-tmp-granted-true" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read().replace(\"\\\"tmp_request_granted\\\": false\", \"\\\"tmp_request_granted\\\": true\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r3-h5-ts-viewport-false" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/04-ts-harness-smoke.md\"; s=open(p).read().replace(\"\\\"active_viewport_visible_attribution_and_reply\\\": true\", \"\\\"active_viewport_visible_attribution_and_reply\\\": false\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r3-h6-backdated-confirmed-utc" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read().replace(\"2026-12-21T10:03:15Z\", \"2020-01-01T00:00:00Z\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r3-h6-unrelated-bundle-id" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read().replace(\"\\\"bundleIdentifier\\\": \\\"dev.callyard.notifier.probe\\\"\", \"\\\"bundleIdentifier\\\": \\\"com.apple.TextEdit\\\"\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r3-h6-requested-level-passive" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read().replace(\"\\\"requestedLevel\\\": \\\"timeSensitive\\\"\", \"\\\"requestedLevel\\\": \\\"passive\\\"\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r3-h6-matched-delivered-400" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read().replace(\"\\\"matchedDeliveredCount\\\": 1\", \"\\\"matchedDeliveredCount\\\": 400\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r3-h6-unrelated-daemon-logs" "check_m1b" \
+  "python3 -c 'import re; p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read(); s=re.sub(r\"\\\"matched_log_lines\\\": \\[[^\\]]+\\]\", \"\\\"matched_log_lines\\\": [\\\"unrelated1\\\", \\\"unrelated2\\\", \\\"unrelated3\\\"]\", s, count=1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r3-h6-corrupted-phase-common-sha" "check_m1b" \
+  "python3 -c 'import json; f=chr(96)*3; p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read(); idx=s.index(f+\"json\")+7; end=s.index(f, idx); obj=json.loads(s[idx:end]); obj[\"focus_off\"][\"common_lib_sha256\"]=\"f\"*64; open(p,\"w\").write(s[:idx]+\"\\n\"+json.dumps(obj, indent=2)+\"\\n\"+s[end:])'"
+assert_mutation_fails "r3-m1-opencode-version-999-single-group" "check_m1b" \
+  "python3 -c 'for p in (\"docs/evidence/M1b/04-ts-harness-smoke.md\", \"docs/evidence/M1b/04-ts-harness-smoke.result.json\"): s=open(p).read(); open(p,\"w\").write(s.replace(\"2.6.3\", \"999.999.999\"))'"
+assert_mutation_fails "r3-m1-opencode-version-999-all-groups" "check_m1b" \
+  "python3 -c 'import glob
+for p in glob.glob(\"docs/evidence/M1b/*\"):
+ s=open(p).read(); open(p,\"w\").write(s.replace(\"2.6.3\", \"999.999.999\"))'"
+assert_mutation_fails "r3-m1-codex-part-a-workspace-write" "check_m1b" \
+  "python3 -c 'for p in (\"docs/evidence/M1b/01-subagents-hooks-guidance.md\", \"docs/evidence/M1b/01-subagents-hooks-guidance.result.json\"): s=open(p).read(); open(p,\"w\").write(s.replace(\"danger-full-access\", \"workspace-write\"))'"
+assert_mutation_fails "r3-m1-focus-muted-int-zero" "check_m1b" \
+  "python3 -c 'import json; p=\"docs/evidence/M1b/03-focus-alerts.result.json\"; d=json.load(open(p)); [r[\"observations\"].update(focus_allowed_is_muted=0) for r in d if r[\"case_id\"]==\"m1b-03-macos-focus-allowed\"]; json.dump(d,open(p,\"w\"))'"
+assert_mutation_fails "r3-m1-focus-muted-float-zero" "check_m1b" \
+  "python3 -c 'import json; p=\"docs/evidence/M1b/03-focus-alerts.result.json\"; d=json.load(open(p)); [r[\"observations\"].update(focus_allowed_is_muted=0.0) for r in d if r[\"case_id\"]==\"m1b-03-macos-focus-allowed\"]; json.dump(d,open(p,\"w\"))'"
+assert_mutation_fails "r3-m1-focus-muted-false-mismatch-raw" "check_m1b" \
+  "python3 -c 'import json; p=\"docs/evidence/M1b/03-focus-alerts.result.json\"; d=json.load(open(p)); [r[\"observations\"].update(focus_allowed_is_muted=False) for r in d if r[\"case_id\"]==\"m1b-03-macos-focus-allowed\"]; json.dump(d,open(p,\"w\"))'"
+assert_mutation_fails "r3-m6-antigravity-csrf-token" "check_m1b" \
+  "printf '{\"ANTIGRAVITY_CSRF_TOKEN\":\"synthetic_secret_123\"}\n' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+assert_mutation_fails "r3-m6-example-secret" "check_m1b" \
+  "printf '{\"EXAMPLE_SECRET\":\"synthetic_secret_123\"}\n' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+assert_mutation_fails "r3-m6-short-basic-auth" "check_m1b" \
+  "echo 'Authorization: Basic dTpwYXNz' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+assert_mutation_fails "r3-m6-lowercase-bearer" "check_m1b" \
+  "echo 'authorization: bearer synthetic_lowercase_bearer_token_1234' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+
+# --- Round 4 cross-vendor counterexamples (N1, L5, L7) ---
+assert_mutation_fails "r4-n1-claude-noticket-send-403-false" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/01-subagents-hooks-guidance.md\"; s=open(p).read().replace(\"\\\"same_sid_noticket_send_403\\\": true\", \"\\\"same_sid_noticket_send_403\\\": false\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r4-n1-opencode-fc-empty-false" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/01-subagents-hooks-guidance.md\"; s=open(p).read().replace(\"\\\"empty\\\": true\", \"\\\"empty\\\": false\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r4-n1-guard-aborted-race" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/01-subagents-hooks-guidance.md\"; s=open(p).read().replace(\"external_replacement_preserved\", \"aborted_concurrent_race\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r4-n1-guard-settings-unchanged-false" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/01-subagents-hooks-guidance.md\"; s=open(p).read().replace(\"\\\"settings_json_unchanged\\\": true\", \"\\\"settings_json_unchanged\\\": false\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r4-n1-watchdog-missing-agy-3" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/01-subagents-hooks-guidance.md\"; s=open(p).read().replace(\"\\\"missing_preexisting_agy_count\\\": 0\", \"\\\"missing_preexisting_agy_count\\\": 3\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r4-n1-watchdog-checked-zero" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/01-subagents-hooks-guidance.md\"; s=open(p).read().replace(\"\\\"checked_files_count\\\": 9\", \"\\\"checked_files_count\\\": 0\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r4-n1-parta-rc-7" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/01-subagents-hooks-guidance.md\"; s=open(p).read().replace(\"\\\"rc\\\": 0\", \"\\\"rc\\\": 7\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r4-n1-parta-incoming-turn-rc-1" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/01-subagents-hooks-guidance.md\"; s=open(p).read().replace(\"\\\"incoming_turn_rc\\\": 0\", \"\\\"incoming_turn_rc\\\": 1\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r4-n1-focus-locab-sha-mismatch" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read().replace(\"\\\"tmp_binary_sha256\\\": \\\"\" + \"e\"*64, \"\\\"tmp_binary_sha256\\\": \\\"\" + \"f\"*64, 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r4-n1-focus-amfi-sample-empty" "check_m1b" \
+  "python3 -c 'import re; p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=re.sub(r\"\\\"amfi_diagnostic_sample\\\": \\[[^\\]]+\\]\", \"\\\"amfi_diagnostic_sample\\\": []\", open(p).read(), count=1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r4-n1-focus-main-app-entitlement-512" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read().replace(\"\\\"embedded_entitlements_bytes\\\": 0\", \"\\\"embedded_entitlements_bytes\\\": 512\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r4-n1-focus-plist-evil-bundle" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read().replace(\"\\\"CFBundleIdentifier\\\": \\\"dev.callyard.notifier.probe\\\"\", \"\\\"CFBundleIdentifier\\\": \\\"com.evil.other\\\"\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r4-n1-focus-future-confirmed-2099" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read().replace(\"2026-12-21T10:03:15Z\", \"2099-01-01T00:00:00Z\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r4-l5-focus-duplicate-request-id-replay" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read().replace(\"req-off-1\", \"req-allow-1\"); open(p,\"w\").write(s)'"
+assert_mutation_fails "r4-n1-probe04-pi-stdin-before-push-5" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/04-ts-harness-smoke.md\"; s=open(p).read().replace(\"\\\"stdin_before_push\\\": 0\", \"\\\"stdin_before_push\\\": 5\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r4-n1-probe04-oc-db-dup-2" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/04-ts-harness-smoke.md\"; s=open(p).read().replace(\"\\\"db_synthetic_rows_after_duplicate_msg1\\\": 1\", \"\\\"db_synthetic_rows_after_duplicate_msg1\\\": 2\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r4-n1-probe02-claude-ppid-float" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/02-clear-lineage.md\"; s=open(p).read().replace(\"\\\"ppid\\\": 1001\", \"\\\"ppid\\\": 1001.0\"); open(p,\"w\").write(s)'"
+assert_mutation_fails "r4-l7-hook-token-header" "check_m1b" \
+  "echo 'X-Callyard-Hook-Token: synthetic_hook_secret_1234' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+assert_mutation_fails "r4-l7-short-basic-4chars" "check_m1b" \
+  "echo 'Authorization: Basic dTpw' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+assert_mutation_fails "r4-l7-short-bearer-8chars" "check_m1b" \
+  "echo 'Authorization: Bearer tok12345' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+assert_mutation_fails "r4-l7-google-aiza-key" "check_m1b" \
+  "echo 'key AIzaSyD1234567890abcdef1234567890abcdef1' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+assert_mutation_fails "r4-l7-jwt-token" "check_m1b" \
+  "echo 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMTIzIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+assert_mutation_fails "r4-l7-slack-xoxb-token" "check_m1b" \
+  "echo 'xoxb-1234567890-abcdef123456' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+assert_mutation_fails "r4-l7-generic-csrf-token" "check_m1b" \
+  "printf '{\"csrfToken\": \"csrf_secret_98765432\"}\n' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+
+# --- Round 5 cross-vendor counterexamples (L1, L2, L3, L5) ---
+assert_mutation_fails "r5-l1-pi-resume-sid-mismatch" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/02-clear-lineage.md\"; s=open(p).read().replace(\"\\\"resume_sid\\\": \\\"pi-s1\\\"\", \"\\\"resume_sid\\\": \\\"pi-other\\\"\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r5-l1-opencode-new-has-parent" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/02-clear-lineage.md\"; s=open(p).read().replace(\"\\\"new_parent_id\\\": null\", \"\\\"new_parent_id\\\": \\\"oc-1\\\"\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r5-l1-agy-cleanup-cids-count-0" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/02-clear-lineage.md\"; s=open(p).read().replace(\"\\\"cleanup_cids_count\\\": 2\", \"\\\"cleanup_cids_count\\\": 0\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r5-l1-focus-allowed-auth-denied" "check_m1b" \
+  "python3 -c 'import json; f=chr(96)*3; p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read(); idx=s.index(f+\"json\")+7; end=s.index(f, idx); obj=json.loads(s[idx:end]); obj[\"focus_allowed\"][\"post_result\"][\"authorizationStatus\"]=\"denied\"; open(p,\"w\").write(s[:idx]+\"\\n\"+json.dumps(obj, indent=2)+\"\\n\"+s[end:])'"
+assert_mutation_fails "r5-l2-delete-turn-b-started" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/02-clear-lineage.md\"; s=open(p).read().replace(\"\\\"turn_b_started\\\": true,\", \"\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r5-l2-delete-has-apple-dev-and-fake-dev-id" "check_m1b" \
+  "python3 -c 'import json; f=chr(96)*3; p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read(); idx=s.index(f+\"json\")+7; end=s.index(f, idx); obj=json.loads(s[idx:end]); obj[\"static\"][\"codesigning_identities\"].pop(\"has_apple_development\", None); open(p,\"w\").write(s[:idx]+\"\\n\"+json.dumps(obj, indent=2)+\"\\n\"+s[end:])'"
+assert_mutation_fails "r5-l2-delete-codesign-details" "check_m1b" \
+  "python3 -c 'import json; f=chr(96)*3; p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read(); idx=s.index(f+\"json\")+7; end=s.index(f, idx); obj=json.loads(s[idx:end]); obj[\"static\"][\"main_app\"].pop(\"codesign_details\", None); open(p,\"w\").write(s[:idx]+\"\\n\"+json.dumps(obj, indent=2)+\"\\n\"+s[end:])'"
+assert_mutation_fails "r5-l2-delete-mini-tui-reply-visible" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/04-ts-harness-smoke.md\"; s=open(p).read().replace(\"\\\"mini_tui_reply_visible\\\": true,\", \"\", 1); open(p,\"w\").write(s)'"
+assert_mutation_fails "r5-l3-json-quoted-hook-token" "check_m1b" \
+  "printf '{\"X-Callyard-Hook-Token\": \"synthetic_quoted_hook_1234\"}\n' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+assert_mutation_fails "r5-l3-json-quoted-short-basic" "check_m1b" \
+  "printf '{\"Authorization\": \"Basic YTpi\"}\n' >> docs/evidence/M1b/04-ts-harness-smoke.md"
+assert_mutation_fails "r5-l5-focus-generated-and-confirmed-2099" "check_m1b" \
+  "python3 -c 'p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read().replace(\"2026-12-21T10:04:00Z\", \"2099-01-01T00:05:00Z\").replace(\"2026-12-21T10:03:15Z\", \"2099-01-01T00:00:00Z\"); open(p,\"w\").write(s)'"
+
+echo "==> [4/5] Exhaustive per-case & per-observation mutation sweep (0 unverified keys/modes!)"
+cat > "$TMP_WORK/stage4.py" <<'PY'
+import concurrent.futures, contextlib, copy, io, json, multiprocessing, os, re, shutil, sys, tempfile
+sys.dont_write_bytecode = True
+
+fix, tmp_work = sys.argv[1], sys.argv[2]
+vsh = open(os.path.join(fix, "scripts", "verify-milestone.sh"), "r", encoding="utf-8").read()
+m = re.search(r"validate_m1_verdicts\(\)\s*\{.*?<<'PY'[^\n]*\n(.*?)\nPY\n\}", vsh, re.S)
+assert m, "Could not extract validate_m1_verdicts Python block"
+py_code = m.group(1)
+val_py = os.path.join(tmp_work, "extracted_m1b_validator.py")
+open(val_py, "w", encoding="utf-8").write(py_code)
+
+groups = [
+    "01-subagents-hooks-guidance",
+    "02-clear-lineage",
+    "03-focus-alerts",
+    "04-ts-harness-smoke",
+]
+
+def run_val_in_dir(work_dir, cobj):
+    old_cwd = os.getcwd()
+    old_argv = sys.argv
+    buf = io.StringIO()
+    os.chdir(work_dir)
+    sys.argv = ["val.py", "m1b", "docs/evidence/M1b"]
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            exec(cobj, {"__name__": "__main__"})
+        return True, ""
+    except SystemExit as exc:
+        return exc.code == 0, buf.getvalue()
+    finally:
+        sys.argv = old_argv
+        os.chdir(old_cwd)
+
+def eval_group_chunk(args):
+    sys.dont_write_bytecode = True
+    base_dir, val_src, chunk = args
+    cobj = compile(val_src, "val.py", "exec")
+    wdir = tempfile.mkdtemp(prefix="cy-s4-")
+    fails = []
+    try:
+        shutil.copytree(base_dir, os.path.join(wdir, "f"))
+        work = os.path.join(wdir, "f")
+        cache = {}
+        for g, idx, cid, kind, key in chunk:
+            jpath = os.path.join(work, "docs", "evidence", "M1b", f"{g}.result.json")
+            if g not in cache:
+                cache[g] = json.load(open(jpath, "r", encoding="utf-8"))
+            orig = cache[g]
+            mut = copy.deepcopy(orig)
+            if kind == "field":
+                mut[idx][key] = "999"
+            else:
+                del mut[idx]["observations"][key]
+            json.dump(mut, open(jpath, "w", encoding="utf-8"))
+            try:
+                ok, _ = run_val_in_dir(work, cobj)
+                if ok:
+                    if kind == "field":
+                        fails.append(f"{cid}.{key}='999' unexpectedly PASSED")
+                    else:
+                        fails.append(f"{cid}.observations missing '{key}' unexpectedly PASSED")
+            finally:
+                json.dump(orig, open(jpath, "w", encoding="utf-8"))
+    finally:
+        shutil.rmtree(wdir, ignore_errors=True)
+    return fails
+
+if __name__ == "__main__":
+    cobj0 = compile(py_code, "val.py", "exec")
+    ok0, err0 = run_val_in_dir(fix, cobj0)
+    if not ok0:
+        print(f"ERROR: sweep baseline failed: {err0}", file=sys.stderr)
+        sys.exit(1)
+
+    tasks = []
+    for g in groups:
+        jpath = os.path.join(fix, "docs", "evidence", "M1b", f"{g}.result.json")
+        orig = json.load(open(jpath, "r", encoding="utf-8"))
+        for idx, rec in enumerate(orig):
+            cid = rec["case_id"]
+            for field in ("version", "permission_mode", "sandbox_mode"):
+                tasks.append((g, idx, cid, "field", field))
+            for obs_key in sorted(rec["observations"].keys()):
+                tasks.append((g, idx, cid, "obs", obs_key))
+
+    workers = min(8, os.cpu_count() or 4)
+    chunks = [(fix, py_code, tasks[i::workers]) for i in range(workers) if tasks[i::workers]]
+    failures = []
+    ctx = multiprocessing.get_context("fork")
+    with concurrent.futures.ProcessPoolExecutor(max_workers=len(chunks), mp_context=ctx) as pool:
+        for res in pool.map(eval_group_chunk, chunks):
+            failures.extend(res)
+
+    tested = len(tasks)
+    if failures:
+        print(f"ERROR: {len(failures)}/{tested} exhaustive mutations PASSED:", file=sys.stderr)
+        for f in failures[:15]:
+            print("  -", f, file=sys.stderr)
+        sys.exit(1)
+    print(f"PASS: exhaustive M1b sweep rejected {tested}/{tested} mutations (99 version/mode + {tested - 99} observation-key removals)")
+PY
+python3 -B "$TMP_WORK/stage4.py" "$FIX" "$TMP_WORK"
+
+echo "==> [5/5] Exhaustive REAL-evidence raw-telemetry sweep (R4-N1: ALL gating & raw-part booleans + N1/L5 edits, 0 bypasses!)"
+cat > "$TMP_WORK/stage5.py" <<'PY'
+import concurrent.futures, contextlib, copy, importlib.util, io, json, multiprocessing, os, re, shutil, sys, tempfile
+sys.dont_write_bytecode = True
+
+def parse_md_blocks(md_txt):
+    marker = "## Redacted Raw Probe Telemetry"
+    idx = md_txt.index(marker)
+    tail = md_txt[idx + len(marker):]
+    blocks = []
+    cur = "__root__"
+    pos = idx + len(marker)
+    for m in re.finditer(r"(^### [^\n]+$)|```json\n(.*?)\n```", tail, re.M | re.S):
+        if m.group(1):
+            cur = m.group(1)[4:].strip()
+        else:
+            start = pos + m.start(2)
+            end = pos + m.end(2)
+            blocks.append((cur, start, end, json.loads(m.group(2))))
+    return blocks
+
+def iter_bool_paths(obj, prefix=()):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from iter_bool_paths(v, prefix + (k,))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            yield from iter_bool_paths(v, prefix + (i,))
+    elif type(obj) is bool:
+        yield prefix
+
+def invert_at(obj, path):
+    cur = obj
+    for key in path[:-1]:
+        cur = cur[key]
+    cur[path[-1]] = not cur[path[-1]]
+
+def is_explicitly_non_gating_bool(path):
+    if "sanitized_event_trace" in path:
+        return True
+    if len(path) >= 2 and path[-2] == "claude_config_guard" and path[-1] == "external_edit_detected":
+        return True
+    return False
+
+def run_validator_in_dir(work_dir, code_obj):
+    old_cwd = os.getcwd()
+    old_argv = sys.argv
+    buf = io.StringIO()
+    os.chdir(work_dir)
+    sys.argv = ["val.py", "m1b", "docs/evidence/M1b"]
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            exec(code_obj, {"__name__": "__main__"})
+        return True
+    except SystemExit as exc:
+        return exc.code == 0
+    finally:
+        sys.argv = old_argv
+        os.chdir(old_cwd)
+
+def load_probe(base_dir, name):
+    p = os.path.join(base_dir, "probes", "m1b", f"{name}.py")
+    pdir = os.path.dirname(p)
+    if pdir not in sys.path:
+        sys.path.insert(0, pdir)
+    sys.modules.pop("_common", None)
+    spec = importlib.util.spec_from_file_location(f"realsweep_{name.replace('-', '_')}", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+def recompute_group(grp, mod, blocks):
+    def find(sub):
+        for h, _, _, o in blocks:
+            if sub in h:
+                return o
+        raise KeyError(sub)
+    if grp == "01-subagents-hooks-guidance":
+        return mod.build_verdicts(find("Part A"), find("Part B"), find("Part C"), find("Watchdog"))
+    if grp == "02-clear-lineage":
+        return mod.build_verdicts({h: find(f"`{h}`") for h in ("claude", "codex", "agy", "pi", "omp", "opencode")}, find("Watchdog"))
+    if grp == "03-focus-alerts":
+        return mod.build_verdicts(blocks[0][3])
+    return mod.build_verdicts(find("`pi`"), find("`omp`"), find("`opencode`"), find("Watchdog"))
+
+def eval_chunk(args):
+    sys.dont_write_bytecode = True
+    real_base, val_src, chunk = args
+    cobj = compile(val_src, "val.py", "exec")
+    wdir = tempfile.mkdtemp(prefix="cy-realsweep-")
+    accepted_local = []
+    try:
+        for sub in ("docs", "probes", "scripts"):
+            shutil.copytree(os.path.join(real_base, sub), os.path.join(wdir, sub))
+        cache_md = {}
+        for grp, hdr, b_idx, start, end, path, is_contra in chunk:
+            md_path = os.path.join(wdir, "docs", "evidence", "M1b", f"{grp}.md")
+            if grp not in cache_md:
+                cache_md[grp] = open(md_path, "r", encoding="utf-8").read()
+            orig_md = cache_md[grp]
+            obj = json.loads(orig_md[start:end])
+            invert_at(obj, path)
+            mut_md = orig_md[:start] + json.dumps(obj, indent=2) + orig_md[end:]
+            open(md_path, "w", encoding="utf-8").write(mut_md)
+            try:
+                if run_validator_in_dir(wdir, cobj):
+                    accepted_local.append(f"{grp} [{hdr}] {'.'.join(map(str, path))} (contradictory={is_contra})")
+            finally:
+                open(md_path, "w", encoding="utf-8").write(orig_md)
+    finally:
+        shutil.rmtree(wdir, ignore_errors=True)
+    return accepted_local
+
+if __name__ == "__main__":
+    root_dir, tmp_work = sys.argv[1], sys.argv[2]
+    val_py = os.path.join(tmp_work, "extracted_m1b_validator.py")
+    val_src = open(val_py, "r", encoding="utf-8").read()
+
+    real_base = os.path.join(tmp_work, "real_evidence_base")
+    os.makedirs(real_base)
+    for sub in ("docs", "probes", "scripts"):
+        shutil.copytree(os.path.join(root_dir, sub), os.path.join(real_base, sub))
+
+    code_obj = compile(val_src, "val.py", "exec")
+    assert run_validator_in_dir(real_base, code_obj), "REAL M1b evidence baseline failed!"
+
+    groups = [
+        "01-subagents-hooks-guidance",
+        "02-clear-lineage",
+        "03-focus-alerts",
+        "04-ts-harness-smoke",
+    ]
+
+    tasks = []
+    total_bools = 0
+    non_gating_bools = 0
+    contradictory_bools = 0
+    gating_bools = 0
+
+    for grp in groups:
+        mod = load_probe(real_base, grp)
+        md_path = os.path.join(real_base, "docs", "evidence", "M1b", f"{grp}.md")
+        orig_md = open(md_path, "r", encoding="utf-8").read()
+        blocks = parse_md_blocks(orig_md)
+        base_verdicts = recompute_group(grp, mod, blocks)
+        for b_idx, (hdr, start, end, obj) in enumerate(blocks):
+            for path in iter_bool_paths(obj):
+                total_bools += 1
+                mut_blocks = copy.deepcopy(blocks)
+                invert_at(mut_blocks[b_idx][3], path)
+                is_contra = (recompute_group(grp, mod, mut_blocks) != base_verdicts)
+                is_non_gating = is_explicitly_non_gating_bool(path)
+                if is_contra:
+                    contradictory_bools += 1
+                if is_non_gating and not is_contra:
+                    non_gating_bools += 1
+                    continue
+                gating_bools += 1
+                tasks.append((grp, hdr, b_idx, start, end, path, is_contra))
+
+    workers = min(8, os.cpu_count() or 4)
+    chunks = [(real_base, val_src, tasks[i::workers]) for i in range(workers) if tasks[i::workers]]
+    accepted = []
+    ctx = multiprocessing.get_context("fork")
+    with concurrent.futures.ProcessPoolExecutor(max_workers=len(chunks), mp_context=ctx) as pool:
+        for res in pool.map(eval_chunk, chunks):
+            accepted.extend(res)
+
+    def mut_block(md_txt, hdr_sub, mutator):
+        blocks = parse_md_blocks(md_txt)
+        for hdr, start, end, obj in blocks:
+            if hdr_sub in hdr:
+                mutator(obj)
+                return md_txt[:start] + json.dumps(obj, indent=2) + md_txt[end:]
+        raise KeyError(hdr_sub)
+
+    def _set_codex_all4_false(obj):
+        for k in ("unreg_send_403", "unreg_join_403", "same_sid_noticket_send_403", "same_sid_noticket_join_403"):
+            obj["codex"]["broker_direct_cli_negative_controls"][k] = False
+
+    def _set_oc_fc_all4_false(obj):
+        for k in ("empty", "mismatch", "unavailable", "rejected"):
+            obj["opencode"]["fail_closed_parent_lookup_controls"][k] = False
+
+    def _set_agy_field(field, val):
+        def _fn(obj):
+            obj["agy"][field] = val
+        return _fn
+
+    real_n1_cases = [
+        ("01-subagents-hooks-guidance", "codex-all-4-cli-controls-false", lambda s: mut_block(s, "Part A", _set_codex_all4_false)),
+        ("01-subagents-hooks-guidance", "opencode-all-4-fc-controls-false", lambda s: mut_block(s, "Part A", _set_oc_fc_all4_false)),
+        ("01-subagents-hooks-guidance", "guard-restored-mode-aborted-race", lambda s: s.replace('"external_replacement_preserved"', '"aborted_concurrent_race"', 1)),
+        ("01-subagents-hooks-guidance", "watchdog-missing-agy-3", lambda s: s.replace('"missing_preexisting_agy_count": 0', '"missing_preexisting_agy_count": 3', 1)),
+        ("01-subagents-hooks-guidance", "watchdog-checked-files-0", lambda s: s.replace('"checked_files_count": 9', '"checked_files_count": 0', 1)),
+        ("01-subagents-hooks-guidance", "agy-incoming-turn-rc-1", lambda s: mut_block(s, "Part A", _set_agy_field("incoming_turn_rc", 1))),
+        ("01-subagents-hooks-guidance", "agy-rc-7", lambda s: mut_block(s, "Part A", _set_agy_field("rc", 7))),
+        ("02-clear-lineage", "claude-ppid-float", lambda s: re.sub(r'"ppid":\s*(\d+)', r'"ppid": \1.0', s)),
+        ("03-focus-alerts", "locab-sha-mismatch", lambda s: re.sub(r'"tmp_binary_sha256":\s*"[0-9a-f]{64}"', '"tmp_binary_sha256": "' + ('f' * 64) + '"', s, count=1)),
+        ("03-focus-alerts", "amfi-sample-empty", lambda s: re.sub(r'"amfi_diagnostic_sample":\s*\[[^\]]+\]', '"amfi_diagnostic_sample": []', s, count=1)),
+        ("03-focus-alerts", "main-app-entitlement-512", lambda s: s.replace('"embedded_entitlements_bytes": 0', '"embedded_entitlements_bytes": 512', 1)),
+        ("03-focus-alerts", "info-plist-evil-bundle", lambda s: s.replace('"CFBundleIdentifier": "dev.callyard.notifier.probe"', '"CFBundleIdentifier": "com.evil.other"', 1)),
+        ("03-focus-alerts", "confirmed-utc-2099", lambda s: re.sub(r'"confirmed_utc":\s*"[^"]+"', '"confirmed_utc": "2099-01-01T00:00:00Z"', s, count=1)),
+        ("03-focus-alerts", "generated-and-confirmed-utc-2099", lambda s: re.sub(r'\*\*Generated \(UTC\):\*\* `[^`]+`', '**Generated (UTC):** `2099-01-01T00:05:00Z`', re.sub(r'"confirmed_utc":\s*"[^"]+"', '"confirmed_utc": "2099-01-01T00:00:00Z"', s, count=1), count=1)),
+        ("03-focus-alerts", "focus-relabel-replay-same-request-id", lambda s: s.replace(re.search(r'"request_id":\s*"(cy-m1b03-focus-off-[^"]+)"', s).group(1), re.search(r'"request_id":\s*"(cy-m1b03-focus-allowed-[^"]+)"', s).group(1))),
+        ("04-ts-harness-smoke", "pi-stdin-before-push-5", lambda s: s.replace('"stdin_before_push": 0', '"stdin_before_push": 5', 1)),
+        ("04-ts-harness-smoke", "opencode-db-dup-2", lambda s: s.replace('"db_synthetic_rows_after_duplicate_msg1": 1', '"db_synthetic_rows_after_duplicate_msg1": 2', 1)),
+    ]
+    n1_accepted = []
+    for grp, name, fn in real_n1_cases:
+        md_path = os.path.join(real_base, "docs", "evidence", "M1b", f"{grp}.md")
+        orig_md = open(md_path, "r", encoding="utf-8").read()
+        mut_md = fn(orig_md)
+        assert mut_md != orig_md, f"REAL N1 mutation '{name}' was a no-op!"
+        open(md_path, "w", encoding="utf-8").write(mut_md)
+        try:
+            if run_validator_in_dir(real_base, code_obj):
+                n1_accepted.append(f"{grp}:{name}")
+        finally:
+            open(md_path, "w", encoding="utf-8").write(orig_md)
+
+    if accepted or n1_accepted:
+        if accepted:
+            print(f"ERROR: {len(accepted)}/{gating_bools} REAL-evidence gating/raw-part boolean inversions PASSED:", file=sys.stderr)
+            for a in accepted[:20]:
+                print("  -", a, file=sys.stderr)
+        if n1_accepted:
+            print(f"ERROR: {len(n1_accepted)}/{len(real_n1_cases)} REAL-evidence N1/L5 edits PASSED:", file=sys.stderr)
+            for a in n1_accepted:
+                print("  -", a, file=sys.stderr)
+        sys.exit(1)
+
+    print(
+        f"PASS: REAL-evidence raw-telemetry sweep rejected {gating_bools}/{gating_bools} gating/raw-part boolean inversions "
+        f"({contradictory_bools} verdict-contradictory + {gating_bools - contradictory_bools} raw-part/summary invariants; "
+        f"{non_gating_bools}/{total_bools} explicitly non-gating diagnostic trace/flag booleans excluded) "
+        f"AND {len(real_n1_cases)}/{len(real_n1_cases)} REAL-evidence N1/L5 targeted edits (0 bypasses)"
+    )
+PY
+python3 -B "$TMP_WORK/stage5.py" "$ROOT_DIR" "$TMP_WORK"
 
 echo "==> All verifier regression tests PASSED!"

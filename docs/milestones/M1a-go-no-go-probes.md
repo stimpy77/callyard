@@ -1,6 +1,6 @@
 # Milestone M1a — Go/No-Go Empirical Probes
 
-- **Status:** `AWAITING_REVIEW` (all 4 empirical go/no-go probe suites passed; 40 structured verdicts: 26 `pass`, 5 `fallback_verified`, 6 `candidate_failed`, 3 `known_limitation_signed_off`, 0 failures; `ADR-0005`..`ADR-0008` accepted)
+- **Status:** `APPROVED` (all 4 empirical go/no-go probe suites passed; 40 structured verdicts: 26 `pass`, 5 `fallback_verified`, 6 `candidate_failed`, 3 `known_limitation_signed_off`, 0 failures; `ADR-0005`..`ADR-0008` accepted)
 - **Spec Step:** Build Order Step 1a (split from M1 per `ADR-0002` & `ADR-0004`)
 - **Predecessor Tag:** `milestone/m0.3`
 - **Target Tag:** `milestone/m1a`
@@ -119,4 +119,4 @@ Must pass `m0.3` + executable scripts in `probes/m1a/` + `ACCEPTED` `ADR-0005`..
   - [`ADR-0008`](../adr/0008-speaking-session-auth.md) — Speaking-Session Caller↔Attachment Authentication Binding
 - **Playbook Added:** [`docs/PROBE_PLAYBOOK.md`](../PROBE_PLAYBOOK.md) (re-qualification cadence + 5-step new-harness onboarding checklist)
 - **Go/No-Go Verdict & Fallbacks:** **GO.** All three `M1a` harnesses (`claude 2.1.353`, `codex 0.179.0`, `agy 1.6.1`) achieved live idle wake with `0` human input; Claude `in-session-plugin` selected over `raw-inbox-socket` (requires local HTTP-over-UDS endpoint alongside JSON-RPC UDS in `M2a`); Codex & `agy` sandboxed IPC solved via outside-sandbox `PreToolUse` (`updatedInput`/`overwrite`) UDS relay (zero `network_access=true`); Claude `!callyard` replaced by `/callyard` (`origin.kind == "composer"`) in `standard` mode; Codex `clientUserMessageId` confirmed non-deduplicating (broker-side idempotency required).
-- **Operator Sign-Off:** `AWAITING_REVIEW`
+- **Operator Sign-Off:** `APPROVED` (2026-12-20; proceeded to `M1b`)
