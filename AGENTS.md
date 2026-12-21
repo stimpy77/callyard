@@ -14,7 +14,8 @@ Before editing any file or running implementation commands, read these four file
 Reference documents (read as needed):
 - [`docs/SPEC.md`](docs/SPEC.md) — verbatim locked baseline specification imported from `plan-for-review.md`.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — crate boundaries, SQLite schema, wire protocol, security & delivery invariants.
-- [`docs/RESEARCH_NOTES.md`](docs/RESEARCH_NOTES.md) — prior-review notes and harness assumptions awaiting empirical verification in `M1a`/`M1b`.
+- [`docs/RESEARCH_NOTES.md`](docs/RESEARCH_NOTES.md) — empirical verification log (`[VERIFIED]` backed by `docs/evidence/`) and remaining assumptions awaiting `M1b`.
+- [`docs/PROBE_PLAYBOOK.md`](docs/PROBE_PLAYBOOK.md) — empirical probe methodology, 2–3 month / upgrade re-qualification cadence, and repeatable 5-step checklist for onboarding new harnesses.
 - [`docs/IMPLEMENTATION_PLAN_REVIEW.md`](docs/IMPLEMENTATION_PLAN_REVIEW.md), [`docs/PLAN_REVIEW_CLAUDE.md`](docs/PLAN_REVIEW_CLAUDE.md), [`docs/M0_2_REVIEW.md`](docs/M0_2_REVIEW.md), & [`docs/M0_2_REVIEW_CLAUDE.md`](docs/M0_2_REVIEW_CLAUDE.md) — archived independent plan & `M0.2` reviews integrated in `M0.2`/`M0.3` (`ADR-0004`).
 
 ## 2. Hard Non-Negotiable Rules

@@ -40,7 +40,17 @@ require_accepted_adr() {
 
 require_executable_probes() {
   local dir="$1"
+  shift
   [[ -d "$dir" ]] || fail "missing probe directory: $dir"
+  if [[ $# -gt 0 ]]; then
+    local name f
+    for name in "$@"; do
+      f="$dir/$name"
+      [[ -f "$f" && -x "$f" && -s "$f" ]] || fail "missing, empty, or non-executable required probe script: $f"
+      head -n 1 "$f" | grep -q '^#!' || fail "required probe script missing #! shebang: $f"
+    done
+    return 0
+  fi
   local found=0
   shopt -s nullglob
   for f in "$dir"/*; do
@@ -130,6 +140,9 @@ import glob, json, os, sys
 
 milestone = sys.argv[1]
 ev_dir = sys.argv[2]
+if os.path.islink(ev_dir):
+    print(f"FAIL: symlinked evidence directory is forbidden ('{ev_dir}')", file=sys.stderr)
+    sys.exit(1)
 ev_real = os.path.realpath(ev_dir)
 
 if not os.path.isdir(ev_real):
@@ -154,9 +167,12 @@ expected_groups = {
 actual_json_files = sorted(glob.glob(os.path.join(ev_dir, "*.result.json")))
 expected_files = [os.path.join(ev_dir, f"{g}.result.json") for g in expected_groups]
 
-# Reject orphan *.result.json files
+# Reject orphan or symlinked *.result.json files
 expected_set = {os.path.realpath(p) for p in expected_files}
 for actual in actual_json_files:
+    if os.path.islink(actual):
+        print(f"FAIL: symlinked verdict file is forbidden: {actual}", file=sys.stderr)
+        sys.exit(1)
     if os.path.realpath(actual) not in expected_set:
         print(f"FAIL: orphan verdict file not in expected {milestone} group list: {actual}", file=sys.stderr)
         sys.exit(1)
@@ -190,6 +206,9 @@ seen_case_ids = set()
 by_group = {}
 
 for group, path in zip(expected_groups, expected_files):
+    if os.path.islink(path):
+        print(f"FAIL: symlinked verdict file is forbidden: {path}", file=sys.stderr)
+        sys.exit(1)
     if not os.path.isfile(path) or os.path.getsize(path) == 0:
         print(f"FAIL: missing or empty verdict file: {path}", file=sys.stderr)
         sys.exit(1)
@@ -241,12 +260,26 @@ for group, path in zip(expected_groups, expected_files):
                 sys.exit(1)
 
         ev_path = rec["evidence_file"]
+        expected_ev_raw = os.path.join(ev_dir, f"{group}.md")
+        if os.path.islink(ev_path) or os.path.islink(expected_ev_raw):
+            print(
+                f"FAIL: {cid} symlinked evidence_file is forbidden ('{ev_path}' / '{expected_ev_raw}')",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         if not os.path.isfile(ev_path) or os.path.getsize(ev_path) == 0:
             print(f"FAIL: {cid} references missing or empty evidence_file '{ev_path}'", file=sys.stderr)
             sys.exit(1)
+        expected_ev = os.path.realpath(expected_ev_raw)
         ev_file_real = os.path.realpath(ev_path)
         if os.path.commonpath([ev_real, ev_file_real]) != ev_real or not ev_file_real.endswith((".md", ".log")):
             print(f"FAIL: {cid} evidence_file '{ev_path}' must be a .md/.log file inside {ev_dir}", file=sys.stderr)
+            sys.exit(1)
+        if ev_file_real != expected_ev:
+            print(
+                f"FAIL: {cid} evidence_file '{ev_path}' must match group evidence '{os.path.join(ev_dir, f'{group}.md')}'",
+                file=sys.stderr,
+            )
             sys.exit(1)
 
         records.append(rec)
@@ -286,27 +319,154 @@ if milestone == "m1a":
         if not has_passing(g1, harness="codex", sandbox_mode=sm):
             print(f"FAIL: M1a 01-sandbox-transports missing passing codex sandbox_mode '{sm}'", file=sys.stderr)
             sys.exit(1)
+    if not has_passing(g1, harness="claude", sandbox_mode="default"):
+        print("FAIL: M1a 01-sandbox-transports missing passing claude sandbox_mode 'default'", file=sys.stderr)
+        sys.exit(1)
+    if not has_passing(g1, harness="claude", sandbox_mode="sandbox-enabled"):
+        print("FAIL: M1a 01-sandbox-transports missing passing claude sandbox_mode 'sandbox-enabled'", file=sys.stderr)
+        sys.exit(1)
+    if not has_passing(g1, harness="agy", sandbox_mode="default"):
+        print("FAIL: M1a 01-sandbox-transports missing passing agy sandbox_mode 'default'", file=sys.stderr)
+        sys.exit(1)
+    if not has_passing(g1, harness="agy", sandbox_mode="sandbox"):
+        print("FAIL: M1a 01-sandbox-transports missing passing agy sandbox_mode 'sandbox'", file=sys.stderr)
+        sys.exit(1)
     if not has_strict_pass(g1, scenario="socket-dir-hygiene"):
         print("FAIL: M1a 01-sandbox-transports missing passing 'socket-dir-hygiene' check", file=sys.stderr)
         sys.exit(1)
+
+    qualified_transports = {
+        (r["harness"], r["route"], r["version"], r["sandbox_mode"], r["permission_mode"])
+        for r in g1
+        if r["status"] in {"pass", "fallback_verified"}
+    }
 
     g2 = by_group["02-delivery-routes"]
     for h in ("claude", "codex", "agy"):
         if not has_passing(g2, harness=h):
             print(f"FAIL: M1a 02-delivery-routes missing passing delivery verdict for harness '{h}'", file=sys.stderr)
             sys.exit(1)
-    # Hard Claude idle delivery stop rule (pass required even if fallback succeeds)
-    if not has_strict_pass(g2, harness="claude", scenario="idle-delivery-no-human-input"):
-        print("FAIL: M1a STOP RULE — no Claude route achieved status='pass' for scenario='idle-delivery-no-human-input'", file=sys.stderr)
+    # Hard Claude idle delivery stop rule: must be a real native push/idle-wake route, NEVER inbox-only/poll
+    claude_push_routes = {"raw-inbox-socket", "in-session-plugin"}
+    codex_push_routes = {"codex-queue-cli", "app-server-queue"}
+    agy_push_routes = {"agentapi-send-message"}
+    candidate_statuses = {"pass", "fallback_verified", "candidate_failed"}
+    for route in ("raw-inbox-socket", "in-session-plugin"):
+        if not has_status_in(
+            g2,
+            candidate_statuses,
+            harness="claude",
+            route=route,
+            scenario="idle-delivery-no-human-input",
+        ):
+            print(
+                f"FAIL: M1a 02-delivery-routes missing head-to-head claude candidate record for route '{route}' on scenario 'idle-delivery-no-human-input'",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    for route in ("app-server-queue", "codex-queue-cli"):
+        if not has_status_in(
+            g2,
+            candidate_statuses,
+            harness="codex",
+            route=route,
+            scenario="idle-delivery-no-human-input",
+        ):
+            print(
+                f"FAIL: M1a 02-delivery-routes missing head-to-head codex route record for route '{route}' on scenario 'idle-delivery-no-human-input'",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    if not any(
+        r["status"] == "pass"
+        and r["harness"] == "claude"
+        and r["scenario"] == "idle-delivery-no-human-input"
+        and r["route"] in claude_push_routes
+        for r in g2
+    ):
+        print(
+            "FAIL: M1a STOP RULE — no Claude push route (raw-inbox-socket | in-session-plugin) achieved status='pass' for scenario='idle-delivery-no-human-input'",
+            file=sys.stderr,
+        )
         sys.exit(1)
-    if not has_strict_pass(g2, harness="codex", scenario="idle-delivery-no-human-input"):
-        print("FAIL: M1a 02-delivery-routes missing status='pass' for codex 'idle-delivery-no-human-input'", file=sys.stderr)
+    if not any(
+        r["status"] == "pass"
+        and r["harness"] == "codex"
+        and r["scenario"] == "idle-delivery-no-human-input"
+        and r["route"] in codex_push_routes
+        for r in g2
+    ):
+        print(
+            "FAIL: M1a 02-delivery-routes missing status='pass' for codex push route (codex-queue-cli | app-server-queue) on 'idle-delivery-no-human-input'",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if not any(
+        r["status"] in {"pass", "fallback_verified"}
+        and r["harness"] == "agy"
+        and r["scenario"] == "idle-delivery-no-human-input"
+        and r["route"] in agy_push_routes
+        for r in g2
+    ):
+        print(
+            "FAIL: M1a 02-delivery-routes missing passing agy native delivery route (agentapi-send-message) on 'idle-delivery-no-human-input'",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if not any(
+        r["status"] in {"pass", "fallback_verified"}
+        and r["harness"] == "agy"
+        and r["route"] == "preinvocation-inject-steps"
+        for r in g2
+    ):
+        print(
+            "FAIL: M1a 02-delivery-routes missing passing agy route 'preinvocation-inject-steps'",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     g3 = by_group["03-operator-auth"]
     for h in ("claude", "codex", "agy"):
         if not has_passing(g3, harness=h, scenario="isolation-audit"):
             print(f"FAIL: M1a 03-operator-auth missing passing 'isolation-audit' for '{h}'", file=sys.stderr)
+            sys.exit(1)
+    for h, sm in (
+        ("claude", "default"),
+        ("claude", "sandbox-enabled"),
+        ("codex", "default"),
+        ("codex", "workspace-write"),
+        ("codex", "danger-full-access"),
+        ("agy", "default"),
+        ("agy", "sandbox"),
+    ):
+        if not has_passing(g3, harness=h, scenario="isolation-audit", sandbox_mode=sm):
+            print(
+                f"FAIL: M1a 03-operator-auth missing passing 'isolation-audit' for harness '{h}' sandbox_mode '{sm}'",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    for pm in ("default", "dangerously-skip-permissions"):
+        if not has_passing(
+            g3,
+            harness="agy",
+            scenario="isolation-audit",
+            sandbox_mode="sandbox",
+            permission_mode=pm,
+        ):
+            print(
+                f"FAIL: M1a 03-operator-auth missing passing 'isolation-audit' for harness 'agy' sandbox_mode 'sandbox' permission_mode '{pm}'",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    if not has_strict_pass(g3, scenario="env-stripped-agent-shell"):
+        print("FAIL: M1a 03-operator-auth missing passing 'env-stripped-agent-shell' check", file=sys.stderr)
+        sys.exit(1)
+    for h in ("claude", "codex"):
+        if not has_passing(g3, harness=h, scenario="human-input-signal"):
+            print(
+                f"FAIL: M1a 03-operator-auth missing passing 'human-input-signal' for '{h}'",
+                file=sys.stderr,
+            )
             sys.exit(1)
     if not has_strict_pass(g3, scenario="ppid-1-detached"):
         print("FAIL: M1a 03-operator-auth missing passing 'ppid-1-detached' rejection check", file=sys.stderr)
@@ -320,10 +480,63 @@ if milestone == "m1a":
             print(f"FAIL: M1a 03-operator-auth missing passing verdict for '{req_s}'", file=sys.stderr)
             sys.exit(1)
 
+    qualified_isolations = {
+        (r["harness"], r["version"], r["sandbox_mode"], r["permission_mode"])
+        for r in g3
+        if r["status"] in {"pass", "fallback_verified"} and r["scenario"] == "isolation-audit"
+    }
+
     g4 = by_group["04-session-auth"]
     for h in ("claude", "codex"):
-        if not has_strict_pass(g4, harness=h, scenario="joint-transport-sibling-auth"):
+        matching = [
+            r
+            for r in g4
+            if r["status"] == "pass"
+            and r["harness"] == h
+            and r["scenario"] == "joint-transport-sibling-auth"
+        ]
+        if not matching:
             print(f"FAIL: M1a 04-session-auth missing passing 'joint-transport-sibling-auth' for '{h}'", file=sys.stderr)
+            sys.exit(1)
+    for h, sm in (
+        ("claude", "sandbox-enabled"),
+        ("codex", "workspace-write"),
+        ("codex", "danger-full-access"),
+    ):
+        if not has_strict_pass(
+            g4,
+            harness=h,
+            sandbox_mode=sm,
+            scenario="joint-transport-sibling-auth",
+        ):
+            print(
+                f"FAIL: M1a 04-session-auth missing strict 'pass' 'joint-transport-sibling-auth' for harness '{h}' sandbox_mode '{sm}'",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+    for r in g4:
+        if r["status"] not in {"pass", "fallback_verified"} or r["scenario"] != "joint-transport-sibling-auth":
+            continue
+        t_key = (r["harness"], r["route"], r["version"], r["sandbox_mode"], r["permission_mode"])
+        i_key = (r["harness"], r["version"], r["sandbox_mode"], r["permission_mode"])
+        if t_key not in qualified_transports:
+            print(
+                f"FAIL: M1a 04-session-auth case '{r['case_id']}' "
+                f"(harness={r['harness']}, route={r['route']}, version={r['version']}, "
+                f"sandbox_mode={r['sandbox_mode']}, permission_mode={r['permission_mode']}) "
+                f"does not match any qualified transport in 01-sandbox-transports",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if i_key not in qualified_isolations:
+            print(
+                f"FAIL: M1a 04-session-auth case '{r['case_id']}' "
+                f"(harness={r['harness']}, route={r['route']}, version={r['version']}, "
+                f"sandbox_mode={r['sandbox_mode']}, permission_mode={r['permission_mode']}) "
+                f"does not match any qualified isolation-audit in 03-operator-auth",
+                file=sys.stderr,
+            )
             sys.exit(1)
 
 elif milestone == "m1b":
@@ -490,7 +703,7 @@ check_m1a() {
   for adr in 0005 0006 0007 0008; do
     require_accepted_adr "$adr"
   done
-  require_executable_probes "probes/m1a"
+  require_executable_probes "probes/m1a" 01-sandbox-transports.py 02-delivery-routes.py 03-operator-auth.py 04-session-auth.py
   validate_m1_verdicts "m1a" "docs/evidence/M1a"
   check_evidence_redacted
 }

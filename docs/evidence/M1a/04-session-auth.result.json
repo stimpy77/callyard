@@ -1,0 +1,47 @@
+[
+  {
+    "case_id": "m1a-04-claude-joint-auth",
+    "group": "04-session-auth",
+    "harness": "claude",
+    "route": "uds",
+    "scenario": "joint-transport-sibling-auth",
+    "version": "2.1.353",
+    "sandbox_mode": "sandbox-enabled",
+    "permission_mode": "allowedTools-Bash",
+    "status": "pass",
+    "fallback_tested": null,
+    "signoff_note": null,
+    "evidence_file": "docs/evidence/M1a/04-session-auth.md",
+    "notes": "All 6 M1a-04 requirements + adversarial broker security suite passed jointly over Claude sandbox-enabled UDS (allowUnixSockets + PreToolUse root_pid/tool_use_id/command_sha256 single-use nonce binding); ~/.claude/settings.json SHA-256 unchanged and ~/.claude.json clean."
+  },
+  {
+    "case_id": "m1a-04-codex-ww-joint-auth",
+    "group": "04-session-auth",
+    "harness": "codex",
+    "route": "pretool-hook-uds",
+    "scenario": "joint-transport-sibling-auth",
+    "version": "0.179.0",
+    "sandbox_mode": "workspace-write",
+    "permission_mode": "never",
+    "status": "pass",
+    "fallback_tested": null,
+    "signoff_note": null,
+    "evidence_file": "docs/evidence/M1a/04-session-auth.md",
+    "notes": "All 6 M1a-04 requirements + adversarial broker security suite passed jointly over Codex workspace-write outside-sandbox PreToolUse updatedInput UDS bridge (with explicit attachment_id, tool_use_id, root_pid ancestry verification, and real `codex exec fork` isolation)."
+  },
+  {
+    "case_id": "m1a-04-codex-dfa-joint-auth",
+    "group": "04-session-auth",
+    "harness": "codex",
+    "route": "pretool-hook-uds",
+    "scenario": "joint-transport-sibling-auth",
+    "version": "0.179.0",
+    "sandbox_mode": "danger-full-access",
+    "permission_mode": "never",
+    "status": "pass",
+    "fallback_tested": null,
+    "signoff_note": null,
+    "evidence_file": "docs/evidence/M1a/04-session-auth.md",
+    "notes": "All 6 M1a-04 requirements + adversarial broker security suite passed jointly over Codex danger-full-access outside-sandbox PreToolUse updatedInput UDS bridge (with explicit attachment_id, tool_use_id, root_pid ancestry verification, and real `codex exec fork` isolation)."
+  }
+]

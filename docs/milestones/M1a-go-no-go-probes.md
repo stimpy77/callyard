@@ -1,6 +1,6 @@
 # Milestone M1a — Go/No-Go Empirical Probes
 
-- **Status:** `NOT_STARTED`
+- **Status:** `AWAITING_REVIEW` (all 4 empirical go/no-go probe suites passed; 40 structured verdicts: 26 `pass`, 5 `fallback_verified`, 6 `candidate_failed`, 3 `known_limitation_signed_off`, 0 failures; `ADR-0005`..`ADR-0008` accepted)
 - **Spec Step:** Build Order Step 1a (split from M1 per `ADR-0002` & `ADR-0004`)
 - **Predecessor Tag:** `milestone/m0.3`
 - **Target Tag:** `milestone/m1a`
@@ -83,24 +83,40 @@ Qualify the **four make-or-break architectural assumptions** before writing daem
 - Production broker/store/CLI implementation (`M2a`/`M2b`)
 
 ## Task Checklist
-- [ ] `M1a-01`: Write & run executable sandbox-transport + socket-hygiene probes (`probes/m1a/`) → `docs/evidence/M1a/01-sandbox-transports.{md,result.json}` & `ACCEPTED` `ADR-0005`.
-- [ ] `M1a-02`: Write & run Claude (raw socket vs. plugin API), Codex (`queue` vs. app-server), and `agy` delivery + idle-wake + inert command-text probes → `docs/evidence/M1a/02-delivery-routes.{md,result.json}` & `ACCEPTED` `ADR-0006`.
-- [ ] `M1a-03`: Write & run per-mode isolation audit + operator-authority probes (`ppid 1`, `launchctl`, `tmux`/`cmux` send, human-input signals, `!callyard` distinguishability, `!callyard brb` blocking) → `docs/evidence/M1a/03-operator-auth.{md,result.json}` & `ACCEPTED` `ADR-0007`.
-- [ ] `M1a-04`: Write & run joint 2-sibling-root speaking-session auth probe on the exact selected transport for `claude` and `codex` (including outside approval of 1 root, stale reconnect refusal, fork isolation, and client broker verification) → `docs/evidence/M1a/04-session-auth.{md,result.json}` & `ACCEPTED` `ADR-0008`.
-- [ ] `M1a-05`: Redact evidence (zero raw `/Users/<user>/` paths), update `docs/RESEARCH_NOTES.md`, `docs/adr/README.md`, and `docs/STATUS.md`, pass `./scripts/verify-milestone.sh m1a`, commit, tag `milestone/m1a`, and pause for operator go/no-go sign-off.
+- [x] `M1a-01`: Write & run executable sandbox-transport + socket-hygiene probes (`probes/m1a/01-sandbox-transports.py`) → `docs/evidence/M1a/01-sandbox-transports.{md,result.json}` (14 cases: 6 `pass`, 3 `fallback_verified`, 5 `candidate_failed`, 0 failures) & `ACCEPTED` `ADR-0005`.
+- [x] `M1a-02`: Write & run Claude (`in-session-plugin` vs. `raw-inbox-socket`), Codex (`app-server-queue` vs. `codex-queue-cli`), and `agy` (`agentapi-send-message` + `PreInvocation`) delivery + idle-wake + compaction + two-window + inert command-text probes (`probes/m1a/02-delivery-routes.py`) → `docs/evidence/M1a/02-delivery-routes.{md,result.json}` (6 cases: 5 `pass`, 1 `candidate_failed`, 0 failures) & `ACCEPTED` `ADR-0006`.
+- [x] `M1a-03`: Write & run per-mode isolation audit (including `agy --sandbox --dangerously-skip-permissions` + `~/.gemini/config`) + operator-authority probes (non-TTY & PTY-in-agent env-stripped shells, `ppid 1`, `launchctl`, `tmux -L`/`cmux` read-only `--help`, full-JSON Codex `UserPromptSubmit` + outside `tmux -L` OOB fallback, `!callyard` distinguishability, `!callyard brb` blocking) (`probes/m1a/03-operator-auth.py`) → `docs/evidence/M1a/03-operator-auth.{md,result.json}` (17 cases: 12 `pass`, 2 `fallback_verified`, 3 `known_limitation_signed_off`, 0 failures) & `ACCEPTED` `ADR-0007`.
+- [x] `M1a-04`: Write & run joint 2-sibling-root speaking-session auth probe on the exact selected `(harness, route, version, sandbox_mode, permission_mode)` for `claude` and `codex` (isolated `tmux -L` outside-terminal operator approval verified server-side, kernel `LOCAL_PEERCRED`/`LOCAL_PEERPID` exact-binary ancestry enforcement rejecting relative paths & impostors, authenticated reconnect slots bound to `(harness, expected_reconnect_pid)`, canonical `command_sha256`/TTL nonces, live nonce replay & body tamper rejection, real two-process stale reconnect refusal, real `--fork-session` / `codex exec fork` isolation, client broker endpoint verification, and 16/16 adversarial broker security suite) (`probes/m1a/04-session-auth.py`) → `docs/evidence/M1a/04-session-auth.{md,result.json}` (3 cases: 3 `pass`, 0 failures) & `ACCEPTED` `ADR-0008`.
+- [x] `M1a-05`: Harden `scripts/verify-milestone.sh` (strict `all()` cross-group `(harness, route, version, sandbox_mode, permission_mode)` alignment, all 4 probe scripts required, non-symlink `.result.json` & exact per-group `evidence_file`, head-to-head Claude/Codex `idle-delivery-no-human-input` routes, native `agy` delivery, `claude`/`agy` `default` + sandboxed transport & isolation audits, `env-stripped-agent-shell`, `human-input-signal`, all 3 required `04-session-auth` tuples) & macOS `/bin/bash` 3.2 `scripts/test-verifier.sh` (37/37 adversarial mutations + real `require_executed_tests`), add `docs/PROBE_PLAYBOOK.md`, redact & verify evidence, update docs/ADRs, and pass `./scripts/verify-milestone.sh m1a` + `/bin/bash ./scripts/test-verifier.sh`.
+- [x] `M1a-06`: Obtain independent cross-vendor `APPROVE` (`gpt-6.3-astra` `xhigh`, Round 16: 0 High / 0 Medium / 0 Low), commit cleanly on `main`, create annotated tag `milestone/m1a`, push to private `origin`, and pause for operator go/no-go sign-off.
 
 ## Hard Exit Gate
 ```sh
 ./scripts/verify-milestone.sh m1a
+/bin/bash ./scripts/test-verifier.sh
 ```
-Must pass `m0.3` + executable scripts in `probes/m1a/` + `ACCEPTED` `ADR-0005`..`ADR-0008` + complete required case coverage in all 4 `.result.json` files (zero `fail`/`blocked`, zero orphan verdict files, valid `M1a`-scoped evidence, and Claude idle delivery passing).
+Must pass `m0.3` + executable scripts in `probes/m1a/` + `ACCEPTED` `ADR-0005`..`ADR-0008` + complete required case coverage in all 4 `.result.json` files (zero `fail`/`blocked`, zero orphan verdict files, valid `M1a`-scoped evidence, cross-group transport/isolation/session-auth alignment, and Claude/Codex push-route idle delivery passing).
 
 ## Review Packet
-*(Populated upon completion before tagging `milestone/m1a`.)*
 
-- **Review Command:** `git diff milestone/m0.3..milestone/m1a`
-- **Commit Range:** *(pending)*
-- **Verification Evidence:** *(pending)*
-- **ADRs Created:** `ADR-0005`..`ADR-0008`
-- **Go/No-Go Verdict & Fallbacks:** *(pending)*
-- **Operator Sign-Off:** `PENDING`
+- **Review Command:** `git diff milestone/m0.3..milestone/m1a` · `git show --stat milestone/m1a`
+- **Commit Range:** `milestone/m0.3..milestone/m1a`
+- **Executable Probe Scripts:**
+  - [`probes/m1a/01-sandbox-transports.py`](../../probes/m1a/01-sandbox-transports.py)
+  - [`probes/m1a/02-delivery-routes.py`](../../probes/m1a/02-delivery-routes.py)
+  - [`probes/m1a/03-operator-auth.py`](../../probes/m1a/03-operator-auth.py)
+  - [`probes/m1a/04-session-auth.py`](../../probes/m1a/04-session-auth.py)
+- **Verification Evidence (all redacted, zero raw home paths — 40 structured verdicts: 26 `pass`, 5 `fallback_verified`, 6 `candidate_failed`, 3 `known_limitation_signed_off`, 0 `fail`, 0 `blocked`):**
+  - [`docs/evidence/M1a/01-sandbox-transports.md`](../evidence/M1a/01-sandbox-transports.md) & [`.result.json`](../evidence/M1a/01-sandbox-transports.result.json) (14 cases: 6 `pass`, 3 `fallback_verified`, 5 `candidate_failed`)
+  - [`docs/evidence/M1a/02-delivery-routes.md`](../evidence/M1a/02-delivery-routes.md) & [`.result.json`](../evidence/M1a/02-delivery-routes.result.json) (6 cases: 5 `pass`, 1 `candidate_failed`)
+  - [`docs/evidence/M1a/03-operator-auth.md`](../evidence/M1a/03-operator-auth.md) & [`.result.json`](../evidence/M1a/03-operator-auth.result.json) (17 cases: 12 `pass`, 2 `fallback_verified`, 3 `known_limitation_signed_off`)
+  - [`docs/evidence/M1a/04-session-auth.md`](../evidence/M1a/04-session-auth.md) & [`.result.json`](../evidence/M1a/04-session-auth.result.json) (3 cases: 3 `pass` + 16/16 adversarial broker security suite)
+  - [`docs/evidence/M1a/verify-m1a.log`](../evidence/M1a/verify-m1a.log)
+- **ADRs Created & Accepted:**
+  - [`ADR-0005`](../adr/0005-sandbox-ipc-transports.md) — Sandbox-Compatible IPC Transports & Socket Directory Hygiene
+  - [`ADR-0006`](../adr/0006-delivery-routes-and-ack-semantics.md) — Live Delivery Routes, Idle Restoration & Acknowledgement Semantics
+  - [`ADR-0007`](../adr/0007-operator-authority-and-isolation.md) — Hybrid Operator Authority, `!callyard` Distinguishability & Per-Mode Isolation Audit
+  - [`ADR-0008`](../adr/0008-speaking-session-auth.md) — Speaking-Session Caller↔Attachment Authentication Binding
+- **Playbook Added:** [`docs/PROBE_PLAYBOOK.md`](../PROBE_PLAYBOOK.md) (re-qualification cadence + 5-step new-harness onboarding checklist)
+- **Go/No-Go Verdict & Fallbacks:** **GO.** All three `M1a` harnesses (`claude 2.1.353`, `codex 0.179.0`, `agy 1.6.1`) achieved live idle wake with `0` human input; Claude `in-session-plugin` selected over `raw-inbox-socket` (requires local HTTP-over-UDS endpoint alongside JSON-RPC UDS in `M2a`); Codex & `agy` sandboxed IPC solved via outside-sandbox `PreToolUse` (`updatedInput`/`overwrite`) UDS relay (zero `network_access=true`); Claude `!callyard` replaced by `/callyard` (`origin.kind == "composer"`) in `standard` mode; Codex `clientUserMessageId` confirmed non-deduplicating (broker-side idempotency required).
+- **Operator Sign-Off:** `AWAITING_REVIEW`

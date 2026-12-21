@@ -4,11 +4,11 @@
 
 ## Resume Pointer
 
-- **Active Milestone:** `M0.3` — `AWAITING_REVIEW` (M0.2 Codex & Claude review hardening; pause gate per `ADR-0002`)
-- **Last Completed Tag:** `milestone/m0.3`
+- **Active Milestone:** `M1a` — `AWAITING_REVIEW` (Go/No-Go Empirical Probes passed — **GO**; 40 verdicts: 26 `pass`, 5 `fallback_verified`, 6 `candidate_failed`, 3 `known_limitation_signed_off`, 0 `fail`/`blocked`; pause gate per `ADR-0002`)
+- **Milestone Tag:** `milestone/m1a` (target tag for this review packet; prior approved tag `milestone/m0.3`)
 - **Branch:** `main`
-- **Next Concrete Action:** Operator reviews `M0.3` (`git diff milestone/m0.2..milestone/m0.3`, [`docs/adr/0004-broker-contracts-threat-model-and-brb-semantics.md`](adr/0004-broker-contracts-threat-model-and-brb-semantics.md), and `./scripts/test-verifier.sh`). Once approved, update `M0` status to `APPROVED` and begin **`M1a`** (`docs/milestones/M1a-go-no-go-probes.md`).
-- **Open Blockers:** Awaiting operator sign-off on `M0.3` before starting `M1a`.
+- **Next Concrete Action:** Operator reviews `M1a` (`git diff milestone/m0.3..milestone/m1a`, `ADR-0005`..`ADR-0008`, `docs/PROBE_PLAYBOOK.md`, and `./scripts/verify-milestone.sh m1a && /bin/bash ./scripts/test-verifier.sh`). Once approved, update `M1a` status to `APPROVED` and begin **`M1b`** (`docs/milestones/M1b-remaining-probes.md`).
+- **Open Blockers:** Awaiting operator sign-off on `M1a` before starting `M1b`.
 
 ## Open Operator Items
 
@@ -19,8 +19,8 @@
 
 | ID | Spec Step | Title | Status | Tag | Commit Range | Dossier |
 |---|---|---|---|---|---|---|
-| `M0` / `M0.3` | Prep | Repo Foundation, Continuity, Revised Plan, Hardened Verifier & Cargo Skeleton | `AWAITING_REVIEW` | `milestone/m0.3` | root..`milestone/m0.3` | [M0-foundation.md](milestones/M0-foundation.md) |
-| `M1a` | Step 1a | Go/No-Go Empirical Probes (Joint Transport+Identity, Delivery, Authority, `!callyard`) | `NOT_STARTED` | — | — | [M1a-go-no-go-probes.md](milestones/M1a-go-no-go-probes.md) |
+| `M0` / `M0.3` | Prep | Repo Foundation, Continuity, Revised Plan, Hardened Verifier & Cargo Skeleton | `APPROVED` | `milestone/m0.3` | root..`milestone/m0.3` | [M0-foundation.md](milestones/M0-foundation.md) |
+| `M1a` | Step 1a | Go/No-Go Empirical Probes (Joint Transport+Identity, Delivery, Authority, `!callyard`) | `AWAITING_REVIEW` | `milestone/m1a` | `milestone/m0.3`..`milestone/m1a` | [M1a-go-no-go-probes.md](milestones/M1a-go-no-go-probes.md) |
 | `M1b` | Step 1b | Remaining Probes (Subagents, Hooks, Guidance Order, `/clear`, Focus & TS Smoke) | `NOT_STARTED` | — | — | [M1b-remaining-probes.md](milestones/M1b-remaining-probes.md) |
 | `M2a` | Step 2a | Minimal Core, Fake-Adapter Crash Suite, Retention Sweep, `confirm`, Dev Installer & Claude↔Codex | `NOT_STARTED` | — | — | [M2a-minimal-claude-codex.md](milestones/M2a-minimal-claude-codex.md) |
 | `M2b` | Step 2b | Full Core, Fan-Out, Join Events, Pause, Reclaim & Minimal Notifier | `NOT_STARTED` | — | — | [M2b-full-core-events-notifier.md](milestones/M2b-full-core-events-notifier.md) |
@@ -38,6 +38,10 @@
 | [ADR-0002](adr/0002-milestone-continuity-workflow.md) | Harness-Agnostic Continuity & Per-Milestone Git Review Workflow | `ACCEPTED` |
 | [ADR-0003](adr/0003-bare-short-ids-in-commands.md) | Bare Short IDs in CLI Commands (Supersedes SPEC `#` Command Syntax) | `ACCEPTED` |
 | [ADR-0004](adr/0004-broker-contracts-threat-model-and-brb-semantics.md) | Broker Contracts, Hybrid Operator Threat Model, Bounded YOLO & `brb` Semantics | `ACCEPTED` |
+| [ADR-0005](adr/0005-sandbox-ipc-transports.md) | Sandbox-Compatible IPC Transports & Socket Directory Hygiene | `ACCEPTED` |
+| [ADR-0006](adr/0006-delivery-routes-and-ack-semantics.md) | Live Delivery Routes, Idle Restoration & Acknowledgement Semantics | `ACCEPTED` |
+| [ADR-0007](adr/0007-operator-authority-and-isolation.md) | Hybrid Operator Authority, `!callyard` Distinguishability & Per-Mode Isolation Audit | `ACCEPTED` |
+| [ADR-0008](adr/0008-speaking-session-auth.md) | Speaking-Session Caller↔Attachment Authentication Binding | `ACCEPTED` |
 
 ## Archived Pre-M1 Reviews
 

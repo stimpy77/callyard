@@ -1,0 +1,69 @@
+# M1a Verification Log (2026-12-21T00:00:17Z)
+
+## ./scripts/verify-milestone.sh m1a
+==> Callyard verification gate for milestone: m1a
+==> [M0] Continuity files, ADRs, SPEC SHA-256 & split milestone dossiers
+==> [M0] Evidence path-redaction check
+==> [M0] cargo fmt --check
+==> [M0] cargo clippy --workspace --all-targets -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.06s
+==> [M0] cargo test --workspace (executed, 0 ignored)
+==> [M0] Embedded --doc smoke check & closed-pipe safety
+==> [M1a] Go/no-go empirical probes, strict JSON matrix & ACCEPTED ADRs 0005..0008
+==> m1a gate checks passed.
+
+## /bin/bash ./scripts/test-verifier.sh
+==> [1/3] Empty/uncompleted future gates must fail closed (isolated)
+PASS: isolated fail [check_m1a on empty repo]: FAIL: missing non-empty ADR 0005
+PASS: isolated fail [check_m1b]: FAIL: missing non-empty ADR 0009
+PASS: isolated fail [check_m2a]: FAIL: missing compiled Rust module (.rs or /mod.rs) for: Claude harness adapter
+PASS: isolated fail [check_m2b]: FAIL: missing or empty required file: adapters/swift-notifier/Package.swift
+PASS: isolated fail [check_m3]: FAIL: missing compiled Rust module (.rs or /mod.rs) for: cmux2 host adapter
+PASS: isolated fail [check_m4]: FAIL: missing or empty required file: adapters/swift-notifier/Package.swift
+PASS: isolated fail [check_m5]: FAIL: missing or empty required file: adapters/agy-plugin/hooks.json
+PASS: isolated fail [check_m6]: FAIL: executed test check failed for callyard-telemetry::m6_telemetry_redact_
+PASS: isolated fail [check_m7a]: FAIL: executed test check failed for callyard-daemon::m7a_linux_
+PASS: isolated fail [check_m7b]: FAIL: executed test check failed for callyard-bridge::m7b_lan_
+PASS: isolated fail [check_m7c]: FAIL: executed test check failed for callyard-daemon::m7c_windows_
+PASS: isolated fail [check_m7d]: FAIL: executed test check failed for callyard-bridge::m7d_a2a_
+==> [2/3] Building complete synthetic M1a + M1b passing fixture in disposable temp dir
+PASS: complete synthetic M1a+M1b fixture PASSED
+==> [3/3] Adversarial mutation tests (every single mutation MUST turn verifier RED)
+PASS: mutation rejected [missing-harness-agy]: FAIL: M1a 02-delivery-routes missing passing delivery verdict for harness 'agy'
+PASS: mutation rejected [claude-idle-stop-rule]: FAIL: M1a STOP RULE — no Claude push route (raw-inbox-socket | in-session-plugin) achieved status='pass' for scenario='idle-delivery-no-human-input'
+PASS: mutation rejected [duplicate-case-id]: FAIL: duplicate case_id 'm1a-04-claude' in docs/evidence/M1a/04-session-auth.result.json
+PASS: mutation rejected [swapped-group]: FAIL: docs/evidence/M1a/04-session-auth.result.json[0] group '01-sandbox-transports' does not match expected '04-session-auth'
+PASS: mutation rejected [empty-version]: FAIL: docs/evidence/M1a/04-session-auth.result.json[0] requires non-empty string field 'version'
+PASS: mutation rejected [null-fallback-tested]: FAIL: m1a-01-codex-def has status 'fallback_verified' without non-empty 'fallback_tested'
+PASS: mutation rejected [unrelated-evidence-cargo-toml]: FAIL: m1a-04-claude evidence_file 'Cargo.toml' must be a .md/.log file inside docs/evidence/M1a
+PASS: mutation rejected [orphan-result-json]: FAIL: orphan verdict file not in expected m1a group list: docs/evidence/M1a/extra.result.json
+PASS: mutation rejected [proposed-adr-placeholder]: FAIL: ADR docs/adr/0005-synthetic.md must declare '- **Status:** `ACCEPTED`'
+PASS: mutation rejected [non-executable-probe]: FAIL: missing, empty, or non-executable required probe script: probes/m1a/01-sandbox-transports.py
+PASS: mutation rejected [unredacted-home-path]: FAIL: raw personal home directory path found in docs/evidence/ (redact to <repo> or <home>)
+PASS: mutation rejected [placeholder-txt-adapter]: FAIL: missing compiled Rust module (.rs or /mod.rs) for: claude
+PASS: mutation rejected [live-test-failed-json]: FAIL: live case 'live-1' in docs/evidence/M2a/live-results.json has status 'fail' (expected 'pass')
+PASS: mutation rejected [self-referential-live-json]: FAIL: live case 'live-1' evidence_file 'docs/evidence/M2a/live-results.json' must be a .md/.log file inside docs/evidence/M2a
+PASS: mutation rejected [mismatched-session-auth-route]: FAIL: M1a 04-session-auth case 'm1a-04-claude' (harness=claude, route=different-transport, version=1.0.0, sandbox_mode=sandbox-enabled, permission_mode=allowedTools-Bash) does not match any qualified transport in 01-sandbox-transports
+PASS: mutation rejected [mismatched-session-auth-version-sandbox]: FAIL: M1a 04-session-auth missing strict 'pass' 'joint-transport-sibling-auth' for harness 'codex' sandbox_mode 'workspace-write'
+PASS: mutation rejected [claude-inbox-only-idle-bypass]: FAIL: M1a STOP RULE — no Claude push route (raw-inbox-socket | in-session-plugin) achieved status='pass' for scenario='idle-delivery-no-human-input'
+PASS: mutation rejected [ignored-test-rejected]: FAIL: fake-ignored had 1 ignored tests (ignored tests are forbidden in milestone gates)
+PASS: mutation rejected [missing-one-m1a-probe-script]: FAIL: missing, empty, or non-executable required probe script: probes/m1a/04-session-auth.py
+PASS: mutation rejected [redirect-evidence-to-verify-log]: FAIL: m1a-01-claude-def evidence_file 'docs/evidence/M1a/verify-m1a.log' must match group evidence 'docs/evidence/M1a/01-sandbox-transports.md'
+PASS: mutation rejected [agy-inbox-only-delivery]: FAIL: M1a 02-delivery-routes missing passing agy native delivery route (agentapi-send-message) on 'idle-delivery-no-human-input'
+PASS: mutation rejected [missing-env-stripped-shell]: FAIL: M1a 03-operator-auth missing passing 'env-stripped-agent-shell' check
+PASS: mutation rejected [missing-codex-human-input-signal]: FAIL: M1a 03-operator-auth missing passing 'human-input-signal' for 'codex'
+PASS: mutation rejected [partial-codex-04-route-mismatch]: FAIL: M1a 04-session-auth case 'm1a-04-codex-ww' (harness=codex, route=unqualified-route, version=1.0.0, sandbox_mode=workspace-write, permission_mode=never) does not match any qualified transport in 01-sandbox-transports
+PASS: mutation rejected [partial-codex-04-isolation-missing]: FAIL: M1a 03-operator-auth missing passing 'isolation-audit' for harness 'codex' sandbox_mode 'workspace-write'
+PASS: mutation rejected [permission-mode-mismatch-03-vs-04]: FAIL: M1a 04-session-auth case 'm1a-04-claude' (harness=claude, route=uds, version=1.0.0, sandbox_mode=sandbox-enabled, permission_mode=allowedTools-Bash) does not match any qualified isolation-audit in 03-operator-auth
+PASS: mutation rejected [missing-codex-ww-session-auth]: FAIL: M1a 04-session-auth missing strict 'pass' 'joint-transport-sibling-auth' for harness 'codex' sandbox_mode 'workspace-write'
+PASS: mutation rejected [missing-agy-sandbox-transport]: FAIL: M1a 01-sandbox-transports missing passing agy sandbox_mode 'sandbox'
+PASS: mutation rejected [missing-agy-skip-perms-isolation]: FAIL: M1a 03-operator-auth missing passing 'isolation-audit' for harness 'agy' sandbox_mode 'sandbox' permission_mode 'dangerously-skip-permissions'
+PASS: mutation rejected [missing-claude-raw-candidate]: FAIL: M1a 02-delivery-routes missing head-to-head claude candidate record for route 'raw-inbox-socket' on scenario 'idle-delivery-no-human-input'
+PASS: mutation rejected [missing-codex-cli-route]: FAIL: M1a 02-delivery-routes missing head-to-head codex route record for route 'codex-queue-cli' on scenario 'idle-delivery-no-human-input'
+PASS: mutation rejected [symlinked-group-evidence]: FAIL: m1a-01-claude-def symlinked evidence_file is forbidden ('docs/evidence/M1a/01-sandbox-transports.md' / 'docs/evidence/M1a/01-sandbox-transports.md')
+PASS: mutation rejected [symlinked-verdict-json]: FAIL: symlinked verdict file is forbidden: docs/evidence/M1a/04-session-auth.result.json
+PASS: mutation rejected [missing-claude-default-transport]: FAIL: M1a 01-sandbox-transports missing passing claude sandbox_mode 'default'
+PASS: mutation rejected [missing-agy-default-isolation]: FAIL: M1a 03-operator-auth missing passing 'isolation-audit' for harness 'agy' sandbox_mode 'default'
+PASS: mutation rejected [claude-raw-wrong-scenario]: FAIL: M1a 02-delivery-routes missing head-to-head claude candidate record for route 'raw-inbox-socket' on scenario 'idle-delivery-no-human-input'
+PASS: mutation rejected [codex-cli-wrong-scenario]: FAIL: M1a 02-delivery-routes missing head-to-head codex route record for route 'codex-queue-cli' on scenario 'idle-delivery-no-human-input'
+==> All verifier regression tests PASSED!

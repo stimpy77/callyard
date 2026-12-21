@@ -1,6 +1,6 @@
 # Milestone M0 — Repo Foundation, Continuity System & Rust Workspace Skeleton
 
-- **Status:** `AWAITING_REVIEW` (`M0.3` hardening integrating Codex & Claude `M0.2` reviews)
+- **Status:** `APPROVED` (`M0.3` signed off by operator along with bounded local `yolo` split in `ADR-0004`)
 - **Spec Step:** Preparation (before Step 1a)
 - **Predecessor Tags:** `milestone/m0`, `milestone/m0.1`, `milestone/m0.2`
 - **Target Tag:** `milestone/m0.3`
@@ -55,4 +55,4 @@ Must pass with exit code 0, 0 warnings, 0 ignored tests, intact `docs/SPEC.md` S
 - **ADRs Locked:** `ADR-0001`, `ADR-0002`, `ADR-0003`, `ADR-0004`, plus [`docs/adr/README.md`](../adr/README.md)
 - **Open Operator Items:**
   - Employment-terms check for a personal successor to `session-link` (`docs/STATUS.md` & `ADR-0001`).
-- **Operator Sign-Off:** `AWAITING_REVIEW`
+- **Operator Sign-Off:** `APPROVED` (2026-12-19)
