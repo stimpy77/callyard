@@ -1,0 +1,44 @@
+==> Callyard verification gate for milestone: m2a
+==> [M0] Continuity files, ADRs, SPEC SHA-256 & split milestone dossiers
+==> [M0] Evidence path-redaction check
+==> [M0] cargo fmt --check
+==> [M0] cargo clippy --workspace --all-targets -- -D warnings
+==> [M0] cargo test --workspace (executed, 0 ignored)
+==> [M0] Embedded --doc smoke check & closed-pipe safety
+==> [M1a] Go/no-go empirical probes, strict JSON matrix & ACCEPTED ADRs 0005..0008
+==> [M1b] Remaining empirical probes, TS smoke tests & ACCEPTED ADRs 0009..0011
+==> [M2a] Minimal core, executed fake-adapter tests, compiled Claude/Codex adapters & live verdicts
+==> m2a gate checks passed.
+
+==> [Summary] cargo test --workspace (per-crate counts)
+     Running unittests src/lib.rs (target/debug/build/callyard-bridge/b9f3e92f628df25c/out/callyard_bridge-b9f3e92f628df25c)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/main.rs (target/debug/build/callyard-cli/ca6b5750562f6f03/out/callyard-ca6b5750562f6f03)
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.58s
+     Running unittests src/lib.rs (target/debug/build/callyard-daemon/31c2aa2673067d31/out/callyard_daemon-31c2aa2673067d31)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/m2a_failures.rs (target/debug/build/callyard-daemon/23168d8a2c9e57d5/out/m2a_failures-23168d8a2c9e57d5)
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.56s
+     Running unittests src/lib.rs (target/debug/build/callyard-harnesses/bf826efb6cfe0d81/out/callyard_harnesses-bf826efb6cfe0d81)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+     Running unittests src/lib.rs (target/debug/build/callyard-hosts/ca257ef02af0cb9e/out/callyard_hosts-ca257ef02af0cb9e)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/lib.rs (target/debug/build/callyard-notify/39bedfadc8467d70/out/callyard_notify-39bedfadc8467d70)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/lib.rs (target/debug/build/callyard-protocol/648d6516768609a3/out/callyard_protocol-648d6516768609a3)
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running unittests src/lib.rs (target/debug/build/callyard-store/433b38f94b0c2204/out/callyard_store-433b38f94b0c2204)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+     Running unittests src/lib.rs (target/debug/build/callyard-telemetry/93804068000b35e4/out/callyard_telemetry-93804068000b35e4)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/lib.rs (target/debug/build/callyard-watch/4aabe40a3d5b7bd5/out/callyard_watch-4aabe40a3d5b7bd5)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

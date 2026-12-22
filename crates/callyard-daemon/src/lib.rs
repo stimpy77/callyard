@@ -1,10 +1,42 @@
-//! Per-user Callyard broker daemon.
+//! Per-user Callyard broker daemon (`M2a` core, extended in `M2b`/`M3`/`M4`/`M6`).
 //!
-//! Owns the Unix domain socket server, Operator Authority Gate, registry, mailbox,
-//! crash-safe commit-before-I/O delivery worker, `brb` orchestrator, and event stream.
-//! Implemented in Milestone M2a/M2b (extended in M3, M4, M6).
+//! Owns the Unix domain socket servers (`broker.sock` JSON-RPC, `hook.sock` outside-sandbox
+//! hook channel, and `plugin.sock` HTTP-over-UDS), speaking-session authentication, hybrid
+//! operator authority gate + bounded `yolo`, crash-safe commit-before-I/O 1:1 delivery workers,
+//! dispatch barrier, and retention sweep.
+
+pub mod auth;
+pub mod broker;
+pub mod plugin_http;
+pub mod server;
+pub mod sys;
+pub mod worker;
 
 use callyard_protocol::PROTOCOL_VERSION;
+
+pub use auth::{
+    ActionClass, AuthDecision, GuardrailState, OperatorSurface, Principal, authorize_control_action,
+};
+pub use broker::{Broker, BrokerConfig, Clock, SocketChannel, SystemClock};
+pub use plugin_http::{DEFAULT_PLUGIN_ACK_TIMEOUT, PluginHub};
+pub use server::{
+    BROKER_SOCK_NAME, DB_FILE_NAME, DaemonServer, HOOK_SOCK_NAME, LOCK_FILE_NAME, PLUGIN_SOCK_NAME,
+    ServerConfig,
+};
+pub use sys::{
+    DirIdentity, MAX_SOCKET_PATH_BYTES, OperatorProbe, OperatorTerminalVerdict, OsOperatorProbe,
+    PeerCreds, acquire_daemon_lock, classify_agent_process_path_and_args, current_euid,
+    current_ppid, default_runtime_dir, default_state_dir, ensure_socket_dir,
+    env_key_is_agent_marker, find_harness_ancestor_pid, is_pid_alive, is_pid_ancestor_of,
+    is_pid_self_callyard_binary, now_epoch_secs, peer_credentials, prepare_socket_path,
+    process_cmdline, process_executable_path, process_parent_pid, restrict_socket_permissions,
+    verify_client_endpoint, verify_dir_identity, verify_harness_executable_path,
+    verify_pid_harness_executable,
+};
+pub use worker::{
+    BarrierPermit, DeliveryWorker, DispatchBarrier, NoopWorkerHooks, StepOutcome, WorkerStepHooks,
+    build_dispatch,
+};
 
 /// Returns the wire protocol version served by this daemon build.
 pub const fn served_protocol_version() -> u16 {

@@ -1,0 +1,1436 @@
+//! Minimal audited OS primitives: UDS peer credentials (`LOCAL_PEERCRED`/`LOCAL_PEERPID`),
+//! strict socket-directory hygiene (`0700`, `O_NOFOLLOW`, `lstat`/`fstat` dev/ino verification),
+//! `flock` single-instance locking, and fail-closed positive operator-terminal verification
+//! (`ADR-0005`, `ADR-0007`, `ADR-0008`).
+
+use std::env;
+use std::ffi::CString;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Hard path ceiling for Callyard Unix domain sockets on POSIX/macOS (`ADR-0005`, headroom
+/// under macOS's 104-byte `sun_path` limit).
+pub const MAX_SOCKET_PATH_BYTES: usize = 80;
+
+/// Environment variables injected by supported coding-agent harnesses (`ADR-0007`).
+const AGENT_ENV_KEYS: &[&str] = &[
+    "CLAUDECODE",
+    "AI_AGENT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "CODEX_SANDBOX",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "PI_SESSION_ID",
+    "OMP_BASH_SESSION",
+    "OPENCODE",
+    "OPENCODE_SESSION_ID",
+];
+
+/// Interactive terminal host process basenames accepted as positive operator-terminal ancestry
+/// (matches `M1a-03` `INTERACTIVE_TERMINAL_HOSTS` plus supported macOS/POSIX terminal hosts
+/// including `rex` — `ADR-0004`, `ADR-0007`, `H-E`).
+const INTERACTIVE_TERMINAL_HOSTS: &[&str] = &[
+    "tmux",
+    "login",
+    "sshd",
+    "sshd-session",
+    "terminal",
+    "iterm2",
+    "ghostty",
+    "cmux",
+    "cmux-holder",
+    "rex",
+    "wezterm",
+    "wezterm-gui",
+    "alacritty",
+    "kitty",
+    "warp",
+    "rio",
+    "zellij",
+    "screen",
+    "mosh-server",
+];
+
+/// Returns `true` if `comm_or_exe` identifies a verified interactive terminal host (`ADR-0007`, `H-E`).
+pub fn is_interactive_terminal_host(comm_or_exe: &str) -> bool {
+    let base = binary_basename(comm_or_exe);
+    INTERACTIVE_TERMINAL_HOSTS.contains(&base.as_str())
+        || base.starts_with("tmux:")
+        || base.starts_with("cmux-")
+}
+
+/// Single node in a process ancestry chain inspected by [`evaluate_ancestry_chain`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AncestryNode {
+    pub pid: u32,
+    pub ppid: u32,
+    pub exe_path: Option<PathBuf>,
+    pub comm: String,
+    pub args: Option<String>,
+}
+
+/// Exact executable basenames recognized as coding-agent harness ancestors (`ADR-0007`).
+const AGENT_ANCESTOR_NAMES: &[&str] = &[
+    "claude",
+    "codex",
+    "agy",
+    "pi",
+    "omp",
+    "opencode",
+    "antigravity",
+];
+
+/// Environment variable prefixes injected by supported coding-agent harnesses (`ADR-0007`, `H-E`).
+const AGENT_ENV_PREFIXES: &[&str] = &[
+    "CLAUDE_",
+    "CLAUDECODE",
+    "CODEX_",
+    "ANTIGRAVITY_",
+    "PI_",
+    "OMP_",
+    "OPENCODE",
+];
+
+/// JS/TS runtime wrapper basenames whose command line must be inspected for agent entrypoints (`H-E`).
+const SCRIPT_RUNTIME_NAMES: &[&str] = &["node", "bun", "deno", "npx", "tsx"];
+
+/// Command-line tokens identifying coding-agent scripts launched under a JS/TS runtime (`H-E`).
+const AGENT_WRAPPER_MARKERS: &[&str] = &[
+    "@anthropic-ai/claude",
+    "claude-code",
+    "/claude",
+    "@openai/codex",
+    "/codex",
+    "antigravity",
+    "/agy",
+    "pi-coding-agent",
+    "@mariozechner/pi",
+    "@oh-my-pi",
+    "/omp",
+    "opencode",
+];
+
+/// Returns `true` if `key` is a known coding-agent environment variable or prefix (`ADR-0007`, `H-E`).
+pub fn env_key_is_agent_marker(key: &str) -> bool {
+    AGENT_ENV_KEYS.contains(&key) || AGENT_ENV_PREFIXES.iter().any(|p| key.starts_with(p))
+}
+
+/// Reads the command line (`ps -o args=`) for `pid` (used for wrapper inspection & sandbox derivation).
+pub fn process_cmdline(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let out = Command::new("/bin/ps")
+        .args(["-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+/// Kernel-verified Unix domain socket peer identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCreds {
+    pub uid: u32,
+    pub pid: u32,
+}
+
+/// Device/inode identity of the verified `0700` runtime socket directory (used to detect
+/// `/tmp` cleanup deletion or replacement).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirIdentity {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// Outcome of the fail-closed positive operator-terminal predicate (`ADR-0007`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperatorTerminalVerdict {
+    pub is_operator_terminal: bool,
+    pub reason: String,
+    pub ppid: u32,
+    pub tty: Option<String>,
+}
+
+impl OperatorTerminalVerdict {
+    pub fn allowed(ppid: u32, tty: impl Into<String>) -> Self {
+        Self {
+            is_operator_terminal: true,
+            reason: "verified interactive operator terminal".to_string(),
+            ppid,
+            tty: Some(tty.into()),
+        }
+    }
+
+    pub fn denied(ppid: u32, reason: impl Into<String>) -> Self {
+        Self {
+            is_operator_terminal: false,
+            reason: reason.into(),
+            ppid,
+            tty: None,
+        }
+    }
+}
+
+/// Pluggable operator-terminal and process-identity probe (real OS implementation in
+/// production; deterministic mock in unit/failure tests).
+pub trait OperatorProbe: Send + Sync {
+    fn check_current_process(&self) -> OperatorTerminalVerdict;
+    fn check_peer_pid(&self, pid: u32) -> OperatorTerminalVerdict;
+    fn is_pid_descendant_of(&self, ancestor_pid: u32, descendant_pid: u32) -> bool;
+
+    /// Verifies that `pid` is executing the expected harness binary (`claude` / `codex`) (`C2`, `C3`).
+    fn verify_harness_executable(&self, pid: u32, harness: &str) -> bool {
+        verify_pid_harness_executable(pid, harness)
+    }
+
+    /// Verifies that `pid` is executing this exact `callyard` binary (`H1`).
+    fn is_self_callyard_binary(&self, pid: u32) -> bool {
+        is_pid_self_callyard_binary(pid)
+    }
+
+    /// Checks whether `pid` is currently alive in the OS process table (`C2`, `H3`).
+    fn is_pid_alive(&self, pid: u32) -> bool {
+        is_pid_alive(pid)
+    }
+}
+
+/// Production macOS/POSIX operator-terminal and process-ancestry probe.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OsOperatorProbe;
+
+impl OperatorProbe for OsOperatorProbe {
+    fn check_current_process(&self) -> OperatorTerminalVerdict {
+        verify_current_process_operator_terminal()
+    }
+
+    fn check_peer_pid(&self, pid: u32) -> OperatorTerminalVerdict {
+        if pid == std::process::id() {
+            return verify_current_process_operator_terminal();
+        }
+        verify_peer_pid_operator_terminal(pid)
+    }
+
+    fn is_pid_descendant_of(&self, ancestor_pid: u32, descendant_pid: u32) -> bool {
+        is_pid_ancestor_of(ancestor_pid, descendant_pid)
+    }
+
+    fn verify_harness_executable(&self, pid: u32, harness: &str) -> bool {
+        verify_pid_harness_executable(pid, harness)
+    }
+
+    fn is_self_callyard_binary(&self, pid: u32) -> bool {
+        is_pid_self_callyard_binary(pid)
+    }
+
+    fn is_pid_alive(&self, pid: u32) -> bool {
+        is_pid_alive(pid)
+    }
+}
+
+/// Returns current effective UID.
+#[allow(unsafe_code)]
+pub fn current_euid() -> u32 {
+    // SAFETY: `geteuid` is an always-safe POSIX syscall with no pointer arguments.
+    unsafe { libc::geteuid() }
+}
+
+/// Returns parent PID of the current process.
+#[allow(unsafe_code)]
+pub fn current_ppid() -> u32 {
+    // SAFETY: `getppid` is an always-safe POSIX syscall with no pointer arguments.
+    let raw = unsafe { libc::getppid() };
+    u32::try_from(raw).unwrap_or(0)
+}
+
+/// Current wall-clock Unix epoch seconds.
+pub fn now_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+/// Resolves Callyard's runtime socket directory (`CALLYARD_RUNTIME_DIR` or `/tmp/callyard-<uid>`).
+pub fn default_runtime_dir() -> PathBuf {
+    if let Ok(custom) = env::var("CALLYARD_RUNTIME_DIR")
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    PathBuf::from(format!("/tmp/callyard-{}", current_euid()))
+}
+
+/// Resolves Callyard's persistent state directory (`CALLYARD_STATE_DIR` or `~/.local/state/callyard`).
+pub fn default_state_dir() -> PathBuf {
+    if let Ok(custom) = env::var("CALLYARD_STATE_DIR")
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home).join(".local/state/callyard")
+}
+
+/// Reads kernel-verified peer UID and PID from an accepted Unix domain socket (`ADR-0008`).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCreds> {
+    let fd = stream.as_raw_fd();
+
+    let mut cred: libc::xucred = unsafe { std::mem::zeroed() };
+    let mut cred_len = libc::socklen_t::try_from(std::mem::size_of::<libc::xucred>()).unwrap_or(0);
+    // SAFETY: `fd` is a live Unix socket descriptor; `cred` and `cred_len` are valid writable buffers.
+    let rc_cred = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERCRED,
+            (&raw mut cred).cast::<libc::c_void>(),
+            &raw mut cred_len,
+        )
+    };
+    if rc_cred != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if cred.cr_version != libc::XUCRED_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected xucred version {}", cred.cr_version),
+        ));
+    }
+
+    let mut pid: libc::pid_t = 0;
+    let mut pid_len = libc::socklen_t::try_from(std::mem::size_of::<libc::pid_t>()).unwrap_or(0);
+    // SAFETY: `fd` is a live Unix socket descriptor; `pid` and `pid_len` are valid writable buffers.
+    let rc_pid = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast::<libc::c_void>(),
+            &raw mut pid_len,
+        )
+    };
+    if rc_pid != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let pid_u32 = u32::try_from(pid).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("negative LOCAL_PEERPID {pid}"),
+        )
+    })?;
+
+    Ok(PeerCreds {
+        uid: cred.cr_uid,
+        pid: pid_u32,
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCreds> {
+    let fd = stream.as_raw_fd();
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut cred_len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `fd` is a live Unix socket descriptor; `cred` and `cred_len` are valid writable buffers.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast::<libc::c_void>(),
+            &raw mut cred_len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let pid = u32::try_from(cred.pid)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative SO_PEERCRED pid"))?;
+    Ok(PeerCreds { uid: cred.uid, pid })
+}
+
+/// Ensures `dir` exists as a safe, owner-only `0700` non-symlink directory verified via
+/// `lstat` + `O_NOFOLLOW` open + `fstat` `(dev, ino)` equality (`ADR-0005`).
+pub fn ensure_socket_dir(dir: &Path) -> io::Result<DirIdentity> {
+    let my_uid = current_euid();
+
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing symlinked runtime directory: {}", dir.display()),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("runtime path is not a directory: {}", dir.display()),
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            DirBuilder::new().mode(0o700).create(dir)?;
+        }
+        Err(err) => return Err(err),
+    }
+
+    verify_owned_dir_0700(dir, my_uid)
+}
+
+/// Checks whether a directory at `dir` still matches its original `(dev, ino)` identity
+/// (detects `/tmp` cleanup deletion or directory swap per `ADR-0005`).
+pub fn verify_dir_identity(dir: &Path, expected: DirIdentity) -> bool {
+    verify_owned_dir_0700(dir, current_euid()).is_ok_and(|id| id == expected)
+}
+
+/// Enforces `ADR-0005` & `ADR-0008` mandatory client-side verification of the broker
+/// socket path and its `0700` owner-only parent directory before connecting.
+pub fn verify_client_endpoint(sock_path: &Path) -> io::Result<()> {
+    let byte_len = sock_path.as_os_str().as_bytes().len();
+    if byte_len > MAX_SOCKET_PATH_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "socket path length {byte_len} exceeds ceiling of {MAX_SOCKET_PATH_BYTES} bytes"
+            ),
+        ));
+    }
+
+    let parent = sock_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "socket path has no parent directory",
+        )
+    })?;
+    let my_uid = current_euid();
+    verify_owned_dir_0700(parent, my_uid)?;
+
+    let sock_meta = fs::symlink_metadata(sock_path)?;
+    if sock_meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing symlinked socket path: {}", sock_path.display()),
+        ));
+    }
+    if !sock_meta.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("endpoint is not a Unix socket: {}", sock_path.display()),
+        ));
+    }
+    if sock_meta.uid() != my_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("socket owned by UID {}, expected {my_uid}", sock_meta.uid()),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Validates socket path length and removes any stale non-symlink socket file safely.
+pub fn prepare_socket_path(sock_path: &Path) -> io::Result<()> {
+    let byte_len = sock_path.as_os_str().as_bytes().len();
+    if byte_len > MAX_SOCKET_PATH_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "socket path length {byte_len} exceeds ceiling of {MAX_SOCKET_PATH_BYTES} bytes"
+            ),
+        ));
+    }
+    match fs::symlink_metadata(sock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing symlinked socket path: {}", sock_path.display()),
+                ));
+            }
+            if !meta.file_type().is_socket() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing non-socket file at {}", sock_path.display()),
+                ));
+            }
+            fs::remove_file(sock_path)?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    Ok(())
+}
+
+/// Acquires an exclusive non-blocking `flock` lock on `lock_path` (`O_NOFOLLOW`, `0600`).
+#[allow(unsafe_code)]
+pub fn acquire_daemon_lock(lock_path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(lock_path)?;
+
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is a valid open file descriptor owned by `file`.
+    let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+#[allow(unsafe_code)]
+fn verify_owned_dir_0700(dir: &Path, expected_uid: u32) -> io::Result<DirIdentity> {
+    let lstat_meta = fs::symlink_metadata(dir)?;
+    if lstat_meta.file_type().is_symlink() || !lstat_meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "runtime dir must be a real non-symlink directory: {}",
+                dir.display()
+            ),
+        ));
+    }
+
+    let c_path = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in directory path"))?;
+
+    // SAFETY: `c_path` is a valid NUL-terminated path string; descriptor is closed before return.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is a valid open directory fd; `st` is valid writable memory.
+    let fstat_rc = unsafe { libc::fstat(fd, &raw mut st) };
+    let fstat_err = if fstat_rc != 0 {
+        Some(io::Error::last_os_error())
+    } else {
+        None
+    };
+    // SAFETY: closing the open fd unconditionally to avoid descriptor leaks.
+    unsafe {
+        libc::close(fd);
+    }
+    if let Some(err) = fstat_err {
+        return Err(err);
+    }
+
+    let fstat_dev = u64::try_from(st.st_dev).unwrap_or(0);
+    let fstat_ino = st.st_ino;
+    if fstat_dev != lstat_meta.dev() || fstat_ino != lstat_meta.ino() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "directory changed between lstat and O_NOFOLLOW open: {}",
+                dir.display()
+            ),
+        ));
+    }
+    if st.st_uid != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "runtime directory owned by UID {}, expected {expected_uid}",
+                st.st_uid
+            ),
+        ));
+    }
+    let perms = u32::from(st.st_mode) & 0o777;
+    if perms != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "runtime directory permissions are {perms:04o}, expected 0700: {}",
+                dir.display()
+            ),
+        ));
+    }
+
+    Ok(DirIdentity {
+        dev: fstat_dev,
+        ino: fstat_ino,
+    })
+}
+
+/// Sets socket file permissions to `0600` (owner-only).
+pub fn restrict_socket_permissions(sock_path: &Path) -> io::Result<()> {
+    fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))
+}
+
+/// Checks whether the current process is attached to an interactive human operator terminal
+/// (`ADR-0007`: `isatty(0) && isatty(1) && has_ctty && ppid != 1 && ancestry_complete && !agent_env && !agent_ancestor`).
+#[allow(unsafe_code)]
+fn verify_current_process_operator_terminal() -> OperatorTerminalVerdict {
+    let ppid = current_ppid();
+    if ppid <= 1 {
+        return OperatorTerminalVerdict::denied(ppid, "detached process (ppid == 1) refused");
+    }
+
+    // SAFETY: `isatty` is a pure POSIX query on standard file descriptors 0 and 1.
+    let stdin_tty = unsafe { libc::isatty(0) } == 1;
+    let stdout_tty = unsafe { libc::isatty(1) } == 1;
+    if !stdin_tty || !stdout_tty {
+        return OperatorTerminalVerdict::denied(
+            ppid,
+            "stdin and stdout must both be interactive TTYs",
+        );
+    }
+
+    let c_tty = CString::new("/dev/tty").expect("static string");
+    // SAFETY: opening `/dev/tty` read-only tests controlling terminal presence; closed immediately.
+    let tty_fd = unsafe { libc::open(c_tty.as_ptr(), libc::O_RDONLY | libc::O_NOCTTY) };
+    if tty_fd < 0 {
+        return OperatorTerminalVerdict::denied(
+            ppid,
+            "process has no controlling terminal (/dev/tty)",
+        );
+    }
+    unsafe {
+        libc::close(tty_fd);
+    }
+
+    let mut env_count = 0usize;
+    for (key, _) in env::vars_os() {
+        env_count += 1;
+        if let Some(k) = key.to_str()
+            && env_key_is_agent_marker(k)
+        {
+            return OperatorTerminalVerdict::denied(
+                ppid,
+                format!("agent environment variable `{k}` present"),
+            );
+        }
+    }
+    if env_count == 0 {
+        return OperatorTerminalVerdict::denied(
+            ppid,
+            "current process environment is empty (fail-closed)",
+        );
+    }
+
+    let my_pid = std::process::id();
+    match collect_ancestry_nodes(my_pid).and_then(|nodes| evaluate_ancestry_chain(&nodes)) {
+        Ok(_host) => OperatorTerminalVerdict::allowed(ppid, "/dev/tty"),
+        Err(reason) => OperatorTerminalVerdict::denied(ppid, reason),
+    }
+}
+
+/// Server-side fail-closed operator-terminal verification for a peer UDS client PID (`ADR-0007`, `H-E`).
+fn verify_peer_pid_operator_terminal(peer_pid: u32) -> OperatorTerminalVerdict {
+    let Some((parent_pid, tty, _comm)) = ps_pid_info(peer_pid) else {
+        return OperatorTerminalVerdict::denied(0, "failed to inspect peer process via ps");
+    };
+    if parent_pid <= 1 {
+        return OperatorTerminalVerdict::denied(
+            parent_pid,
+            "detached peer process (ppid == 1) refused",
+        );
+    }
+    if tty.is_empty() || tty == "??" || tty == "?" || tty == "-" {
+        return OperatorTerminalVerdict::denied(parent_pid, "peer process has no controlling TTY");
+    }
+
+    // Verify peer OS environment (strictly separated from argv via `ps ww` vs `ps eww`) is
+    // inspectable, non-empty, and has zero agent env markers (`ADR-0007`, `H-E`).
+    match check_pid_env_clean(peer_pid) {
+        Ok(()) => {}
+        Err(reason) => return OperatorTerminalVerdict::denied(parent_pid, reason),
+    }
+
+    // Verify FD 0 and FD 1 both resolve to the controlling `/dev/<tty>` via `/usr/sbin/lsof`.
+    let expected_dev = if tty.starts_with("/dev/") {
+        tty.clone()
+    } else {
+        format!("/dev/{tty}")
+    };
+    if !verify_pid_fds_match_tty(peer_pid, &expected_dev) {
+        return OperatorTerminalVerdict::denied(
+            parent_pid,
+            format!("peer stdin/stdout FDs do not both match controlling TTY `{expected_dev}`"),
+        );
+    }
+
+    // Walk complete ancestry to PID 1, failing closed on any agent binary/wrapper, unreadable
+    // runtime args, or missing verified interactive terminal host (`ADR-0004`, `ADR-0007`, `H-E`).
+    match collect_ancestry_nodes(peer_pid).and_then(|nodes| evaluate_ancestry_chain(&nodes)) {
+        Ok(_host) => OperatorTerminalVerdict::allowed(parent_pid, expected_dev),
+        Err(reason) => OperatorTerminalVerdict::denied(parent_pid, reason),
+    }
+}
+
+fn ps_pid_info(target_pid: u32) -> Option<(u32, String, String)> {
+    let out = Command::new("/bin/ps")
+        .args(["-o", "ppid=,tty=,comm=", "-p", &target_pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout);
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let parent_pid: u32 = parts.next()?.parse().ok()?;
+    let tty = parts.next()?.to_string();
+    let comm = parts.collect::<Vec<_>>().join(" ");
+    Some((parent_pid, tty, comm))
+}
+
+/// Extracts ONLY OS environment variable keys from paired `ps ww -p <pid>` (argv only) and
+/// `ps eww -p <pid>` (argv + env) outputs so assignment-shaped CLI arguments (like
+/// `callyard send @codex "CODEX_HOME=/x"`) are NEVER mistaken for OS environment variables,
+/// while empty/unavailable/redacted environments fail closed (`M1a-03`, `H-E`).
+pub fn parse_ps_ww_eww_env_keys(ww_stdout: &str, eww_stdout: &str) -> Result<Vec<String>, String> {
+    fn extract_command_col(raw: &str, label: &str) -> Result<String, String> {
+        let lines: Vec<&str> = raw.lines().collect();
+        if lines.len() < 2 {
+            return Err(format!("{label} missing data line"));
+        }
+        let body = lines[1..].join("\n");
+        let mut iter = body.split_whitespace();
+        // Standard `ps ww` columns: PID TT STAT TIME COMMAND...
+        for _ in 0..4 {
+            if iter.next().is_none() {
+                return Err(format!("{label} unparseable header/columns"));
+            }
+        }
+        // Locate exact byte offset of the 5th column (COMMAND) preserving internal spacing.
+        let mut seen = 0usize;
+        let mut in_word = false;
+        let mut cmd_start = None;
+        for (idx, ch) in body.char_indices() {
+            if ch.is_whitespace() {
+                in_word = false;
+            } else if !in_word {
+                seen += 1;
+                in_word = true;
+                if seen == 5 {
+                    cmd_start = Some(idx);
+                    break;
+                }
+            }
+        }
+        let Some(start) = cmd_start else {
+            return Err(format!("{label} missing COMMAND column"));
+        };
+        Ok(body[start..].to_string())
+    }
+
+    let argv_only = extract_command_col(ww_stdout, "ps ww")?;
+    let argv_plus_env = extract_command_col(eww_stdout, "ps eww")?;
+    let Some(raw_env_suffix) = argv_plus_env.strip_prefix(&argv_only) else {
+        return Err("ps eww command prefix does not match ps ww argv".to_string());
+    };
+    if !raw_env_suffix.is_empty()
+        && !raw_env_suffix
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+    {
+        return Err("ps ww/eww argv boundary mismatch".to_string());
+    }
+    let env_suffix = raw_env_suffix.trim();
+    if env_suffix.is_empty() {
+        return Err("peer environment unavailable, empty, or redacted".to_string());
+    }
+
+    let mut keys = Vec::new();
+    for tok in env_suffix.split_whitespace() {
+        if let Some((key, _val)) = tok.split_once('=')
+            && !key.is_empty()
+            && key
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            keys.push(key.to_string());
+        }
+    }
+    if keys.is_empty() {
+        return Err("peer environment unavailable, empty, or redacted".to_string());
+    }
+    Ok(keys)
+}
+
+fn check_pid_env_clean(pid: u32) -> Result<(), String> {
+    let pid_str = pid.to_string();
+    let ww = Command::new("/bin/ps")
+        .args(["ww", "-p", &pid_str])
+        .output()
+        .map_err(|e| format!("failed to run ps ww: {e}"))?;
+    if !ww.status.success() {
+        return Err("ps ww failed for peer PID".to_string());
+    }
+    let eww = Command::new("/bin/ps")
+        .args(["eww", "-p", &pid_str])
+        .output()
+        .map_err(|e| format!("failed to run ps eww: {e}"))?;
+    if !eww.status.success() {
+        return Err("ps eww failed for peer PID".to_string());
+    }
+    let keys = parse_ps_ww_eww_env_keys(
+        &String::from_utf8_lossy(&ww.stdout),
+        &String::from_utf8_lossy(&eww.stdout),
+    )?;
+    for key in keys {
+        if env_key_is_agent_marker(&key) {
+            return Err(format!(
+                "agent environment variable `{key}` present in peer"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_pid_fds_match_tty(pid: u32, expected_dev: &str) -> bool {
+    let Ok(out) = Command::new("/usr/sbin/lsof")
+        .args(["-a", "-p", &pid.to_string(), "-d", "0,1", "-Fn"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let mut fd0_ok = false;
+    let mut fd1_ok = false;
+    let mut current_fd: Option<&str> = None;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(fd) = line.strip_prefix('f') {
+            current_fd = Some(fd);
+        } else if let Some(name) = line.strip_prefix('n') {
+            if name == expected_dev {
+                match current_fd {
+                    Some("0") => fd0_ok = true,
+                    Some("1") => fd1_ok = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    fd0_ok && fd1_ok
+}
+
+fn collect_ancestry_nodes(start_pid: u32) -> Result<Vec<AncestryNode>, String> {
+    let mut nodes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cur = start_pid;
+    for _ in 0..64 {
+        if !seen.insert(cur) {
+            return Err("cyclic process ancestry".to_string());
+        }
+        let exe = process_executable_path(cur);
+        let (ppid, ps_comm) = if let Some(p) = process_parent_pid(cur) {
+            let c = exe
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned())
+                .or_else(|| ps_pid_info(cur).map(|(_, _, comm)| comm))
+                .unwrap_or_default();
+            (p, c)
+        } else {
+            let Some((p, _tty, comm)) = ps_pid_info(cur) else {
+                return Err(format!("incomplete process ancestry at PID {cur}"));
+            };
+            (p, comm)
+        };
+        if ps_comm.trim().is_empty() && exe.is_none() {
+            return Err(format!("empty process comm at PID {cur}"));
+        }
+        let base = exe
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map_or_else(
+                || binary_basename(&ps_comm),
+                |s| s.trim_start_matches('-').to_ascii_lowercase(),
+            );
+        let args = if SCRIPT_RUNTIME_NAMES.contains(&base.as_str()) {
+            process_cmdline(cur)
+        } else {
+            None
+        };
+        nodes.push(AncestryNode {
+            pid: cur,
+            ppid,
+            exe_path: exe,
+            comm: ps_comm,
+            args,
+        });
+        if ppid <= 1 {
+            return Ok(nodes);
+        }
+        cur = ppid;
+    }
+    Err("process ancestry exceeded 64 hops".to_string())
+}
+
+/// Pure, deterministic operator-terminal ancestry evaluator shared by both
+/// `verify_current_process_operator_terminal` and `verify_peer_pid_operator_terminal`
+/// (`ADR-0004`, `ADR-0007`, `H-E`).
+///
+/// Requires ALL of:
+/// 1. Complete, acyclic ancestry chain terminating at `ppid == 1` with at least one ancestor.
+/// 2. Zero agent binaries or script-runtime agent wrappers anywhere in caller or ancestors.
+/// 3. Fail-closed rejection whenever a `node`/`bun`/`deno`/`npx`/`tsx` process's command line
+///    is unavailable (`args == None`).
+/// 4. Positive proof of at least one verified interactive terminal host (`tmux`, `login`, `sshd`,
+///    `Terminal`, `iTerm2`, `Ghostty`, `cmux`, `cmux-holder`, `rex`, `WezTerm`, `Alacritty`,
+///    `Kitty`, etc.) in the ancestor chain (`idx >= 1`), blocking detached `script`/PTY escapes!
+pub fn evaluate_ancestry_chain(nodes: &[AncestryNode]) -> Result<String, String> {
+    if nodes.len() < 2 {
+        return Err("incomplete process ancestry (missing parent chain)".to_string());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut terminal_host: Option<String> = None;
+
+    for (idx, node) in nodes.iter().enumerate() {
+        if !seen.insert(node.pid) {
+            return Err("cyclic process ancestry".to_string());
+        }
+        let base = node
+            .exe_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map_or_else(
+                || binary_basename(&node.comm),
+                |s| s.trim_start_matches('-').to_ascii_lowercase(),
+            );
+
+        if SCRIPT_RUNTIME_NAMES.contains(&base.as_str())
+            && node.args.as_deref().map_or("", str::trim).is_empty()
+        {
+            return Err(format!(
+                "unable to inspect command line for script-runtime process `{base}` (pid {})",
+                node.pid
+            ));
+        }
+
+        if let Some(agent) = classify_agent_process_path_and_args(
+            node.exe_path.as_deref(),
+            &node.comm,
+            node.args.as_deref(),
+        ) {
+            return Err(format!(
+                "agent process `{agent}` detected in process ancestry"
+            ));
+        }
+
+        if idx >= 1
+            && terminal_host.is_none()
+            && (is_interactive_terminal_host(&base) || is_interactive_terminal_host(&node.comm))
+        {
+            terminal_host = Some(base);
+        }
+    }
+
+    let last = nodes.last().expect("len >= 2");
+    if last.ppid != 1 {
+        return Err(format!(
+            "process ancestry did not terminate at PID 1 (ended at ppid {})",
+            last.ppid
+        ));
+    }
+
+    terminal_host
+        .ok_or_else(|| "no verified interactive terminal host in process ancestry".to_string())
+}
+
+/// Classifies whether a process executable path, comm name, or JS/TS runtime command line
+/// belongs to a supported coding-agent harness (`ADR-0007`, `H-E`).
+///
+/// Unified with [`verify_harness_executable_path`] so no process can simultaneously qualify as
+/// a genuine harness binary for hooks while evading the operator-terminal agent-ancestor check!
+pub fn classify_agent_process_path_and_args(
+    exe_path: Option<&Path>,
+    comm: &str,
+    args: Option<&str>,
+) -> Option<String> {
+    if let Some(path) = exe_path {
+        for &h in AGENT_ANCESTOR_NAMES {
+            if verify_harness_executable_path(path, h) {
+                return Some(h.to_string());
+            }
+        }
+    }
+
+    let base = exe_path
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .map_or_else(
+            || binary_basename(comm),
+            |s| s.trim_start_matches('-').to_ascii_lowercase(),
+        );
+
+    for &h in AGENT_ANCESTOR_NAMES {
+        if base == h || base.starts_with(&format!("{h}-")) {
+            return Some(h.to_string());
+        }
+    }
+
+    if SCRIPT_RUNTIME_NAMES.contains(&base.as_str())
+        && let Some(cmdline) = args
+    {
+        let lower_args = cmdline.to_ascii_lowercase();
+        for tok in lower_args.split_whitespace() {
+            let trimmed = tok.trim_matches(|c| c == '"' || c == '\'');
+            let tok_base = binary_basename(trimmed);
+            if AGENT_ANCESTOR_NAMES.contains(&tok_base.as_str()) {
+                return Some(format!("{base}:{tok_base}"));
+            }
+            for &marker in AGENT_WRAPPER_MARKERS {
+                if trimmed.contains(marker) {
+                    return Some(format!("{base}:{marker}"));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Returns the resolved executable path of `pid` using kernel `proc_pidpath` (zero subprocesses).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn process_executable_path(pid: u32) -> Option<PathBuf> {
+    const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
+    if pid == 0 {
+        return None;
+    }
+    let raw_pid = libc::c_int::try_from(pid).ok()?;
+    let mut buf = [0u8; PROC_PIDPATHINFO_MAXSIZE];
+    // SAFETY: `buf` is a valid writable stack buffer with exact capacity passed to `proc_pidpath`.
+    let ret = unsafe {
+        libc::proc_pidpath(
+            raw_pid,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            u32::try_from(buf.len()).ok()?,
+        )
+    };
+    if ret <= 0 {
+        return None;
+    }
+    let len = usize::try_from(ret).ok()?.min(buf.len());
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len])))
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_executable_path(pid: u32) -> Option<PathBuf> {
+    if pid == 0 {
+        return None;
+    }
+    fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+/// Returns the parent PID of `pid` via macOS `proc_pidinfo(PROC_PIDTBSDINFO)` (zero subprocesses).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn process_parent_pid(pid: u32) -> Option<u32> {
+    if pid == 0 {
+        return None;
+    }
+    let raw_pid = libc::c_int::try_from(pid).ok()?;
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    // SAFETY: `info` is a properly sized writable `proc_bsdinfo` struct for `PROC_PIDTBSDINFO`.
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast::<libc::c_void>(),
+            size,
+        )
+    };
+    if ret < size {
+        return None;
+    }
+    Some(info.pbi_ppid)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn process_parent_pid(pid: u32) -> Option<u32> {
+    ps_pid_info(pid).map(|(ppid, _, _)| ppid)
+}
+
+/// Returns `true` iff `pid` currently exists in the OS process table (`kill(pid, 0)`).
+#[allow(unsafe_code)]
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `kill(pid, 0)` checks process existence without delivering any signal.
+    let rc = unsafe { libc::kill(raw, 0) };
+    if rc == 0 {
+        return true;
+    }
+    matches!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM))
+}
+
+/// Checks whether an executable path corresponds to a genuine installed harness binary
+/// (rejecting `/tmp`-staged impersonators and non-harness interpreters like `sh`/`python3`/`curl`).
+pub fn verify_harness_executable_path(path: &Path, harness: &str) -> bool {
+    let lower_harness = harness.to_ascii_lowercase();
+    let path_str = path.to_string_lossy();
+    if path_str.starts_with("/tmp/")
+        || path_str.starts_with("/private/tmp/")
+        || path_str.starts_with("/var/tmp/")
+        || path_str.starts_with("/private/var/tmp/")
+    {
+        return false;
+    }
+    let Some(base) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower_base = base.to_ascii_lowercase();
+    if lower_base == lower_harness || lower_base.starts_with(&format!("{lower_harness}-")) {
+        return true;
+    }
+    if lower_harness == "claude"
+        && path_str.contains("/claude/versions/")
+        && lower_base
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+/// Verifies that live `pid` is executing the expected harness binary (`C2`, `C3`).
+pub fn verify_pid_harness_executable(pid: u32, harness: &str) -> bool {
+    let Some(exe) = process_executable_path(pid) else {
+        return false;
+    };
+    verify_harness_executable_path(&exe, harness)
+}
+
+/// Verifies that `pid` is executing this exact `callyard` binary (resolving symlinks like `cyrd`).
+pub fn is_pid_self_callyard_binary(pid: u32) -> bool {
+    let Some(peer_path) = process_executable_path(pid) else {
+        return false;
+    };
+    let Ok(self_path) = env::current_exe() else {
+        return false;
+    };
+    if peer_path == self_path {
+        return true;
+    }
+    fs::canonicalize(&peer_path)
+        .ok()
+        .zip(fs::canonicalize(&self_path).ok())
+        .is_some_and(|(a, b)| a == b)
+}
+
+/// Walks parent PIDs using sub-millisecond kernel syscalls (zero `ps` subprocesses) to locate
+/// the live ancestor matching `harness` (`M10`).
+pub fn find_harness_ancestor_pid(start_pid: u32, harness: &str) -> Option<u32> {
+    let mut cur = start_pid;
+    for _ in 0..16 {
+        if cur <= 1 {
+            break;
+        }
+        if verify_pid_harness_executable(cur, harness) {
+            return Some(cur);
+        }
+        let next = process_parent_pid(cur)?;
+        if next == cur || next <= 1 {
+            break;
+        }
+        cur = next;
+    }
+    None
+}
+
+/// Returns `true` iff `descendant_pid == ancestor_pid` or `ancestor_pid` appears in
+/// `descendant_pid`'s parent chain (fail-closed on lookup failure).
+pub fn is_pid_ancestor_of(ancestor_pid: u32, descendant_pid: u32) -> bool {
+    if ancestor_pid == 0 || descendant_pid == 0 {
+        return false;
+    }
+    if ancestor_pid == descendant_pid {
+        return true;
+    }
+    let mut cur = descendant_pid;
+    for _ in 0..64 {
+        let Some(ppid) = process_parent_pid(cur) else {
+            return false;
+        };
+        if ppid == ancestor_pid {
+            return true;
+        }
+        if ppid <= 1 || ppid == cur {
+            return false;
+        }
+        cur = ppid;
+    }
+    false
+}
+
+fn binary_basename(comm: &str) -> String {
+    Path::new(comm)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(comm)
+        .trim_start_matches('-')
+        .to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn socket_dir_hygiene_rejects_symlinks_and_wrong_mode() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Good dir (0700) succeeds
+        let good = tmp.path().join("rt");
+        let id = ensure_socket_dir(&good).expect("good dir");
+        assert!(verify_dir_identity(&good, id));
+
+        // Bad permissions (0755) refused
+        let bad_mode = tmp.path().join("bad-mode");
+        fs::create_dir(&bad_mode).expect("mkdir");
+        fs::set_permissions(&bad_mode, fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(ensure_socket_dir(&bad_mode).is_err());
+
+        // Symlinked dir refused
+        let link_dir = tmp.path().join("link-rt");
+        symlink(&good, &link_dir).expect("symlink");
+        assert!(ensure_socket_dir(&link_dir).is_err());
+
+        // Real socket verified by client; symlinked socket refused
+        let sock = good.join("broker.sock");
+        if sock.as_os_str().as_bytes().len() <= MAX_SOCKET_PATH_BYTES {
+            let _listener = UnixListener::bind(&sock).expect("bind");
+            restrict_socket_permissions(&sock).expect("chmod sock");
+            verify_client_endpoint(&sock).expect("verify client endpoint");
+
+            let link_sock = good.join("evil.sock");
+            symlink(&sock, &link_sock).expect("symlink sock");
+            assert!(verify_client_endpoint(&link_sock).is_err());
+        }
+    }
+
+    #[test]
+    fn detects_runtime_dir_deletion_and_recovers() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let rt = tmp.path().join("rt-del");
+        let id1 = ensure_socket_dir(&rt).expect("dir 1");
+        assert!(verify_dir_identity(&rt, id1));
+
+        fs::remove_dir_all(&rt).expect("rm");
+        assert!(!verify_dir_identity(&rt, id1));
+
+        let id2 = ensure_socket_dir(&rt).expect("dir 2 recovered");
+        assert!(verify_dir_identity(&rt, id2));
+    }
+
+    #[test]
+    fn peer_credentials_reads_local_uid_and_pid() {
+        let (a, _b) = UnixStream::pair().expect("pair");
+        let creds = peer_credentials(&a).expect("peer creds");
+        assert_eq!(creds.uid, current_euid());
+        assert_eq!(creds.pid, std::process::id());
+    }
+
+    #[test]
+    fn agent_ancestry_and_env_classifiers_match_m1a_qualification() {
+        // Harness executables, versioned paths, prefixed binaries, and JS wrappers all caught (`H-E`).
+        assert!(
+            classify_agent_process_path_and_args(
+                Some(Path::new("/Users/x/.local/share/claude/versions/2.1.354")),
+                "2.1.354",
+                None
+            )
+            .is_some()
+        );
+        assert!(
+            classify_agent_process_path_and_args(
+                Some(Path::new("/opt/homebrew/bin/codex-aarch64-apple-darwin")),
+                "codex-aarch64-apple-darwin",
+                None
+            )
+            .is_some()
+        );
+        assert!(
+            classify_agent_process_path_and_args(
+                Some(Path::new("/usr/local/bin/claude-code")),
+                "claude-code",
+                None
+            )
+            .is_some()
+        );
+        assert!(
+            classify_agent_process_path_and_args(
+                Some(Path::new("/opt/homebrew/bin/node")),
+                "node",
+                Some("node /opt/lib/node_modules/@anthropic-ai/claude-code/cli.js")
+            )
+            .is_some()
+        );
+        assert!(
+            classify_agent_process_path_and_args(
+                Some(Path::new("/opt/homebrew/bin/bun")),
+                "bun",
+                Some("bun /Users/x/.local/bin/opencode")
+            )
+            .is_some()
+        );
+
+        // Negative controls: normal operator shell / tmux / ordinary node script are NOT agents!
+        assert!(
+            classify_agent_process_path_and_args(Some(Path::new("/bin/zsh")), "-zsh", Some("-zsh"))
+                .is_none()
+        );
+        assert!(
+            classify_agent_process_path_and_args(
+                Some(Path::new("/opt/homebrew/bin/node")),
+                "node",
+                Some("node /Users/x/my-web-server/index.js")
+            )
+            .is_none()
+        );
+
+        // Env marker prefixes & exact keys (including `AI_AGENT`)
+        assert!(env_key_is_agent_marker("AI_AGENT"));
+        assert!(env_key_is_agent_marker("CLAUDE_FOO_CUSTOM"));
+        assert!(env_key_is_agent_marker("CODEX_THREAD_ID"));
+        assert!(env_key_is_agent_marker("OPENCODE_SERVER"));
+        assert!(!env_key_is_agent_marker("TERM_PROGRAM"));
+        assert!(!env_key_is_agent_marker("PATH"));
+
+        // `node /path/to/pi` caught by basename match (`H-E`)
+        assert!(
+            classify_agent_process_path_and_args(
+                Some(Path::new("/opt/homebrew/bin/node")),
+                "node",
+                Some("node /opt/homebrew/bin/pi --print hi")
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn operator_ancestry_and_ps_env_enforces_positive_terminal_host_and_fail_closed() {
+        let mk = |pid, ppid, exe: &str, comm: &str, args: Option<&str>| AncestryNode {
+            pid,
+            ppid,
+            exe_path: Some(PathBuf::from(exe)),
+            comm: comm.to_string(),
+            args: args.map(ToString::to_string),
+        };
+
+        // Real terminal hosts (`tmux`, `rex`, `login`, `sshd-session`, `cmux`) PASS:
+        for (host_exe, host_comm) in [
+            ("/opt/homebrew/bin/tmux", "tmux: server"),
+            ("/Applications/Rex.app/Contents/MacOS/rex", "rex"),
+            ("/usr/bin/login", "login"),
+            ("/usr/libexec/sshd-session", "sshd-session"),
+            ("/Applications/cmux.app/Contents/MacOS/cmux", "cmux"),
+        ] {
+            let chain = vec![
+                mk(300, 200, "/usr/local/bin/callyard", "callyard", None),
+                mk(200, 100, "/bin/zsh", "-zsh", None),
+                mk(100, 1, host_exe, host_comm, None),
+            ];
+            assert!(
+                evaluate_ancestry_chain(&chain).is_ok(),
+                "terminal host `{host_comm}` must be allowed"
+            );
+        }
+
+        // Detached `script` PTY bypass (`callyard -> sh -> script -> launchd`) REFUSED!
+        let script_bypass = vec![
+            mk(300, 200, "/usr/local/bin/callyard", "callyard", None),
+            mk(200, 100, "/bin/sh", "sh", None),
+            mk(100, 1, "/usr/bin/script", "script", None),
+        ];
+        assert!(
+            evaluate_ancestry_chain(&script_bypass)
+                .unwrap_err()
+                .contains("no verified interactive terminal host")
+        );
+
+        // Unreadable script-runtime args (`node` with `args: None`) MUST FAIL CLOSED!
+        let unreadable_node = vec![
+            mk(400, 300, "/usr/local/bin/callyard", "callyard", None),
+            mk(300, 200, "/bin/zsh", "-zsh", None),
+            mk(200, 100, "/opt/homebrew/bin/node", "node", None),
+            mk(100, 1, "/opt/homebrew/bin/tmux", "tmux", None),
+        ];
+        assert!(
+            evaluate_ancestry_chain(&unreadable_node)
+                .unwrap_err()
+                .contains("unable to inspect command line")
+        );
+
+        // `node /opt/bin/pi` under tmux MUST BE REFUSED!
+        let wrapped_pi = vec![
+            mk(400, 300, "/usr/local/bin/callyard", "callyard", None),
+            mk(300, 200, "/bin/zsh", "-zsh", None),
+            mk(
+                200,
+                100,
+                "/opt/homebrew/bin/node",
+                "node",
+                Some("node /opt/bin/pi"),
+            ),
+            mk(100, 1, "/opt/homebrew/bin/tmux", "tmux", None),
+        ];
+        assert!(
+            evaluate_ancestry_chain(&wrapped_pi)
+                .unwrap_err()
+                .contains("agent process")
+        );
+
+        // `ps ww` vs `ps eww`: assignment-shaped CLI argv (`CODEX_HOME=/x`) is NOT treated as env!
+        let ww = "  PID   TT  STAT      TIME COMMAND\n  400 s001  S+     0:00.01 /usr/local/bin/callyard send @codex CODEX_HOME=/x\n";
+        let eww_clean = "  PID   TT  STAT      TIME COMMAND\n  400 s001  S+     0:00.01 /usr/local/bin/callyard send @codex CODEX_HOME=/x HOME=/Users/op PATH=/usr/bin TERM=xterm-256color\n";
+        let clean_keys = parse_ps_ww_eww_env_keys(ww, eww_clean).expect("clean env parsed");
+        assert!(!clean_keys.iter().any(|k| env_key_is_agent_marker(k)));
+
+        // Empty / redacted environment (`ps eww == ps ww`) MUST FAIL CLOSED!
+        assert!(parse_ps_ww_eww_env_keys(ww, ww).is_err());
+
+        // Real agent env var (`AI_AGENT=opencode`) in env suffix IS caught!
+        let eww_agent = "  PID   TT  STAT      TIME COMMAND\n  400 s001  S+     0:00.01 /usr/local/bin/callyard send @codex CODEX_HOME=/x HOME=/Users/op AI_AGENT=opencode\n";
+        let agent_keys = parse_ps_ww_eww_env_keys(ww, eww_agent).expect("agent env parsed");
+        assert!(agent_keys.iter().any(|k| env_key_is_agent_marker(k)));
+    }
+}

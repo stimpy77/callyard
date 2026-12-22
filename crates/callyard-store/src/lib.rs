@@ -1,6 +1,16 @@
-//! Durable SQLite storage layer (`WAL`, `synchronous=FULL`, transactional migrations).
-//!
-//! Only `callyard daemon` opens the database file. Implemented in Milestone M2a/M2b.
+//! SQLite storage layer (`WAL`, `synchronous=FULL`, `foreign_keys=ON`, macOS `fullfsync`)
+//! for Callyard (`M2a-02`).
 
-/// Schema version placeholder incremented when M2 migrations land.
-pub const TARGET_SCHEMA_VERSION: u32 = 1;
+pub mod error;
+pub mod migrations;
+pub mod store;
+
+pub use error::StoreError;
+pub use migrations::{DEFAULT_RETENTION_DAYS, DurabilityReport, SCHEMA_VERSION, StoreConfig};
+pub use store::{
+    AttachmentRecord, ClaimedDelivery, CreateMessageParams, CreatedMessage,
+    DEFAULT_CALL_TICKET_TTL_SECS, DEFAULT_CONFIRMATION_TTL_SECS, DEFAULT_IDEMPOTENCY_TTL_SECS,
+    DeliveryLane, DeliveryRecord, IdempotentOutcome, MembershipRecord, RecordedReply,
+    RecoveryReport, RegisterSessionParams, RegisteredAttachment, ShownMessageRecord, Store,
+    TicketConsumeResult,
+};

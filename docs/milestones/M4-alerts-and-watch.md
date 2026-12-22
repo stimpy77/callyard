@@ -68,4 +68,5 @@ Must pass:
 > **Post-`M4` Midpoint Design Checkpoint (Before Starting `M5`):**
 > Right after `milestone/m4` sign-off — once the core broker (`M2a`/`M2b`), terminal hosts (`M3`), and live `callyard watch` UDS event stream (`M4`) are working in Rust — **pause and formally re-evaluate before proceeding to `M5`:**
 > - Review [`docs/BRAINSTORM_SIDEBAR_APP.md`](../BRAINSTORM_SIDEBAR_APP.md) (native `gpui` + `gpui-kit` magnetic companion sidebar, Vorssaint-plus agent window organizing, hierarchical group vs. nested-agent messaging, and kinetic telemetry visualization) and **any other new ideas or brainstorms** accumulated during `M2a`–`M4`.
+> - Re-evaluate [`README.md`](../../README.md): once Callyard is working well end-to-end, redo `README.md` into a well-branded, enticing adoption-ready README (quickstart, architecture diagram, demos, supported harnesses/hosts).
 > - Decide with the operator whether to formalize any new ADRs, refine the `watch` event schema / group routing / host window metadata before `M5`–`M6`, or fold a companion prototype in alongside `M5`.

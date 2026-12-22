@@ -1,0 +1,409 @@
+//! Crash-safe, commit-before-I/O 1-envelope-per-submission delivery worker and per-conversation
+//! dispatch barrier (`ADR-0004`, `ADR-0006`, `M2a-04`).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex};
+
+use callyard_harnesses::{
+    DeliveryAttemptOutcome, DeliveryDispatch, HarnessDeliverer, STANDING_GUIDANCE,
+};
+use callyard_protocol::{
+    DEFAULT_INLINE_BODY_LIMIT, DeliveryStatus, MessageType, format_incoming_message,
+    format_operator_notice, sha256_hex,
+};
+use callyard_store::{ClaimedDelivery, DeliveryLane, Store, StoreError};
+use uuid::Uuid;
+
+use crate::broker::{Clock, SystemClock};
+use crate::sys::{OperatorProbe, OsOperatorProbe};
+
+#[derive(Default)]
+struct GateState {
+    locked: bool,
+}
+
+type ConversationGate = Arc<(Mutex<GateState>, Condvar)>;
+
+/// `Send + Sync` RAII permit for a per-conversation [`DispatchBarrier`] slot.
+///
+/// Unlike `std::sync::MutexGuard`, this permit is `Send` so [`DeliveryWorker`] can hold the
+/// barrier continuously across `commit_attempting` AND right through native harness handoff
+/// initiation (`deliver_with_handoff`), then release it immediately before awaiting native
+/// acknowledgement (`H11`, `ADR-0004`).
+pub struct BarrierPermit {
+    gate: ConversationGate,
+}
+
+impl Drop for BarrierPermit {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.gate;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.locked = false;
+        cv.notify_one();
+    }
+}
+
+/// Per-conversation dispatch barrier serializing `leave`, attachment replacement, `pause`,
+/// and `dnd` against the worker's `claim -> commit_attempting -> native handoff initiation`
+/// decision without ever holding a SQLite transaction across native harness I/O (`ADR-0004`, `H11`).
+#[derive(Default)]
+pub struct DispatchBarrier {
+    gates: Mutex<HashMap<String, ConversationGate>>,
+}
+
+impl DispatchBarrier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Acquires exclusive ownership of `conversation_id`'s dispatch barrier.
+    ///
+    /// Lock ordering invariant (`H-C`): ALWAYS acquire this barrier BEFORE
+    /// [`crate::auth::GuardrailState`] and BEFORE calling into [`Store`] so deadlock is
+    /// impossible and a stalled conversation can never block unrelated global RPCs.
+    pub fn acquire(&self, conversation_id: &str) -> BarrierPermit {
+        let gate = {
+            let mut map = self
+                .gates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.entry(conversation_id.to_string())
+                .or_insert_with(|| Arc::new((Mutex::new(GateState::default()), Condvar::new())))
+                .clone()
+        };
+        let (lock, cv) = &*gate;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while st.locked {
+            st = cv
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        st.locked = true;
+        drop(st);
+        BarrierPermit { gate }
+    }
+}
+
+/// Optional deterministic hooks injected by `M2a-05` failure-mode tests to pause, crash,
+/// or race operations at exact worker state boundaries.
+pub trait WorkerStepHooks: Send + Sync {
+    /// Invoked immediately after `Stored -> Claimed` commits and before acquiring the barrier.
+    /// Returning `false` simulates an abrupt worker crash while in `claimed`.
+    fn after_claim(&self, _claimed: &ClaimedDelivery) -> bool {
+        true
+    }
+
+    /// Invoked immediately after `Claimed -> Attempting` commits and strictly before native I/O.
+    /// Returning `false` simulates an abrupt worker crash after committing `attempting` (zero writes).
+    fn after_attempting_commit(&self, _dispatch: &DeliveryDispatch) -> bool {
+        true
+    }
+
+    /// Invoked immediately after native `deliver_with_handoff()` returns and before recording
+    /// the outcome in SQLite. Used to simulate a reply beating the worker callback (`M2a-05` #6).
+    fn after_native_write(&self, _dispatch: &DeliveryDispatch, _outcome: &DeliveryAttemptOutcome) {}
+}
+
+/// Default no-op hooks used in production.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopWorkerHooks;
+
+impl WorkerStepHooks for NoopWorkerHooks {}
+
+/// Outcome of a single [`DeliveryWorker::step_once`] invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepOutcome {
+    Idle,
+    SimulatedCrashInClaimed {
+        delivery_id: String,
+    },
+    FencedOutBeforeAttempting {
+        delivery_id: String,
+    },
+    SimulatedCrashAfterAttempting {
+        delivery_id: String,
+        attempt_id: String,
+    },
+    Dispatched {
+        delivery_id: String,
+        attempt_id: String,
+        final_status: DeliveryStatus,
+    },
+}
+
+/// Crash-safe 1-envelope-per-submission delivery worker.
+pub struct DeliveryWorker {
+    store: Arc<Store>,
+    barrier: Arc<DispatchBarrier>,
+    deliverer: Arc<dyn HarnessDeliverer>,
+    hooks: Arc<dyn WorkerStepHooks>,
+    clock: Arc<dyn Clock>,
+    probe: Arc<dyn OperatorProbe>,
+    lane_filter: Option<DeliveryLane>,
+    claim_owner: String,
+    daemon_gen: i64,
+}
+
+impl DeliveryWorker {
+    pub fn new(
+        store: Arc<Store>,
+        barrier: Arc<DispatchBarrier>,
+        deliverer: Arc<dyn HarnessDeliverer>,
+        claim_owner: impl Into<String>,
+        daemon_gen: i64,
+    ) -> Self {
+        Self {
+            store,
+            barrier,
+            deliverer,
+            hooks: Arc::new(NoopWorkerHooks),
+            clock: Arc::new(SystemClock),
+            probe: Arc::new(OsOperatorProbe),
+            lane_filter: None,
+            claim_owner: claim_owner.into(),
+            daemon_gen,
+        }
+    }
+
+    /// Installs deterministic lifecycle hooks for failure/race testing.
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: Arc<dyn WorkerStepHooks>) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
+    /// Injects a custom clock so post-handoff retry backoff timestamps track real or test time (`H3`).
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Injects a process-liveness probe for dead-attachment offline detection (`H3`).
+    #[must_use]
+    pub fn with_probe(mut self, probe: Arc<dyn OperatorProbe>) -> Self {
+        self.probe = probe;
+        self
+    }
+
+    /// Restricts this worker to a single delivery lane (`OperatorPriority` vs `Peer`) (`H3`).
+    #[must_use]
+    pub const fn with_lane_filter(mut self, lane: Option<DeliveryLane>) -> Self {
+        self.lane_filter = lane;
+        self
+    }
+
+    /// Claims and processes at most ONE envelope (`1:1` per submission, no v1 batching).
+    #[allow(clippy::too_many_lines)]
+    pub fn step_once(&self, now: i64) -> Result<StepOutcome, StoreError> {
+        let Some(claimed) = self.store.claim_next_delivery(
+            &self.claim_owner,
+            self.daemon_gen,
+            now,
+            self.lane_filter,
+        )?
+        else {
+            return Ok(StepOutcome::Idle);
+        };
+
+        if !self.hooks.after_claim(&claimed) {
+            return Ok(StepOutcome::SimulatedCrashInClaimed {
+                delivery_id: claimed.delivery_id,
+            });
+        }
+
+        let dispatch = build_dispatch(&claimed);
+
+        // Acquire per-conversation dispatch barrier around dead-PID check, `commit_attempting`,
+        // AND hold it continuously into native handoff initiation (`H11`), releasing via
+        // `on_handoff_initiated` as soon as handoff begins (never holding any SQLite transaction during I/O!).
+        let permit = self.barrier.acquire(&claimed.recipient_conv_id);
+
+        // Pre-attempting dead-PID check (`Medium 6`): if the registered root PID has already
+        // exited (e.g., dead Codex session using CLI fallback), transition it offline and revert
+        // `claimed -> stored` BEFORE spawning any subprocess or risking a permanent `unknown`!
+        if claimed.root_pid > 0 && !self.probe.is_pid_alive(claimed.root_pid) {
+            let _ = self.store.revert_claim_to_stored(
+                &dispatch.delivery_id,
+                &self.claim_owner,
+                self.daemon_gen,
+                now,
+            );
+            let _ = self
+                .store
+                .mark_attachment_offline(&claimed.attachment_id, now);
+            drop(permit);
+            return Ok(StepOutcome::FencedOutBeforeAttempting {
+                delivery_id: dispatch.delivery_id,
+            });
+        }
+
+        let commit_res = self.store.commit_attempting(
+            &dispatch.delivery_id,
+            &self.claim_owner,
+            self.daemon_gen,
+            dispatch.expected_attachment_gen,
+            &dispatch.attempt_id,
+            &dispatch.rendered_envelope_sha256,
+            now,
+        );
+        let committed = match commit_res {
+            Ok(c) => c,
+            Err(err) => {
+                // Immediately revert `claimed -> stored` so a transient commit failure never
+                // strands the recipient's lane until daemon restart (`M2`).
+                let _ = self.store.revert_claim_to_stored(
+                    &dispatch.delivery_id,
+                    &self.claim_owner,
+                    self.daemon_gen,
+                    now,
+                );
+                drop(permit);
+                return Err(err);
+            }
+        };
+
+        if !committed {
+            drop(permit);
+            return Ok(StepOutcome::FencedOutBeforeAttempting {
+                delivery_id: dispatch.delivery_id,
+            });
+        }
+
+        if !self.hooks.after_attempting_commit(&dispatch) {
+            drop(permit);
+            return Ok(StepOutcome::SimulatedCrashAfterAttempting {
+                delivery_id: dispatch.delivery_id,
+                attempt_id: dispatch.attempt_id,
+            });
+        }
+
+        // Hold `permit` right into `deliver_with_handoff`; the deliverer invokes the callback
+        // immediately once native handoff initiation completes (before waiting for `/ack`).
+        let outcome = self
+            .deliverer
+            .deliver_with_handoff(&dispatch, Box::new(move || drop(permit)));
+        self.hooks.after_native_write(&dispatch, &outcome);
+
+        // Compute post-handoff timestamp so retry backoff is NEVER already expired on return (`H3`).
+        let finish_now = self.clock.now_secs().max(now);
+
+        let persist_res: Result<DeliveryStatus, StoreError> = match outcome {
+            DeliveryAttemptOutcome::Accepted {
+                native_corr_id,
+                guidance_delivered,
+            } => {
+                let status = self.store.record_attempt_accepted(
+                    &dispatch.delivery_id,
+                    &dispatch.attempt_id,
+                    native_corr_id.as_deref(),
+                    finish_now,
+                );
+                if status.is_ok() && dispatch.restore_guidance && guidance_delivered {
+                    let _ = self
+                        .store
+                        .ack_guidance(&dispatch.conversation_id, dispatch.compaction_epoch);
+                }
+                status
+            }
+            DeliveryAttemptOutcome::RetryableError {
+                reason,
+                retry_after_secs,
+            } => {
+                let shift = u32::try_from(claimed.attempt_count.clamp(0, 5)).unwrap_or(0);
+                let backoff = retry_after_secs
+                    .max(1)
+                    .saturating_mul(1i64 << shift)
+                    .min(60);
+                let status = self.store.record_attempt_retryable(
+                    &dispatch.delivery_id,
+                    &dispatch.attempt_id,
+                    &reason,
+                    finish_now.saturating_add(backoff),
+                    finish_now,
+                );
+                // If the registered root PID exited during handoff, transition offline (`H3`).
+                if claimed.root_pid > 0 && !self.probe.is_pid_alive(claimed.root_pid) {
+                    let _permit = self.barrier.acquire(&claimed.recipient_conv_id);
+                    let _ = self
+                        .store
+                        .mark_attachment_offline(&claimed.attachment_id, finish_now);
+                }
+                status
+            }
+            DeliveryAttemptOutcome::Uncertain { reason } => self.store.record_attempt_unknown(
+                &dispatch.delivery_id,
+                &dispatch.attempt_id,
+                &reason,
+                finish_now,
+            ),
+        };
+
+        // Fallback safety (`Medium 7`): if persisting the primary attempt outcome failed
+        // unexpectedly, try settling the row to `unknown` so the lane never stays stuck in `attempting`.
+        let final_status = match persist_res {
+            Ok(status) => status,
+            Err(err) => {
+                let _ = self.store.record_attempt_unknown(
+                    &dispatch.delivery_id,
+                    &dispatch.attempt_id,
+                    &format!("failed to persist primary attempt outcome: {err}"),
+                    finish_now,
+                );
+                return Err(err);
+            }
+        };
+
+        Ok(StepOutcome::Dispatched {
+            delivery_id: dispatch.delivery_id,
+            attempt_id: dispatch.attempt_id,
+            final_status,
+        })
+    }
+}
+
+/// Renders a single Callyard delivery envelope with anti-header-forgery framing and
+/// post-compaction guidance metadata (`ADR-0004`, `ADR-0009`).
+pub fn build_dispatch(claimed: &ClaimedDelivery) -> DeliveryDispatch {
+    let rendered_text = if claimed.msg_type == MessageType::Operator {
+        format_operator_notice(&claimed.short_id, &claimed.body)
+    } else {
+        format_incoming_message(
+            &claimed.sender_name,
+            &claimed.short_id,
+            claimed.msg_type,
+            claimed.reply_to_short_id.as_deref(),
+            &claimed.other_recipients,
+            &claimed.body,
+            DEFAULT_INLINE_BODY_LIMIT,
+        )
+    };
+    let rendered_envelope_sha256 = sha256_hex(rendered_text.as_bytes());
+    let restore_guidance = claimed.guidance_delivered_epoch < claimed.compaction_epoch;
+    let guidance_text = restore_guidance.then(|| STANDING_GUIDANCE.to_string());
+
+    DeliveryDispatch {
+        delivery_id: claimed.delivery_id.clone(),
+        attempt_id: format!("atm-{}", Uuid::now_v7().simple()),
+        msg_id: claimed.msg_id.clone(),
+        short_id: claimed.short_id.clone(),
+        msg_type: claimed.msg_type,
+        harness: claimed.harness.clone(),
+        conversation_id: claimed.recipient_conv_id.clone(),
+        native_session_id: claimed.native_session_id.clone(),
+        attachment_id: claimed.attachment_id.clone(),
+        expected_attachment_gen: claimed.expected_attachment_gen,
+        recipient_epoch: claimed.recipient_epoch,
+        recipient_name: claimed.recipient_name.clone(),
+        rendered_text,
+        rendered_envelope_sha256,
+        restore_guidance,
+        compaction_epoch: claimed.compaction_epoch,
+        guidance_text,
+        endpoint_meta: claimed.endpoint_meta.clone(),
+    }
+}

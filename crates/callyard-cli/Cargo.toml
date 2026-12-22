@@ -10,8 +10,16 @@ path = "src/main.rs"
 
 [dependencies]
 callyard-daemon.workspace = true
+callyard-harnesses.workspace = true
 callyard-protocol.workspace = true
+callyard-store.workspace = true
 clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -41,7 +41,7 @@ echo "==> [1/5] Empty/uncompleted future gates must fail closed (isolated + cumu
 EMPTY_FIX="$TMP_WORK/empty"
 mkdir -p "$EMPTY_FIX/scripts"
 cp scripts/verify-milestone.sh "$EMPTY_FIX/scripts/verify-milestone.sh"
-for fn in check_m1a check_m1b; do
+for fn in check_m1a check_m1b check_m2a; do
   if out="$(run_verifier_fn "$EMPTY_FIX" "$fn" 2>&1)"; then
     die "unexpected isolated pass on empty repo for $fn"
   fi
@@ -50,7 +50,7 @@ for fn in check_m1a check_m1b; do
   pass_msg "isolated fail [$fn on empty repo]: $fail_line"
 done
 
-for fn in check_m2a check_m2b check_m3 check_m4 check_m5 check_m6 check_m7a check_m7b check_m7c check_m7d; do
+for fn in check_m2b check_m3 check_m4 check_m5 check_m6 check_m7a check_m7b check_m7c check_m7d; do
   if out="$(run_verifier_fn "$ROOT_DIR" "$fn" 2>&1)"; then
     die "unexpected isolated pass on untouched repo for $fn"
   fi
@@ -59,12 +59,12 @@ for fn in check_m2a check_m2b check_m3 check_m4 check_m5 check_m6 check_m7a chec
   pass_msg "isolated fail [$fn]: $fail_line"
 done
 
-if out="$("${BASH:-/bin/bash}" ./scripts/verify-milestone.sh m2a 2>&1)"; then
-  die "unexpected cumulative pass for ./scripts/verify-milestone.sh m2a on pre-M2a repo"
+if out="$("${BASH:-/bin/bash}" ./scripts/verify-milestone.sh m2b 2>&1)"; then
+  die "unexpected cumulative pass for ./scripts/verify-milestone.sh m2b on pre-M2b repo"
 fi
 fail_line="$(printf '%s\n' "$out" | grep '^FAIL:' | tail -n 1 || true)"
-[[ -n "$fail_line" ]] || die "cumulative failure for m2a produced no FAIL: diagnostic (output was: $out)"
-pass_msg "cumulative fail [verify-milestone.sh m2a]: $fail_line"
+[[ -n "$fail_line" ]] || die "cumulative failure for m2b produced no FAIL: diagnostic (output was: $out)"
+pass_msg "cumulative fail [verify-milestone.sh m2b]: $fail_line"
 
 echo "==> [2/5] Building realistic non-stub M1a + M1b passing fixture in disposable temp dir"
 FIX="$TMP_WORK/fixture"

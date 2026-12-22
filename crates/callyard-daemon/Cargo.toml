@@ -5,7 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+callyard-harnesses.workspace = true
 callyard-protocol.workspace = true
+callyard-store.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+sha1.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

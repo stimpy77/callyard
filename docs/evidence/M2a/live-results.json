@@ -1,0 +1,92 @@
+[
+  {
+    "case_id": "m2a-live-dev-install-and-hook-latency",
+    "version": "callyard=callyard 0.1.0-dev; claude=2.1.354 (Claude Code); codex=codex-cli 0.179.0",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M2a/live-claude-codex.md",
+    "observations": {
+      "dev_install_rc": 0,
+      "sandbox_enabled": true,
+      "allow_unix_sockets_broker_only": true,
+      "user_hook_preserved": true,
+      "durable_intent_completed": true,
+      "claude_plugin_installed": true,
+      "codex_hooks_and_skill_installed": true,
+      "claude_unjoined_hook_latency_ms": [
+        7.83,
+        7.12,
+        5.55,
+        5.54,
+        4.68
+      ],
+      "codex_unjoined_hook_latency_ms": [
+        4.67,
+        4.19,
+        4.45,
+        3.49,
+        3.08
+      ],
+      "max_unjoined_hook_latency_ms": 7.83
+    }
+  },
+  {
+    "case_id": "m2a-live-daemon-zero-tcp-and-confirm",
+    "version": "callyard=callyard 0.1.0-dev",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M2a/live-claude-codex.md",
+    "observations": {
+      "daemon_tcp_listen_ports": 0,
+      "daemon_lock_in_state_dir": true,
+      "three_sockets_bound": true,
+      "unconfirmed_rejected": true,
+      "detached_script_pty_bypass_rejected": true,
+      "confirm_rc": 0,
+      "confirmed_apply_rc": 0,
+      "retention_days_after": "45"
+    }
+  },
+  {
+    "case_id": "m2a-live-claude-codex-roundtrip",
+    "version": "callyard=callyard 0.1.0-dev; claude=2.1.354 (Claude Code); codex=codex-cli 0.179.0",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M2a/live-claude-codex.md",
+    "observations": {
+      "claude_sandboxed_without_allowed_tools_bash": true,
+      "sandbox_mode_derived_without_env_override": true,
+      "both_os_isolated_in_list": true,
+      "zero_hook_state_files_on_disk": true,
+      "joined_claude_ticket_mint_ms": [
+        27.06
+      ],
+      "joined_codex_relay_ms": [
+        22.52,
+        25.33
+      ],
+      "joined_hook_max_latency_ms": 27.06,
+      "claude_sent_type2": true,
+      "codex_idle_stdin_bytes": 0,
+      "codex_replied_sum_42": true,
+      "parent_status": "replied",
+      "obligation_state": "replied",
+      "reply_delivered_to_claude_status": "accepted",
+      "show_framed_and_included_deliveries": true
+    }
+  },
+  {
+    "case_id": "m2a-live-kill9-recovery-and-dev-uninstall",
+    "version": "callyard=callyard 0.1.0-dev",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M2a/live-claude-codex.md",
+    "observations": {
+      "real_pre_submit_kill9_zero_before_one_after": true,
+      "real_mid_delivery_kill9_was_attempting": true,
+      "real_mid_delivery_recovered_to_unknown": true,
+      "real_mid_delivery_zero_duplicate_resend": true,
+      "uncertain_attempt_id_preserved": true,
+      "leave_both_ok": true,
+      "dev_uninstall_rc": 0,
+      "user_hook_survived_surgical_uninstall": true,
+      "installed_files_cleaned": true
+    }
+  }
+]

@@ -1,6 +1,6 @@
 # Milestone M2a — Minimal Core, Fake-Adapter Failure Suite, Retention Sweep, `confirm`, Dev Installer & First Claude↔Codex Conversation
 
-- **Status:** `NOT_STARTED`
+- **Status:** `AWAITING_REVIEW`
 - **Spec Step:** Build Order Step 2a (split from M2 per `ADR-0002` & `ADR-0004`)
 - **Predecessor Tag:** `milestone/m1b`
 - **Target Tag:** `milestone/m2a`
@@ -47,14 +47,14 @@ Deliver the **smallest complete, crash-safe, authenticated end-to-end messaging 
 - Terminal hosts, minimal `launchd` agent, & `brb` (`M3`)
 
 ## Task Checklist
-- [ ] `M2a-01`: Implement `callyard-protocol` wire RPC (+ HTTP-over-UDS if `ADR-0006` requires) and `op_id` idempotency framing.
-- [ ] `M2a-02`: Implement `callyard-store` SQLite WAL + `synchronous=FULL` + core schema migrations + clock-controlled 30-day retention sweep.
-- [ ] `M2a-03`: Implement `callyard-daemon` UDS listener with socket hygiene, speaking-session auth (`ADR-0008`), per-principal ACLs, hybrid operator gate (`ADR-0007`), bounded `standard`/`relaxed`/`yolo` + cold-start `--dangerously-skip-guardrails` auth, `confirm`, and target `--session`/`--for`.
-- [ ] `M2a-04`: Implement 1-envelope-per-submission commit-before-I/O delivery worker, orthogonal `HoldFlags`, separate Type-5 lane, inbox-only handoff, CLI `op_id` auto-retry + `callyard op`, `show` delivery status, and dispatch barrier.
-- [ ] `M2a-05`: Write and pass all 10 **deterministic fake-adapter failure, inbox-only, YOLO-auth, and retention-sweep tests** (zero ignored tests).
-- [ ] `M2a-06`: Implement compiled `claude.rs` & `codex.rs` adapters with integration test, strict 150 ms total-round-trip hook handlers, and durable-intent reversible `dev-install`/`dev-uninstall`.
-- [ ] `M2a-07`: Run live interactive Claude↔Codex exchange outside `cmux 2` (join, send, `show` status, reply, leave, `kill -9` before & after submission, unjoined hook latency) and rerun relevant `M1a` probes if harness versions bumped.
-- [ ] `M2a-08`: Save redacted evidence + `docs/evidence/M2a/live-results.json`, pass `./scripts/verify-milestone.sh m2a`, update `docs/STATUS.md`, fill Review Packet, commit, tag `milestone/m2a`, and pause for operator review.
+- [x] `M2a-01`: Implement `callyard-protocol` wire RPC (+ HTTP-over-UDS if `ADR-0006` requires) and `op_id` idempotency framing.
+- [x] `M2a-02`: Implement `callyard-store` SQLite WAL + `synchronous=FULL` + core schema migrations + clock-controlled 30-day retention sweep.
+- [x] `M2a-03`: Implement `callyard-daemon` UDS listener with socket hygiene, speaking-session auth (`ADR-0008`), per-principal ACLs, hybrid operator gate (`ADR-0007`), bounded `standard`/`relaxed`/`yolo` + cold-start `--dangerously-skip-guardrails` auth, `confirm`, and target `--session`/`--for`.
+- [x] `M2a-04`: Implement 1-envelope-per-submission commit-before-I/O delivery worker, orthogonal `HoldFlags`, separate Type-5 lane, inbox-only handoff, CLI `op_id` auto-retry + `callyard op`, `show` delivery status, and dispatch barrier.
+- [x] `M2a-05`: Write and pass all 10 **deterministic fake-adapter failure, inbox-only, YOLO-auth, and retention-sweep tests** (zero ignored tests) + 6 additional channel-isolation, ticket-retry, fast-fail, plugin-HTTP, and Codex-resume-barrier tests (16 total in `m2a_failures.rs`; 60 workspace tests total).
+- [x] `M2a-06`: Implement compiled `claude.rs` & `codex.rs` adapters with integration test, strict 150 ms total-round-trip hook handlers, and durable-intent reversible `dev-install`/`dev-uninstall`.
+- [x] `M2a-07`: Run live interactive Claude↔Codex exchange outside `cmux 2` (sandboxed Claude without `--allowedTools Bash` + sandboxed Codex, join, send, `show` status, reply, leave, real pre-submission & mid-delivery `kill -9` via `CodexUdsProxy`, unjoined & joined hook latency) and record verified profile-integrity evidence.
+- [x] `M2a-08`: Save redacted evidence + `docs/evidence/M2a/live-results.json`, pass `./scripts/verify-milestone.sh m2a` & `/bin/bash ./scripts/test-verifier.sh`, pass independent cross-vendor audit (`claude-opus-5-6 --effort xhigh`, Rounds 1–5 → `VERDICT: APPROVE`), update `docs/STATUS.md`, fill Review Packet, commit, tag `milestone/m2a`, and pause for operator review.
 
 ## Hard Exit Gate
 ```sh
@@ -62,15 +62,33 @@ Deliver the **smallest complete, crash-safe, authenticated end-to-end messaging 
 ```
 Must pass:
 1. All `m1b` checks green.
-2. Compiled `.rs` `claude` and `codex` adapters exist and execute in `callyard-harnesses` integration tests.
-3. All required stable test IDs (`m2a_crash_*`, `m2a_idempotency_*`, `m2a_yolo_*`, `m2a_retention_*`, `m2a_inbox_*`) **actually execute and pass** (0 ignored, >= 1 passed per pattern).
-4. Valid structured `docs/evidence/M2a/live-results.json` with passing cases and path-redacted evidence files under `docs/evidence/M2a/`.
+2. Compiled `.rs` `claude` and `codex` adapters exist and execute in `callyard-harnesses` integration tests (`>= 3` each).
+3. All required stable test IDs (`m2a_crash_*`, `m2a_idempotency_*`, `m2a_yolo_*`, `m2a_retention_*`, `m2a_inbox_*`, `m2a_dispatch_barrier_*`, `m2a_reply_*`, `m2a_call_ticket_*`, `m2a_plugin_*`, `m2a_security_*`, `m2a_disconnected_*`, plus `callyard-store` and `callyard-cli`) **actually execute and pass** (0 ignored).
+4. Valid structured `docs/evidence/M2a/live-results.json` with all 4 passing live cases and path-redacted evidence files under `docs/evidence/M2a/`.
 
 ## Review Packet
-*(Populated upon completion before tagging `milestone/m2a`.)*
 
 - **Review Command:** `git diff milestone/m1b..milestone/m2a`
-- **Commit Range:** *(pending)*
-- **Verification Evidence:** *(pending)*
-- **ADRs Created / Updated:** *(pending)*
+- **Commit Range:** `milestone/m1b..milestone/m2a`
+- **Verification Evidence:**
+  - `docs/evidence/M2a/live-results.json` — 4/4 live cases passed against compiled `callyard 0.1.0-dev`, `claude 2.1.354`, `codex-cli 0.179.0`:
+    1. `m2a-live-dev-install-and-hook-latency`: cold `dev-install`, `sandbox.enabled=true`, `allowUnixSockets=[broker.sock]` only, pre-existing Claude user hook preserved, unjoined hook latency `<= 7.83 ms` (ceiling 150 ms).
+    2. `m2a-live-daemon-zero-tcp-and-confirm`: 0 listening TCP ports, `daemon.lock` in persistent `state_dir`, 3-socket separation (`broker.sock`, `hook.sock`, `plugin.sock`), live detached `script` PTY negative control rejected (`NotOperatorTerminal`), outside `tmux` terminal OOB `callyard confirm` end-to-end.
+    3. `m2a-live-claude-codex-roundtrip`: sandboxed Claude Code (`--permission-mode default`, NO `--allowedTools Bash`, real `PreToolUse` single-use ticket auto-approval, SPEC flag order `send @codex --type 2`) ↔ sandboxed Codex (`workspace-write`, `0` idle stdin bytes, `hook.sock` relay), `sandbox_mode` derived strictly from live process args & layered config files without env overrides, both OS-isolated in `callyard list`, `0` disk `hook-state/` token files, real joined hook latencies `27.06 ms` (Claude ticket mint) & `22.52–25.33 ms` (Codex relay, ceiling 150 ms), Type-2 request → Type-3 reply closing obligation → `show` framed with `"  | "` and per-recipient delivery status.
+    4. `m2a-live-kill9-recovery-and-dev-uninstall`: real pre-submission `kill -9` (`0` forwards before kill → `1` forward & `accepted` after restart), real mid-delivery `kill -9` while SQLite `status='attempting'` after `thread/queue/add` hit wire (`attempting -> unknown`, `uncertain_attempt_id` preserved, strictly `1` proxy forward = zero duplicate resend), surgical `dev-uninstall` preserving pre-existing user hooks, `0600` modes, symlinks, and pre-existing sockets while removing only Callyard's exact recorded entries.
+  - `docs/evidence/M2a/live-claude-codex.md` — redacted full live execution log with computed pre/post SHA-256 profile-integrity audit (`~/.codex` unchanged, `~/.claude/settings.json` unchanged, `~/.claude.json` guard verified clean).
+  - `docs/evidence/M2a/verify-m2a.log` — full `./scripts/verify-milestone.sh m2a` verification output + per-crate `cargo test --workspace` summary (`60` Rust workspace tests passed, `0` ignored, `clippy -D warnings` clean, `cargo fmt --check` clean; `/bin/bash ./scripts/test-verifier.sh` passed).
+- **Security & Architecture Highlights (including Round 1–4 Cross-Vendor Review Remediation):**
+  - 3-socket OS-enforced isolation: `broker.sock` (ONLY socket in Claude `allowUnixSockets`; accepts verified outside operators or single-use `PreToolUse` call tickets only — zero reusable `hook_token`, zero `origin_kind: "composer"`), `hook.sock` (never allowlisted in either sandbox; requires genuine `callyard` binary via kernel `proc_pidpath` + verified harness executable + single-use `tool_use_id` for Codex relay; zero disk token files), `plugin.sock` (never allowlisted; `plugin_cap_hash` strictly separated from `auth_cap_hash`, `peer.pid == att.root_pid`, verified `claude` binary, live-PID takeover refused, exclusive `OperatorSurface::ClaudeComposer` elevation).
+  - Fail-closed positive operator-terminal ancestry & env verification (`ADR-0004`, `ADR-0007`): requires verified interactive terminal host (`tmux`, `rex`, `cmux`, `login`, `sshd`, `sshd-session`, `Terminal`, `iTerm2`, `Ghostty`, etc.) in complete chain to PID 1 (live-verified blocking detached `script` PTY bypass), separates OS env from argv via paired `ps ww`/`ps eww` (failing closed on empty/redacted env and checking `AI_AGENT` + all harness prefixes), and fails closed on unreadable `node`/`bun`/`deno` runtime args or wrapped `pi`/`omp`/`claude`/`codex`/`agy`/`opencode` invocations.
+  - Single shared CLI/hook parser (`parse_agent_cli_to_rpc`) guaranteeing identical `RpcMethod` + `canonical_request_digest` across all SPEC flag orders (`send @codex --type 2`, `reply k7q ready --note ...`) and rejecting operator-only flags (`--session`, `--reclaim`, `--for`, `--confirmation-id`) from agent hooks.
+  - Real layered `sandbox_mode` derivation (zero env shortcuts): honors Codex `-s`/`--sandbox` (including attached short flags `-s<val>`/`-c<kv>`/`-p<val>`), `-c`/`--config sandbox_mode=...`, `-p`/`--profile`, user & project `.codex/config.toml` profiles, plus Claude user/project/local/`--settings`/`--setting-sources` layers, falling back to `unknown` conservatively on unreadable `ps` cmdline or parse errors.
+  - Atomic symlink-safe, mode-preserving (`0600`), `fsync`-before-`rename` config writes in `dev-install`/`dev-uninstall`, recording `broker.sock` in `added_unix_sockets` only when Callyard inserted it.
+  - Dedicated 3-thread delivery architecture: `operator_priority` worker, `peer` worker, and separate Codex `Unknown` reconciliation thread with exponential backoff (`5s..120s`), attempt cap (`8`), store-error backoff preservation, and one WS connection per session; `barrier -> guardrails -> store` lock ordering with cumulative 3 s pre-write barrier deadline and full 10 s post-write ack timeout; Codex `"not loaded"` `thread/resume` always returns `RetryableError` (dropping cleanly if recipient left) so retries re-acquire the dispatch barrier; pre-attempting dead-PID check; synchronized `PluginHub` `record_ack` + `EVENT_SENT` 250 ms settle state machine; `register.js` pre-enqueue proof gating.
+- **Independent Cross-Vendor Audit:** **`VERDICT: APPROVE`** — Anthropic `claude-opus-5-6 --effort xhigh` across 5 rounds (implementer: Google Gemini; reviewer: Anthropic; note: `claude-opus-5-6` is newer than the current `~/dev/MODEL-COMPARISON.md` catalog). Reviewer independently executed `cargo test --workspace` (`60` passed, `0` failed, `0` ignored), `./scripts/verify-milestone.sh m2a`, and `/bin/bash ./scripts/test-verifier.sh`, verified fresh live evidence timestamps postdate the last source edit, and noted 4 non-blocking Low follow-ups queued for `M2b`/`M3`:
+  1. Document the single-transaction `attempting -> dropped` shortcut (equivalent to `attempting -> failed_retryable -> dropped` when recipient membership already left) in `ADR-0004` & `DeliveryStatus::can_transition_to`.
+  2. Probe Codex `thread/resume` persistence across separate WS connections by `M3`.
+  3. Account for project trust & parent-directory `.codex/config.toml` precedence (taking the weaker isolation label when untrusted) in `hook.rs`.
+  4. Add dedicated unit tests for `PluginHub` `record_ack`/timeout & `EVENT_SENT` races, attached `-p<val>`, and unreadable project `.codex/config.toml`.
+- **ADRs Created / Updated:** No new ADRs required; implements `ADR-0001` through `ADR-0011` (with the `attempting -> dropped` single-tx shortcut noted above for `M2b` doc/state-table sync).
 - **Operator Sign-Off:** `PENDING`

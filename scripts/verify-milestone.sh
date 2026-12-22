@@ -2084,15 +2084,22 @@ check_m2a() {
   echo "==> [M2a] Minimal core, executed fake-adapter tests, compiled Claude/Codex adapters & live verdicts"
   require_rust_module "crates/callyard-harnesses/src/claude" "Claude harness adapter"
   require_rust_module "crates/callyard-harnesses/src/codex" "Codex harness adapter"
-  require_executed_tests callyard-store "" 1 "callyard-store"
-  require_executed_tests callyard-harnesses "claude" 1 "callyard-harnesses::claude"
-  require_executed_tests callyard-harnesses "codex" 1 "callyard-harnesses::codex"
-  require_executed_tests callyard-daemon "m2a_crash_" 1 "callyard-daemon::m2a_crash_"
+  require_executed_tests callyard-store "" 4 "callyard-store"
+  require_executed_tests callyard-harnesses "claude" 3 "callyard-harnesses::claude"
+  require_executed_tests callyard-harnesses "codex" 3 "callyard-harnesses::codex"
+  require_executed_tests callyard-cli "" 7 "callyard-cli"
+  require_executed_tests callyard-daemon "m2a_crash_" 3 "callyard-daemon::m2a_crash_"
   require_executed_tests callyard-daemon "m2a_idempotency_" 1 "callyard-daemon::m2a_idempotency_"
   require_executed_tests callyard-daemon "m2a_yolo_" 1 "callyard-daemon::m2a_yolo_"
   require_executed_tests callyard-daemon "m2a_retention_" 1 "callyard-daemon::m2a_retention_"
   require_executed_tests callyard-daemon "m2a_inbox_" 1 "callyard-daemon::m2a_inbox_"
-  validate_live_results_json "docs/evidence/M2a/live-results.json" "docs/evidence/M2a" 2
+  require_executed_tests callyard-daemon "m2a_dispatch_barrier_" 1 "callyard-daemon::m2a_dispatch_barrier_"
+  require_executed_tests callyard-daemon "m2a_reply_" 1 "callyard-daemon::m2a_reply_"
+  require_executed_tests callyard-daemon "m2a_call_ticket_" 1 "callyard-daemon::m2a_call_ticket_"
+  require_executed_tests callyard-daemon "m2a_plugin_" 2 "callyard-daemon::m2a_plugin_"
+  require_executed_tests callyard-daemon "m2a_security_" 1 "callyard-daemon::m2a_security_"
+  require_executed_tests callyard-daemon "m2a_disconnected_" 1 "callyard-daemon::m2a_disconnected_"
+  validate_live_results_json "docs/evidence/M2a/live-results.json" "docs/evidence/M2a" 4
   check_evidence_redacted
 }
 

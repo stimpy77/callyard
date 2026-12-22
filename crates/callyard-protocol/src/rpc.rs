@@ -1,0 +1,891 @@
+//! Versioned length-prefixed JSON-RPC wire protocol, `op_id` idempotency digests,
+//! per-mode isolation classification (`ADR-0007`), and HTTP-over-UDS Claude plugin schemas
+//! (`ADR-0006`).
+
+use std::io::{self, Read, Write};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::types::{DeliveryStatus, GuardrailMode, HoldFlags, MessageType, PROTOCOL_VERSION};
+
+/// Maximum allowed serialized frame size on the local UDS RPC socket (1 MiB).
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Framing and serialization errors for length-prefixed UDS RPC.
+#[derive(Debug, Error)]
+pub enum FrameError {
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("empty RPC frame (length 0)")]
+    EmptyFrame,
+    #[error("RPC frame size {actual} exceeds maximum {MAX_FRAME_BYTES} bytes")]
+    FrameTooLarge { actual: usize },
+    #[error("JSON codec error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Writes a single length-prefixed (`u32` big-endian) JSON frame and flushes.
+pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> Result<(), FrameError> {
+    let payload = serde_json::to_vec(value)?;
+    if payload.is_empty() {
+        return Err(FrameError::EmptyFrame);
+    }
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(FrameError::FrameTooLarge {
+            actual: payload.len(),
+        });
+    }
+    let len = u32::try_from(payload.len()).map_err(|_| FrameError::FrameTooLarge {
+        actual: payload.len(),
+    })?;
+    writer.write_all(&len.to_be_bytes())?;
+    writer.write_all(&payload)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Reads a single length-prefixed (`u32` big-endian) JSON frame.
+pub fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<T, FrameError> {
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf)?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 {
+        return Err(FrameError::EmptyFrame);
+    }
+    if len > MAX_FRAME_BYTES {
+        return Err(FrameError::FrameTooLarge { actual: len });
+    }
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload)?;
+    let decoded = serde_json::from_slice(&payload)?;
+    Ok(decoded)
+}
+
+/// Computes lowercase hex SHA-256 of arbitrary bytes.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+/// Computes a deterministic SHA-256 digest of a canonical `RpcMethod` payload for
+/// `op_id` idempotency verification (`ADR-0004`).
+pub fn canonical_request_digest(method: &RpcMethod) -> Result<String, serde_json::Error> {
+    let value = serde_json::to_value(method)?;
+    let canonical = canonicalize_json(&value);
+    let encoded = serde_json::to_vec(&canonical)?;
+    Ok(sha256_hex(&encoded))
+}
+
+/// Computes a deterministic SHA-256 digest binding a `PreToolUse` command invocation
+/// to the exact mutating CLI arguments (`ADR-0008`).
+pub fn canonical_command_sha256(args: &[String]) -> String {
+    let encoded = serde_json::to_vec(args).unwrap_or_default();
+    sha256_hex(&encoded)
+}
+
+fn canonicalize_json(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let mut out = serde_json::Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                out.insert(k.clone(), canonicalize_json(v));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize_json).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Empirical per-mode OS isolation classification (`ADR-0007`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationBoundary {
+    /// Write-confined sandbox (`claude sandbox-enabled`, `codex default`/`workspace-write`).
+    /// Note: `$HOME` and `/tmp` `0600` files remain readable inside these sandboxes.
+    OsIsolatedWriteConfined,
+    /// Read/write-confined outside workspace & `/tmp` (`agy sandbox` default perms).
+    OsIsolatedReadWriteConfined,
+    /// Unsandboxed mode (`claude default`, `codex danger-full-access`, `agy default`, etc.).
+    NoOsIsolationBestEffort,
+    /// Direct interactive human operator terminal.
+    OperatorTerminal,
+}
+
+impl IsolationBoundary {
+    /// Transparent user-facing label required by `ADR-0004` & `ADR-0007`.
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::OsIsolatedWriteConfined => {
+                "OS-isolated (write-confined; 0600 files remain readable)"
+            }
+            Self::OsIsolatedReadWriteConfined => {
+                "OS-isolated (read/write-confined outside workspace & /tmp)"
+            }
+            Self::NoOsIsolationBestEffort => {
+                "no OS isolation boundary (best-effort human-intent gating)"
+            }
+            Self::OperatorTerminal => "operator terminal",
+        }
+    }
+
+    /// Returns `true` when this mode lacks an OS isolation boundary.
+    pub const fn lacks_os_isolation(self) -> bool {
+        matches!(self, Self::NoOsIsolationBestEffort)
+    }
+}
+
+/// Classifies a `(harness, sandbox_mode, permission_mode)` tuple according to `ADR-0007`.
+pub fn classify_isolation(
+    harness: &str,
+    sandbox_mode: &str,
+    permission_mode: &str,
+) -> IsolationBoundary {
+    let h = harness.trim().to_ascii_lowercase();
+    let s = sandbox_mode.trim().to_ascii_lowercase();
+    let p = permission_mode.trim().to_ascii_lowercase();
+
+    match h.as_str() {
+        "operator" => IsolationBoundary::OperatorTerminal,
+        "claude" => {
+            if s == "sandbox-enabled" {
+                IsolationBoundary::OsIsolatedWriteConfined
+            } else {
+                IsolationBoundary::NoOsIsolationBestEffort
+            }
+        }
+        "codex" => {
+            if s == "default" || s == "workspace-write" {
+                IsolationBoundary::OsIsolatedWriteConfined
+            } else {
+                IsolationBoundary::NoOsIsolationBestEffort
+            }
+        }
+        "agy" => {
+            if s == "sandbox" && p != "dangerously-skip-permissions" {
+                IsolationBoundary::OsIsolatedReadWriteConfined
+            } else {
+                IsolationBoundary::NoOsIsolationBestEffort
+            }
+        }
+        _ => IsolationBoundary::NoOsIsolationBestEffort,
+    }
+}
+
+/// Stable machine-readable broker error codes (`ADR-0004`, `ADR-0007`, `ADR-0008`, `ADR-0009`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    ProtocolVersionMismatch,
+    BadRequest,
+    Unauthorized,
+    Forbidden,
+    NotOperatorTerminal,
+    ConfirmationRequired,
+    ConfirmationInvalid,
+    StaleAttachment,
+    InvalidOrReplayedTicket,
+    CommandHashMismatch,
+    PeerPidMismatch,
+    SubagentDenied,
+    NotJoined,
+    NameConflict,
+    NotFound,
+    TombstonedId,
+    IdempotencyConflict,
+    GuardrailsDenied,
+    DeliveryUnavailable,
+    Internal,
+}
+
+/// Out-of-band confirmation prompt returned when `standard` mode requires `callyard confirm <id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingConfirmationPrompt {
+    pub confirmation_id: String,
+    pub action_kind: String,
+    pub binding_sha256: String,
+    pub summary: String,
+    pub expires_at: i64,
+}
+
+/// Structured RPC error returned by the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcError {
+    pub code: ErrorCode,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<Box<PendingConfirmationPrompt>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
+}
+
+impl RpcError {
+    /// Creates a plain typed RPC error.
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            confirmation: None,
+            op_id: None,
+        }
+    }
+
+    /// Creates a `ConfirmationRequired` error carrying the pending OOB prompt details.
+    pub fn confirmation_required(prompt: PendingConfirmationPrompt) -> Self {
+        let msg = format!(
+            "operator confirmation required: run `callyard confirm {}` from an outside operator terminal ({})",
+            prompt.confirmation_id, prompt.summary
+        );
+        Self {
+            code: ErrorCode::ConfirmationRequired,
+            message: msg,
+            confirmation: Some(Box::new(prompt)),
+            op_id: None,
+        }
+    }
+}
+
+/// Untrusted caller-supplied claim metadata sent alongside an RPC request.
+///
+/// The daemon NEVER trusts these fields alone for sender identity or operator authority;
+/// it validates them against kernel `LOCAL_PEERCRED`/`LOCAL_PEERPID`, OS terminal probes,
+/// single-use call tickets, and registered active attachments (`ADR-0007`, `ADR-0008`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallerClaim {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_ticket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_sha256: Option<String>,
+    /// Advisory agent-supplied `--from` flag, always ignored by broker auth (tested for rejection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spoofed_from: Option<String>,
+}
+
+/// Top-level versioned RPC request envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcRequest {
+    pub protocol_version: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
+    #[serde(default)]
+    pub caller: CallerClaim,
+    pub method: RpcMethod,
+}
+
+impl RpcRequest {
+    /// Builds a v1 RPC request envelope.
+    pub fn new(op_id: Option<String>, caller: CallerClaim, method: RpcMethod) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            op_id,
+            caller,
+            method,
+        }
+    }
+}
+
+/// Top-level versioned RPC response envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcResponse {
+    pub protocol_version: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<RpcResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+impl RpcResponse {
+    /// Creates a successful v1 RPC response.
+    pub fn success(op_id: Option<String>, result: RpcResult) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            op_id,
+            ok: Some(result),
+            error: None,
+        }
+    }
+
+    /// Creates a failed v1 RPC response.
+    pub fn failure(op_id: Option<String>, mut err: RpcError) -> Self {
+        if err.op_id.is_none() {
+            err.op_id.clone_from(&op_id);
+        }
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            op_id,
+            ok: None,
+            error: Some(err),
+        }
+    }
+
+    /// Converts the wire envelope into a Rust `Result`.
+    pub fn into_result(self) -> Result<RpcResult, RpcError> {
+        if let Some(err) = self.error {
+            return Err(err);
+        }
+        self.ok.ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::Internal,
+                "malformed RPC response: neither `ok` nor `error` present",
+            )
+        })
+    }
+}
+
+/// All `M2a` RPC operations supported by `callyard-daemon`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", content = "params", rename_all = "snake_case")]
+pub enum RpcMethod {
+    Ping,
+    DaemonStatus,
+    ConfigList,
+    ConfigGet {
+        key: String,
+    },
+    ConfigSetGuardrails {
+        mode: GuardrailMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_id: Option<String>,
+    },
+    ConfigSetRetentionDays {
+        days: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_id: Option<String>,
+    },
+    RegisterSession {
+        harness: String,
+        profile_ns: String,
+        native_session_id: String,
+        root_pid: u32,
+        harness_version: String,
+        sandbox_mode: String,
+        permission_mode: String,
+        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default)]
+        endpoint_meta: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+    },
+    AuthorizeCall {
+        harness: String,
+        native_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachment_id: Option<String>,
+        tool_use_id: String,
+        command_sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_secs: Option<u64>,
+    },
+    JoinAs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_session: Option<String>,
+        #[serde(default)]
+        reclaim: bool,
+        #[serde(default)]
+        description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_id: Option<String>,
+    },
+    Leave {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        for_member: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_id: Option<String>,
+    },
+    List,
+    Send {
+        msg_type: MessageType,
+        recipients: Vec<String>,
+        body: String,
+    },
+    Reply {
+        target_short_id: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    Show {
+        short_id: String,
+    },
+    OpLookup {
+        op_id: String,
+    },
+    Inbox,
+    Confirm {
+        confirmation_id: String,
+    },
+    RecordCompaction {
+        harness: String,
+        native_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachment_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+    },
+    CheckGuidance {
+        harness: String,
+        native_session_id: String,
+        attachment_id: String,
+    },
+    AckGuidance {
+        harness: String,
+        native_session_id: String,
+        attachment_id: String,
+        epoch: i64,
+    },
+    ObserveDelivery {
+        delivery_id: String,
+        attempt_id: String,
+        recipient_epoch: i64,
+        native_corr_id: String,
+        envelope_sha256: String,
+        harness: String,
+        native_session_id: String,
+        attachment_id: String,
+    },
+    ObservePrompt {
+        harness: String,
+        native_session_id: String,
+        short_id: String,
+        envelope_sha256: String,
+        native_corr_id: String,
+    },
+    RecordExternalIntent {
+        kind: String,
+        target_paths: Vec<String>,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_id: Option<String>,
+    },
+    CompleteExternalIntent {
+        intent_id: String,
+        outcome: String,
+        details: String,
+    },
+    RunRetentionSweep,
+}
+
+/// Summary of a member in the yard (`callyard list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberSummary {
+    pub name: String,
+    pub description: String,
+    pub status: String,
+    pub harness: String,
+    pub harness_version: String,
+    pub sandbox_mode: String,
+    pub permission_mode: String,
+    pub isolation: IsolationBoundary,
+    pub conversation_id: String,
+    pub native_session_id: String,
+    pub membership_epoch: i64,
+    pub attachment_gen: i64,
+    pub cwd: String,
+}
+
+/// Per-recipient delivery status shown to the message sender or operator in `callyard show <id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecipientDeliveryView {
+    pub delivery_id: String,
+    pub recipient_name: String,
+    pub recipient_epoch: i64,
+    pub status: DeliveryStatus,
+    pub holds: HoldFlags,
+    pub display_status: String,
+    pub attempt_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertain_attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replied_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_short_id: Option<String>,
+}
+
+/// Single inbox item returned by `callyard inbox`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxItem {
+    pub delivery_id: String,
+    pub msg_id: String,
+    pub short_id: String,
+    pub sender_name: String,
+    pub msg_type: MessageType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_short_id: Option<String>,
+    pub status: DeliveryStatus,
+    pub holds: HoldFlags,
+    pub display_status: String,
+    pub rendered_preview: String,
+    pub created_at: i64,
+}
+
+/// Retention sweep summary counts (`M2a-02` / `M2a-05`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionSweepSummary {
+    pub retention_days: u32,
+    pub cutoff_epoch_secs: i64,
+    pub bodies_purged: usize,
+    pub tombstones_marked: usize,
+    pub idempotency_ops_deleted: usize,
+    pub call_tickets_deleted: usize,
+    pub confirmations_deleted: usize,
+    pub passes_deleted: usize,
+    pub event_log_deleted: usize,
+}
+
+/// Successful RPC payload variants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum RpcResult {
+    Pong {
+        daemon_gen: i64,
+        guardrails_mode: GuardrailMode,
+        persisted_guardrails_mode: GuardrailMode,
+    },
+    DaemonStatus {
+        machine_id: String,
+        daemon_gen: i64,
+        guardrails_mode: GuardrailMode,
+        persisted_guardrails_mode: GuardrailMode,
+        process_yolo_override: bool,
+        retention_days: u32,
+        active_members: usize,
+        registered_sessions: usize,
+    },
+    Config {
+        guardrails_mode: GuardrailMode,
+        persisted_guardrails_mode: GuardrailMode,
+        process_yolo_override: bool,
+        retention_days: u32,
+    },
+    RegisteredSession {
+        conversation_id: String,
+        attachment_id: String,
+        attachment_gen: i64,
+        hook_token: String,
+        already_joined_as: Option<String>,
+    },
+    CallTicket {
+        ticket: String,
+        attachment_id: String,
+        expires_at: i64,
+    },
+    Joined {
+        name: String,
+        conversation_id: String,
+        membership_epoch: i64,
+        description: String,
+        guardrails_mode: GuardrailMode,
+        isolation: IsolationBoundary,
+    },
+    Left {
+        name: String,
+        conversation_id: String,
+        membership_epoch: i64,
+    },
+    MemberList {
+        guardrails_mode: GuardrailMode,
+        members: Vec<MemberSummary>,
+    },
+    MessageSent {
+        msg_id: String,
+        short_id: String,
+        msg_type: MessageType,
+        sender_name: String,
+        recipients: Vec<String>,
+        delivery_ids: Vec<String>,
+    },
+    Replied {
+        msg_id: String,
+        short_id: String,
+        reply_to_short_id: String,
+        sender_name: String,
+        recipients: Vec<String>,
+        delivery_ids: Vec<String>,
+        closed_obligation: bool,
+    },
+    ShownMessage {
+        msg_id: String,
+        short_id: String,
+        sender_name: String,
+        msg_type: MessageType,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_short_id: Option<String>,
+        body: Option<String>,
+        body_purged: bool,
+        created_at: i64,
+        /// Populated for the sender or operator so they can inspect per-recipient delivery state.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deliveries: Option<Vec<RecipientDeliveryView>>,
+    },
+    OpResult {
+        op_id: String,
+        found: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cached_result: Option<Box<RpcResult>>,
+    },
+    Inbox {
+        member_name: String,
+        items: Vec<InboxItem>,
+    },
+    Confirmed {
+        confirmation_id: String,
+        action_kind: String,
+        summary: String,
+    },
+    CompactionRecorded {
+        conversation_id: String,
+        compaction_epoch: i64,
+    },
+    GuidanceCheck {
+        restore_guidance: bool,
+        compaction_epoch: i64,
+        guidance_delivered_epoch: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guidance_text: Option<String>,
+    },
+    GuidanceAcked {
+        conversation_id: String,
+        guidance_delivered_epoch: i64,
+    },
+    DeliveryObserved {
+        delivery_id: String,
+        status: DeliveryStatus,
+        preserved_uncertain_attempt_id: Option<String>,
+    },
+    PromptObserved {
+        resolved_delivery_id: Option<String>,
+        status: Option<DeliveryStatus>,
+        preserved_uncertain_attempt_id: Option<String>,
+    },
+    ExternalIntentRecorded {
+        intent_id: String,
+    },
+    ExternalIntentCompleted {
+        intent_id: String,
+        outcome: String,
+    },
+    RetentionSweep(RetentionSweepSummary),
+}
+
+// ---------------------------------------------------------------------------
+// Claude Code HTTP-over-UDS plugin payloads (`ADR-0006`, `ADR-0009`)
+// ---------------------------------------------------------------------------
+
+/// `POST /hello` body sent by Claude Code's `in-session-plugin` on `session.start`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginHelloRequest {
+    pub sid: String,
+    pub att: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+}
+
+/// `POST /hello` response returning the broker-minted attachment binding token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginHelloResponse {
+    pub ok: bool,
+    pub conversation_id: String,
+    pub attachment_id: String,
+    pub attachment_gen: i64,
+    pub hook_token: String,
+}
+
+/// NDJSON event streamed from `GET /events` to Claude Code's `in-session-plugin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginOutboundEvent {
+    pub delivery_id: String,
+    pub attempt_id: String,
+    pub short_id: String,
+    pub text: String,
+    pub envelope_sha256: String,
+    pub restore_guidance: bool,
+    pub compaction_epoch: i64,
+}
+
+/// `POST /ack` body sent by Claude Code's `in-session-plugin` after `$.prompt.submit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginAckRequest {
+    pub delivery_id: String,
+    pub attempt_id: String,
+    pub sid: String,
+    pub att: String,
+    pub ok: bool,
+    /// Explicitly true ONLY when `$.prompt.submit` synchronously rejected before enqueueing (`H2`).
+    #[serde(default)]
+    pub submit_rejected_before_enqueue: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_corr_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub guidance_included: bool,
+    #[serde(default)]
+    pub compaction_epoch: i64,
+}
+
+/// `POST /cmd` body sent by Claude Code's `in-session-plugin` on `on("command.run", { command: "callyard" })`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginCmdRequest {
+    pub sid: String,
+    pub att: String,
+    pub origin_kind: String,
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
+}
+
+/// `POST /cmd` response returned to Claude Code's `/callyard` command handler.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginCmdResponse {
+    pub ok: bool,
+    pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<ErrorCode>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_round_trip_and_numeric_message_type() {
+        let req = RpcRequest::new(
+            Some("op-123".to_string()),
+            CallerClaim::default(),
+            RpcMethod::Send {
+                msg_type: MessageType::Request,
+                recipients: vec!["@codex".to_string()],
+                body: "please review auth.rs".to_string(),
+            },
+        );
+
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &req).expect("write frame");
+
+        // Verify big-endian length prefix and numeric msg_type (`2`, never `"Request"`).
+        let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        assert_eq!(len, buf.len() - 4);
+        let raw_json = std::str::from_utf8(&buf[4..]).expect("utf8");
+        assert!(raw_json.contains("\"msg_type\":2"));
+        assert!(!raw_json.contains("\"Request\""));
+
+        let decoded: RpcRequest = read_frame(&mut buf.as_slice()).expect("read frame");
+        assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn rejects_zero_and_oversized_frames() {
+        let zero = 0u32.to_be_bytes();
+        assert!(matches!(
+            read_frame::<_, RpcRequest>(&mut zero.as_slice()),
+            Err(FrameError::EmptyFrame)
+        ));
+
+        let too_big = u32::try_from(MAX_FRAME_BYTES + 1)
+            .expect("fits u32")
+            .to_be_bytes();
+        assert!(matches!(
+            read_frame::<_, RpcRequest>(&mut too_big.as_slice()),
+            Err(FrameError::FrameTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn canonical_digest_is_deterministic_and_sensitive_to_changes() {
+        let m1 = RpcMethod::Send {
+            msg_type: MessageType::Fyi,
+            recipients: vec!["@peer".to_string()],
+            body: "hello".to_string(),
+        };
+        let m2 = RpcMethod::Send {
+            msg_type: MessageType::Fyi,
+            recipients: vec!["@peer".to_string()],
+            body: "hello".to_string(),
+        };
+        let m3 = RpcMethod::Send {
+            msg_type: MessageType::Request,
+            recipients: vec!["@peer".to_string()],
+            body: "hello".to_string(),
+        };
+
+        let d1 = canonical_request_digest(&m1).expect("digest 1");
+        let d2 = canonical_request_digest(&m2).expect("digest 2");
+        let d3 = canonical_request_digest(&m3).expect("digest 3");
+        assert_eq!(d1, d2);
+        assert_eq!(d1.len(), 64);
+        assert_ne!(d1, d3);
+    }
+
+    #[test]
+    fn classifies_isolation_per_adr_0007() {
+        assert_eq!(
+            classify_isolation("claude", "sandbox-enabled", "default"),
+            IsolationBoundary::OsIsolatedWriteConfined
+        );
+        assert_eq!(
+            classify_isolation("claude", "default", "default"),
+            IsolationBoundary::NoOsIsolationBestEffort
+        );
+        assert_eq!(
+            classify_isolation("codex", "workspace-write", "never"),
+            IsolationBoundary::OsIsolatedWriteConfined
+        );
+        assert_eq!(
+            classify_isolation("codex", "danger-full-access", "never"),
+            IsolationBoundary::NoOsIsolationBestEffort
+        );
+        assert_eq!(
+            classify_isolation("agy", "sandbox", "default"),
+            IsolationBoundary::OsIsolatedReadWriteConfined
+        );
+        assert_eq!(
+            classify_isolation("agy", "sandbox", "dangerously-skip-permissions"),
+            IsolationBoundary::NoOsIsolationBestEffort
+        );
+        assert!(
+            IsolationBoundary::NoOsIsolationBestEffort
+                .display_label()
+                .contains("no OS isolation boundary")
+        );
+    }
+}

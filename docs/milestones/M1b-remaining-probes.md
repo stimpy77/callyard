@@ -1,6 +1,6 @@
 # Milestone M1b — Remaining Empirical Probes & `pi`/`omp`/`opencode` Smoke Tests
 
-- **Status:** `AWAITING_REVIEW`
+- **Status:** `APPROVED`
 - **Spec Step:** Build Order Step 1b (split from M1 per `ADR-0002` & `ADR-0004`)
 - **Predecessor Tag:** `milestone/m1a`
 - **Target Tag:** `milestone/m1b`
@@ -78,4 +78,4 @@ Must pass `m1a` + executable scripts in `probes/m1b/` (`01-subagents-hooks-guida
   - `operator_audible_confirmation` (`--phase confirm-audible`) is operator-attested self-report bound to `run_id`, `request_id`, and UTC chronology; macOS's `Reducing interruption level` `usernoted` log line is bundle-bound (whereas `DNDClientEventBehavior`, `Delivering`, and `Not playing sound` are all `request_id`-bound).
   - `m1b-03-macos-focus-denied` uses the closed manifest schema status `known_limitation_signed_off` (matching `M1a` conventions) subject to final operator milestone sign-off below (`Operator Sign-Off: PENDING`).
   - `claude`, `codex`, and `agy` versions are cross-bound by `major.minor` against `milestone/m1a` (as well as exact equality across `M1b` groups and `ADR-0009`/`0010`); `pi`, `omp`, and `opencode` establish their initial qualified version baseline in `M1b`.
-- **Operator Sign-Off:** `PENDING`
+- **Operator Sign-Off:** `APPROVED` (`2026-12-21`)

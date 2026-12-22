@@ -1,4 +1,4 @@
-# Milestone M3 — Terminal Hosts (`cmux 2`, `tmux`, Plain), Minimal `launchd` & Restarts / `brb`
+# Milestone M3 — Terminal Hosts (`cmux 2`, `rex`, `tmux`, Plain), Minimal `launchd` & Restarts / `brb`
 
 - **Status:** `NOT_STARTED`
 - **Spec Step:** Build Order Step 3 (updated per `ADR-0004`)
@@ -6,10 +6,11 @@
 - **Target Tag:** `milestone/m3`
 
 ## Scope IN
-- **`callyard-hosts`:** Optional `TerminalHost` trait (`locate`, `validate`, `focus`, `notify_normal`, `watch_lifecycle`) with explicit fallback behavior when a host has no focus capability (`plain`):
+- **`callyard-hosts`:** Optional `TerminalHost` trait (`locate`, `validate`, `focus`, `notify_normal`, `watch_lifecycle`, plus basic OS window metadata — window ID / bundle ID / PID — to support future companion docking) with explicit fallback behavior when a host has no focus capability (`plain`):
   - `cmux2` (`cmux 2.0.0` workspaces, `CMUX_SURFACE_ID`, focus, surface validation, normal notify).
+  - `rex` (`rex 1.0.1`, API rev `31` — session/tab/pane location via `rex` CLI, surface validation, focus/raise, lifecycle detection, and explicit notification fallback if no native notify flag exists; added per operator scope addition after `M1b` sign-off).
   - `tmux` (server/session/window/pane mapping, validation, focus).
-  - `plain` (zero-capability host ensuring core works identically in plain terminals outside `cmux 2` and `tmux`; focus requests return structured resume/location info cleanly).
+  - `plain` (zero-capability host ensuring core works identically in plain terminals outside `cmux 2`, `rex`, and `tmux`; focus requests return structured resume/location info cleanly).
   - *(`cmux classic` explicitly excluded per `ADR-0001`.)*
 - **Minimal Reversible `launchd` LaunchAgent (`Claude #5` & `Codex #9`):**
   - Isolated temporary LaunchAgent plist & teardown script/subcommand so the `M3` real reboot test can start the daemon automatically at login (graduated to full manifest-driven `callyard install` in `M6`).
@@ -37,11 +38,11 @@
 - Cross-platform & federation (`M7a..d`)
 
 ## Task Checklist
-- [ ] `M3-01`: Implement `TerminalHost` trait + compiled `.rs` `cmux2`, `tmux`, and `plain` (explicit no-focus fallback) in `callyard-hosts`.
+- [ ] `M3-01`: Implement `TerminalHost` trait + compiled `.rs` `cmux2`, `rex`, `tmux`, and `plain` (explicit no-focus fallback) in `callyard-hosts`.
 - [ ] `M3-02`: Implement minimal reversible `launchd` LaunchAgent helper + boot-ID/host-instance restart cause analyzer and sleep-aware clock (distinguishing delayed login) in `callyard-daemon`.
 - [ ] `M3-03`: Implement full `callyard brb` (`prepare-restart`, `--status [run_id]`, `--cancel`, `--then` outside-terminal-only at-most-once grant, `--wait`, `departed_mid_run`, exact pre-action status check, type-5 priority lane, bounded `yolo` attribution, resume-note attribution separation, post-boot 10m welcome-back monitor via `M2b` minimal notifier) + `callyard brb --help`.
 - [ ] `M3-04`: Write executed non-ignored race & ACL tests (`m3_brb_*`): race mid-countdown join with last `ready` reply, refresh from a second terminal, interrupt invoking client on both sides of a harmless test command (launch count ≤ 1), cancel run A while B is active and A arrives late (zero shutdown work), timely type-5 delivery while older peer mail is held/backing off, accepted self-reply vs. denied cross-member readiness reply, host-only restart, delayed login, and second daemon restart during the 10-minute window (zero duplicate welcome/summary).
-- [ ] `M3-05`: Run live interactive qualification across `cmux 2`, `tmux`, and `plain` (reusing the same two planned/unplanned reboot trials across all three host fixtures where practical; real Mac reboot **agreed with and initiated by Jon**, never unattended!) and record structured verdict `docs/evidence/M3/live-results.json`.
+- [ ] `M3-05`: Run live interactive qualification across `cmux 2`, `rex`, `tmux`, and `plain` (reusing the same two planned/unplanned reboot trials across all four host fixtures where practical; real Mac reboot **agreed with and initiated by Jon**, never unattended!) and record structured verdict `docs/evidence/M3/live-results.json`.
 - [ ] `M3-06`: Save redacted evidence, pass `./scripts/verify-milestone.sh m3`, update `docs/STATUS.md`, fill Review Packet, commit, tag `milestone/m3`, pause for review.
 
 ## Hard Exit Gate
@@ -50,8 +51,8 @@
 ```
 Must pass:
 1. All `m2b` checks green.
-2. Compiled `.rs` `cmux2`, `tmux`, and `plain` modules exist and execute tests in `callyard-hosts`; `m3_brb_*` tests execute and pass in `callyard-daemon` (0 ignored).
-3. Valid structured `docs/evidence/M3/live-results.json` with redacted live evidence under `docs/evidence/M3/` proving cross-workspace `cmux 2`, `tmux`, and plain-terminal recovery across host quit, daemon kill before/after delivery, service-only restart (no false notice), and an actual operator-triggered Mac reboot with & without `brb`.
+2. Compiled `.rs` `cmux2`, `rex`, `tmux`, and `plain` modules exist and execute tests in `callyard-hosts`; `m3_brb_*` tests execute and pass in `callyard-daemon` (0 ignored).
+3. Valid structured `docs/evidence/M3/live-results.json` with redacted live evidence under `docs/evidence/M3/` proving cross-workspace `cmux 2`, `rex`, `tmux`, and plain-terminal recovery across host quit, daemon kill before/after delivery, service-only restart (no false notice), and an actual operator-triggered Mac reboot with & without `brb`.
 
 ## Review Packet
 *(Populated upon completion before tagging `milestone/m3`.)*
