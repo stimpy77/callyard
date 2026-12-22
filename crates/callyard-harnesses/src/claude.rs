@@ -461,12 +461,15 @@ pub fn classify_claude_pre_tool_use(
             reason: "Callyard denies subagent access (`ADR-0009`): only top-level root sessions may invoke callyard".to_string(),
         };
     }
-    if argv
-        .first()
-        .is_some_and(|s| s.eq_ignore_ascii_case("hook") || s.eq_ignore_ascii_case("daemon"))
-    {
+    if argv.first().is_some_and(|s| {
+        s.eq_ignore_ascii_case("hook")
+            || s.eq_ignore_ascii_case("daemon")
+            || s.eq_ignore_ascii_case("launchd")
+            || s.eq_ignore_ascii_case("dev-install")
+            || s.eq_ignore_ascii_case("dev-uninstall")
+    }) {
         return ClaudePreToolDecision::Deny {
-            reason: "Callyard denies invoking internal `hook`/`daemon` commands from agent Bash"
+            reason: "Callyard denies invoking internal/operator-only commands (`hook`/`daemon`/`launchd`/`dev-install`/`dev-uninstall`) from agent Bash"
                 .to_string(),
         };
     }
@@ -616,6 +619,22 @@ fn parse_envelope_header_short_id(line: &str) -> Option<String> {
     }
 }
 
+/// Strips a single benign trailing `2>&1` fd-merge token (preceded by horizontal whitespace
+/// at the very end of the command line) so LLM-generated `callyard ... 2>&1` commands still
+/// match `PreToolUse` without loosening `split_shell_words`'s ban on shell operators (`>`, `&`,
+/// `;`, `\n`, etc.). Quoted arguments such as `'hello 2>&1'` do not end in `2>&1` and are left
+/// untouched; compound commands such as `callyard list; evil 2>&1` or `callyard list 2>&1\nevil`
+/// are still rejected by `split_shell_words`.
+fn strip_benign_trailing_stderr_merge(command: &str) -> &str {
+    let trimmed = command.trim_end_matches([' ', '\t']);
+    if let Some(prefix) = trimmed.strip_suffix("2>&1")
+        && prefix.ends_with([' ', '\t'])
+    {
+        return prefix.trim_end_matches([' ', '\t']);
+    }
+    command
+}
+
 /// Parses a single shell command line and returns the normalized `callyard` / `cyrd` argument vector
 /// (starting at the subcommand, e.g. `["send", "@codex", "hello"]`) iff the command is a clean,
 /// non-compound invocation of `callyard` or `cyrd` (`C1`).
@@ -624,12 +643,14 @@ fn parse_envelope_header_short_id(line: &str) -> Option<String> {
 /// - Leading `VAR=val` or `env` prefixes (`DYLD_INSERT_LIBRARIES=...`, `PATH=...`),
 /// - Arbitrary third-party paths ending in `/callyard` (only bare `callyard`/`cyrd` or exact
 ///   `expected_callyard_bin` are accepted),
-/// - Unquoted newlines, semicolons, pipes, redirections, command substitutions, or `$VAR` expansions.
+/// - Unquoted newlines, semicolons, pipes, redirections, command substitutions, or `$VAR` expansions
+///   (except a single benign trailing ` 2>&1` which is stripped before rebuilding argv).
 pub fn extract_callyard_argv(
     command: &str,
     expected_callyard_bin: Option<&Path>,
 ) -> Option<Vec<String>> {
-    let tokens = split_shell_words(command)?;
+    let clean = strip_benign_trailing_stderr_merge(command);
+    let tokens = split_shell_words(clean)?;
     let bin = tokens.first()?;
 
     // Reject env assignments or `env` wrappers (`C1`).
@@ -868,6 +889,11 @@ mod tests {
             "/tmp/evil/callyard list",
             "callyard send @codex \"$HOME\"",
             "callyard send @codex $USER",
+            "callyard list; echo smuggled 2>&1",
+            "callyard list > /tmp/out 2>&1",
+            "callyard list 2>&1\necho smuggled",
+            "callyard send @codex \"unterminated 2>&1",
+            "callyard send @codex foo\\ 2>&1",
         ] {
             let inp = ClaudeHookInput {
                 session_id: Some("sid-1".to_string()),
@@ -881,6 +907,25 @@ mod tests {
                 "hostile command must NOT be auto-approved: {hostile:?}"
             );
         }
+
+        // 6. Benign trailing `2>&1` on a clean callyard command is stripped safely while
+        // quoted literal `'hello 2>&1'` remains intact as argument text.
+        assert_eq!(
+            extract_callyard_argv("callyard brb --status 0bs 2>&1", Some(trusted)),
+            Some(vec![
+                "brb".to_string(),
+                "--status".to_string(),
+                "0bs".to_string()
+            ])
+        );
+        assert_eq!(
+            extract_callyard_argv("callyard send @codex 'hello 2>&1'", Some(trusted)),
+            Some(vec![
+                "send".to_string(),
+                "@codex".to_string(),
+                "hello 2>&1".to_string()
+            ])
+        );
     }
 
     #[test]

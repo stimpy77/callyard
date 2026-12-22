@@ -1,6 +1,6 @@
 # Milestone M2b — Full Core, Fan-Out, Join Events, Pause, Reclaim, Safe Event Commands & Minimal Swift Notifier
 
-- **Status:** `AWAITING_REVIEW`
+- **Status:** `APPROVED`
 - **Spec Step:** Build Order Step 2b (split from M2 per `ADR-0002` & `ADR-0004`)
 - **Predecessor Tag:** `milestone/m2a`
 - **Target Tag:** `milestone/m2b`
@@ -80,4 +80,4 @@ Must pass:
 - **Known Non-Blocking Follow-Ups (from Round 6 `APPROVE` notes):**
   - **Large unfetched inbox backlog cursor repeat (Low, target before `M5`):** Following `--cursor` from a full page of >50 unfetched items can re-display newly stamped items once they transition to Tier 2 (`already-fetched`); no mail is ever lost and paging terminates cleanly. Pin a snapshot cutoff in the cursor before `M5` inbox-only harnesses.
   - **Minor polish (non-blocking):** Refine inbox footer wording (`"view more mail"` vs `"view older mail"`), add CLI/plugin `--cursor` unit tests, resolve `claude`/`codex` binaries via `resolve_bin` in `probes/m2b/live-three-roots.py` (parity with `M1` probes), and note native macOS GUI notification button clicks were verified via dry-run binding + terminal `confirm` in `M2b` (full interactive GUI alert/Focus matrix lands in `M4`).
-- **Operator Sign-Off:** `PENDING`
+- **Operator Sign-Off:** `APPROVED` (2026-12-21, `milestone/m2b` @ `8b3193c`)

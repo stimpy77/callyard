@@ -4,11 +4,11 @@
 
 ## Resume Pointer
 
-- **Active Milestone:** `M2b` — `AWAITING_REVIEW` (Full Core, Fan-Out, `@all`, `join` Events, `pause`/`resume` Barrier, `/clear --reclaim`, Safe `execve` Event Commands, Minimal Swift Notifier & ≥3-Root Live Qualification)
-- **Milestone Tag:** `milestone/m2b` (`AWAITING_REVIEW`, built on `milestone/m2a` @ `6912ff9`)
+- **Active Milestone:** `M3` — `AWAITING_REVIEW` (Terminal Hosts `cmux 2`/`rex`/`tmux`/`plain`, Minimal Reversible `launchd`, Boot-ID Restart Cause Analyzer, Sleep-Aware Clock & Planned Restarts `brb`)
+- **Milestone Tag:** `milestone/m3` (`AWAITING_REVIEW`; predecessor `milestone/m2b` @ `8b3193c`)
 - **Branch:** `main`
-- **Next Concrete Action:** Operator reviews and approves `M2b` (`git diff milestone/m2a..milestone/m2b` & Review Packet in `docs/milestones/M2b-full-core-events-notifier.md`) before starting `M3` (terminal hosts `cmux 2`/`rex`/`tmux`/`plain`, minimal `launchd`, restart cause analyzer & `brb`).
-- **Open Blockers:** None (paused at `M2b` sign-off gate per `AGENTS.md`).
+- **Next Concrete Action:** **PAUSED FOR OPERATOR SIGN-OFF ON `M3` (`milestone/m3`).** Review `git diff milestone/m2b..milestone/m3` and [`docs/milestones/M3-hosts-and-restarts.md`](milestones/M3-hosts-and-restarts.md) Review Packet (including explicit sign-off on the pre-audit Mac reboot trial deviation). Once Jon approves `M3`, start `M4` ([`M4-alerts-and-watch.md`](milestones/M4-alerts-and-watch.md)) and incorporate the 4 non-blocking Round 10 follow-ups (`R10-#1`..`R10-#4`: deferring `RegisterSession` until startup boot-transition retry finishes, tightening 2 `m3_brb_round9_*` assertions, converting remaining `store.rs` deferred write transactions to `Immediate`, and guarding `ClockSample` before `apply_sleep_offset`).
+- **Open Blockers:** Awaiting operator sign-off on `milestone/m3`.
 
 ## Open Operator Items
 
@@ -24,8 +24,8 @@
 | `M1a` | Step 1a | Go/No-Go Empirical Probes (Joint Transport+Identity, Delivery, Authority, `!callyard`) | `APPROVED` | `milestone/m1a` | `milestone/m0.3`..`milestone/m1a` | [M1a-go-no-go-probes.md](milestones/M1a-go-no-go-probes.md) |
 | `M1b` | Step 1b | Remaining Probes (Subagents, Hooks, Guidance Order, `/clear`, Focus & TS Smoke) | `APPROVED` | `milestone/m1b` | `milestone/m1a`..`milestone/m1b` | [M1b-remaining-probes.md](milestones/M1b-remaining-probes.md) |
 | `M2a` | Step 2a | Minimal Core, Fake-Adapter Crash Suite, Retention Sweep, `confirm`, Dev Installer & Claude↔Codex | `APPROVED` | `milestone/m2a` | `milestone/m1b`..`milestone/m2a` | [M2a-minimal-claude-codex.md](milestones/M2a-minimal-claude-codex.md) |
-| `M2b` | Step 2b | Full Core, Fan-Out, Join Events, Pause, Reclaim & Minimal Notifier | `AWAITING_REVIEW` | `milestone/m2b` | `milestone/m2a`..`milestone/m2b` | [M2b-full-core-events-notifier.md](milestones/M2b-full-core-events-notifier.md) |
-| `M3` | Step 3 | Terminal Hosts (`cmux 2`, `rex`, `tmux`, plain), Minimal `launchd` & Restarts/`brb` | `NOT_STARTED` | — | — | [M3-hosts-and-restarts.md](milestones/M3-hosts-and-restarts.md) |
+| `M2b` | Step 2b | Full Core, Fan-Out, Join Events, Pause, Reclaim & Minimal Notifier | `APPROVED` | `milestone/m2b` | `milestone/m2a`..`milestone/m2b` | [M2b-full-core-events-notifier.md](milestones/M2b-full-core-events-notifier.md) |
+| `M3` | Step 3 | Terminal Hosts (`cmux 2`, `rex`, `tmux`, plain), Minimal `launchd` & Restarts/`brb` | `AWAITING_REVIEW` | `milestone/m3` | `milestone/m2b`..`milestone/m3` | [M3-hosts-and-restarts.md](milestones/M3-hosts-and-restarts.md) |
 | `M4` | Step 4 | Full Alerts, Swift Notifier, `watch`, DND Overlap & Open Requests (`owed`) | `NOT_STARTED` | — | — | [M4-alerts-and-watch.md](milestones/M4-alerts-and-watch.md) |
 | *Checkpoint* | *Post-`M4` Aside* | *Formal Midpoint Review: evaluate [`BRAINSTORM_SIDEBAR_APP.md`](BRAINSTORM_SIDEBAR_APP.md) & any new brainstorms before `M5`* | `QUEUED` | — | — | [BRAINSTORM_SIDEBAR_APP.md](BRAINSTORM_SIDEBAR_APP.md) |
 | `M5` | Step 5 | `agy`, `pi`, `omp` & OpenCode Adapters (Full Matrix + `tsc`) | `NOT_STARTED` | — | — | [M5-agy-pi-omp-opencode.md](milestones/M5-agy-pi-omp-opencode.md) |

@@ -2221,14 +2221,148 @@ check_m2b() {
   check_evidence_redacted
 }
 
+validate_m3_live_results_json() {
+  local json_path="${1:-docs/evidence/M3/live-results.json}"
+  local ev_dir="${2:-docs/evidence/M3}"
+  local enforce_bin_sha="${3:-1}"
+  local target_ms="${4:-${MILESTONE:-m3}}"
+  validate_live_results_json "$json_path" "$ev_dir" 4
+  python3 - "$json_path" "$enforce_bin_sha" "$target_ms" <<'PY' || fail "M3 typed live-results.json verification failed for $json_path"
+import hashlib, json, os, sys
+from pathlib import Path
+
+path, enforce_bin_sha, target_ms = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+by_id = {rec["case_id"]: rec for rec in data}
+
+required_bool_obs = {
+    "m3-live-four-hosts-locate-validate-focus-notify": (
+        "cmux2_locate_validate_focus_passed",
+        "cmux2_normal_notify_delivered",
+        "rex_locate_validate_focus_passed",
+        "rex_notify_fallback_required",
+        "tmux_locate_validate_focus_passed",
+        "tmux_notify_fallback_required",
+        "plain_locate_validate_hint_passed",
+        "os_window_metadata_captured",
+    ),
+    "m3-live-host-quit-service-restart-kill9-and-brb": (
+        "tmux_host_quit_notified_only_tmux_session",
+        "rex_host_quit_notified_only_rex_session",
+        "service_only_restart_zero_false_notices",
+        "service_restart_post_reregister_zero_notices",
+        "daemon_kill9_pre_submit_recovered",
+        "daemon_kill9_mid_delivery_unknown_zero_dup",
+        "brb_live_countdown_self_reply_accepted",
+        "brb_claude_live_self_reply_accepted",
+        "brb_codex_live_self_reply_accepted",
+        "brb_cross_member_reply_denied",
+        "brb_cancel_notified_members",
+        "brb_then_at_most_once_executed",
+        "isolated_launchd_bootstrap_status_bootout_clean",
+        "launchd_non_operator_refused",
+    ),
+    "m3-live-real-reboot-with-brb": (
+        "operator_triggered_real_reboot",
+        "boot_id_changed",
+        "launchd_autostart_verified",
+        "ready_welcome_back_with_separated_resume_note",
+        "whatever_zero_welcome_back_notice",
+        "operator_summary_notified",
+        "launchd_cleanly_removed",
+    ),
+    "m3-live-real-reboot-without-brb": (
+        "operator_triggered_real_reboot",
+        "boot_id_changed",
+        "launchd_autostart_verified",
+        "unplanned_machine_reboot_notices_delivered",
+        "service_only_restart_zero_false_notices",
+        "launchd_cleanly_removed",
+    ),
+}
+
+def die(msg):
+    print(f"FAIL: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+missing_cases = sorted(set(required_bool_obs) - set(by_id))
+if missing_cases:
+    die(f"missing required M3 live cases: {missing_cases}")
+
+for cid, bool_keys in required_bool_obs.items():
+    obs = by_id[cid].get("observations")
+    if not isinstance(obs, dict):
+        die(f"case '{cid}' requires non-empty observations object")
+    for k in bool_keys:
+        if obs.get(k) is not True:
+            die(f"case '{cid}' requires observations.{k} === true (got {obs.get(k)!r})")
+
+c2_obs = by_id["m3-live-host-quit-service-restart-kill9-and-brb"]["observations"]
+launch_cnt = c2_obs.get("brb_then_launch_count")
+if type(launch_cnt) is not int or launch_cnt != 1:
+    die(f"case 2 requires integer observations.brb_then_launch_count == 1 (got {launch_cnt!r})")
+false_notices = c2_obs.get("service_restart_false_notices")
+if type(false_notices) is not int or false_notices != 0:
+    die(f"case 2 requires integer observations.service_restart_false_notices == 0 (got {false_notices!r})")
+
+if os.environ.get("CALLYARD_SKIP_BIN_SHA_MATCH"):
+    die("CALLYARD_SKIP_BIN_SHA_MATCH env bypass is forbidden (`R3-M4`)")
+
+built_bin_sha = None
+if enforce_bin_sha == "1":
+    bin_path = Path("target/debug/callyard")
+    if not bin_path.is_file():
+        die(f"built binary missing at {bin_path} for M3 binary SHA-256 verification")
+    built_bin_sha = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+
+for phase_a_cid in (
+    "m3-live-four-hosts-locate-validate-focus-notify",
+    "m3-live-host-quit-service-restart-kill9-and-brb",
+):
+    sha = by_id[phase_a_cid]["observations"].get("callyard_bin_sha256")
+    if not isinstance(sha, str) or len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+        die(f"{phase_a_cid} requires 64-hex observations.callyard_bin_sha256 (got {sha!r})")
+    if built_bin_sha is not None and sha != built_bin_sha:
+        die(
+            f"{phase_a_cid} observations.callyard_bin_sha256 ({sha}) does not match built target/debug/callyard ({built_bin_sha}); re-run Phase A on the final binary"
+        )
+
+if built_bin_sha is not None:
+    print(f"    M3 live binary SHA-256 verified: {built_bin_sha}")
+else:
+    print(f"    M3 historical live binary SHA-256 format verified (target={target_ms}; live binary match enforced on m3 only)")
+
+for reboot_cid in ("m3-live-real-reboot-with-brb", "m3-live-real-reboot-without-brb"):
+    robs = by_id[reboot_cid]["observations"]
+    pre_bid = robs.get("pre_reboot_boot_id")
+    post_bid = robs.get("post_reboot_boot_id")
+    if not isinstance(pre_bid, str) or not pre_bid.strip() or not isinstance(post_bid, str) or not post_bid.strip():
+        die(f"{reboot_cid} requires non-empty pre_reboot_boot_id and post_reboot_boot_id")
+    if pre_bid == post_bid:
+        die(f"{reboot_cid} pre_reboot_boot_id and post_reboot_boot_id must differ (proving real reboot)")
+PY
+}
+
 check_m3() {
-  echo "==> [M3] Terminal hosts (cmux2, tmux, plain), minimal launchd, restarts & brb"
+  echo "==> [M3] Terminal hosts (cmux2, rex, tmux, plain), minimal launchd, restarts & brb"
   require_rust_module "crates/callyard-hosts/src/cmux2" "cmux2 host adapter"
+  require_rust_module "crates/callyard-hosts/src/rex" "rex host adapter"
   require_rust_module "crates/callyard-hosts/src/tmux" "tmux host adapter"
   require_rust_module "crates/callyard-hosts/src/plain" "plain host adapter"
-  require_executed_tests callyard-hosts "" 3 "callyard-hosts"
-  require_executed_tests callyard-daemon "m3_brb_" 1 "callyard-daemon::m3_brb_"
-  validate_live_results_json "docs/evidence/M3/live-results.json" "docs/evidence/M3" 2
+  require_executed_tests callyard-hosts "" 7 "callyard-hosts"
+  require_executed_tests callyard-daemon "launchd::tests::" 2 "callyard-daemon::launchd"
+  require_executed_tests callyard-daemon "plugin_http::tests::" 1 "callyard-daemon::plugin_http"
+  require_executed_tests callyard-daemon "m3_brb_" 20 "callyard-daemon::m3_brb_"
+  # Enforce exact live binary SHA-256 match on `m3` (`R2-M8`), while keeping `m4`..`m7d`
+  # gates unblocked when later milestones evolve the binary (`R3-M4`).
+  local enforce_bin_sha="0"
+  if [[ "${MILESTONE:-m3}" == "m3" ]]; then
+    enforce_bin_sha="1"
+    cargo build -q -p callyard-cli
+  fi
+  validate_m3_live_results_json "docs/evidence/M3/live-results.json" "docs/evidence/M3" "$enforce_bin_sha" "${MILESTONE:-m3}"
   check_evidence_redacted
 }
 

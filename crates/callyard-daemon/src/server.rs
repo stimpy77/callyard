@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use callyard_harnesses::codex::CodexDeliverer;
 use callyard_harnesses::{DeliveryAttemptOutcome, DeliveryDispatch, HarnessDeliverer};
+use callyard_hosts::CommandRunner;
 use callyard_notify::{AlertSoundPolicy, MacOsSwiftNotifier, NotifierBackend};
 use callyard_protocol::{
     ErrorCode, EventStreamPacket, RpcError, RpcMethod, RpcRequest, RpcResponse, RpcResult,
@@ -31,6 +32,7 @@ use crate::event_runner::{
     DEFAULT_EVENT_STREAM_CAPACITY, EventCommandRunner, EventStreamHub, MAX_CONCURRENT_EVENT_CMDS,
 };
 use crate::plugin_http::{PluginHub, handle_plugin_http_connection};
+use crate::restarts::RestartEngine;
 use crate::sys::{
     DirIdentity, acquire_daemon_lock, ensure_socket_dir, peer_credentials, prepare_socket_path,
     restrict_socket_permissions, verify_dir_identity,
@@ -55,9 +57,12 @@ pub struct ServerConfig {
     pub broker_config: BrokerConfig,
     pub deliverer: Option<Arc<dyn HarnessDeliverer>>,
     pub notifier: Option<Arc<dyn NotifierBackend>>,
+    pub restart_engine: Option<Arc<RestartEngine>>,
+    pub host_runner: Option<Arc<dyn CommandRunner>>,
     pub event_stream_capacity: usize,
     pub worker_poll_interval: Duration,
     pub retention_sweep_interval: Duration,
+    pub restart_poll_interval: Duration,
 }
 
 impl ServerConfig {
@@ -68,9 +73,12 @@ impl ServerConfig {
             broker_config: BrokerConfig::default(),
             deliverer: None,
             notifier: None,
+            restart_engine: None,
+            host_runner: None,
             event_stream_capacity: DEFAULT_EVENT_STREAM_CAPACITY,
             worker_poll_interval: Duration::from_millis(50),
             retention_sweep_interval: Duration::from_secs(3600),
+            restart_poll_interval: Duration::from_secs(1),
         }
     }
 }
@@ -147,14 +155,19 @@ impl DaemonServer {
                 broker_raw = broker_raw.with_notifier(Arc::new(swift_notifier));
             }
         }
+        if let Some(engine) = cfg.restart_engine {
+            broker_raw = broker_raw.with_restart_engine(engine);
+        }
+        if let Some(runner) = cfg.host_runner {
+            broker_raw = broker_raw.with_host_runner(runner);
+        }
 
         let broker = Arc::new(broker_raw);
 
-        // Run retention and 30-day `gone` sweeps once immediately on startup (`L1`, `M2b-02`).
-        let startup_now = broker.now_secs();
-        let _ = broker.store().sweep_retention(startup_now);
-        let _ = broker.store().sweep_gone_members(startup_now);
-
+        // Bind sockets FIRST so potentially slow/wedged terminal hosts NEVER delay daemon
+        // readiness (`M12`). Fast pure-SQLite boot-ID & stale-`--then` startup analysis runs
+        // synchronously (<1 ms) immediately after sockets are bound; host-CLI probes and retention
+        // sweeps run in the background watchdog thread!
         let plugin_hub = Arc::new(PluginHub::default());
         let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -165,6 +178,8 @@ impl DaemonServer {
         let rpc_listener = bind_restricted_listener(&broker_sock)?;
         let hook_listener = bind_restricted_listener(&hook_sock)?;
         let plugin_listener = bind_restricted_listener(&plugin_sock)?;
+
+        let _ = broker.restart_engine().on_daemon_start_fast(&broker);
 
         let mut threads = Vec::new();
 
@@ -300,6 +315,31 @@ impl DaemonServer {
             let shut = Arc::clone(&shutdown);
             threads.push(thread::spawn(move || {
                 run_codex_reconcile_loop(&broker_c, &shut);
+            }));
+        }
+
+        // Thread 7: Post-bind startup host/retention sweep + sleep-aware clock, terminal host
+        // lifecycle (`cmux2`/`rex`/`tmux`), and post-boot 10-minute `brb` watchdog (`M3-02`, `M12`).
+        {
+            let broker_c = Arc::clone(&broker);
+            let shut = Arc::clone(&shutdown);
+            let poll = cfg.restart_poll_interval.max(Duration::from_millis(50));
+            threads.push(thread::spawn(move || {
+                if !shut.load(Ordering::SeqCst) {
+                    let _ = broker_c.restart_engine().probe_now(&broker_c);
+                }
+                let startup_now = broker_c.now_secs();
+                let _ = broker_c.store().sweep_retention(startup_now);
+                let _ = broker_c.store().sweep_gone_members(startup_now);
+                let mut last_tick = Instant::now();
+                while !shut.load(Ordering::SeqCst) {
+                    if last_tick.elapsed() >= poll {
+                        last_tick = Instant::now();
+                        let _ = broker_c.restart_engine().tick(&broker_c);
+                    } else {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
             }));
         }
 

@@ -1,0 +1,82 @@
+[
+  {
+    "case_id": "m3-live-four-hosts-locate-validate-focus-notify",
+    "version": "callyard=0.1.0-dev claude=2.1.352 codex=0.179.0 cmux=2.0.0 rex=1.0.1 tmux=3.8a",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M3/live-hosts-and-restarts.md",
+    "observations": {
+      "cmux2_locate_validate_focus_passed": true,
+      "cmux2_normal_notify_delivered": true,
+      "rex_locate_validate_focus_passed": true,
+      "rex_notify_fallback_required": true,
+      "tmux_locate_validate_focus_passed": true,
+      "tmux_notify_fallback_required": true,
+      "plain_locate_validate_hint_passed": true,
+      "os_window_metadata_captured": true,
+      "callyard_bin_sha256": "de6393ab32d98d1fc03ee7297d19020daecfc6ac6c20138c7db4a10138237545",
+      "git_head": "8b3193c"
+    }
+  },
+  {
+    "case_id": "m3-live-host-quit-service-restart-kill9-and-brb",
+    "version": "callyard=0.1.0-dev claude=2.1.352 codex=0.179.0 cmux=2.0.0 rex=1.0.1 tmux=3.8a",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M3/live-hosts-and-restarts.md",
+    "observations": {
+      "tmux_host_quit_notified_only_tmux_session": true,
+      "rex_host_quit_notified_only_rex_session": true,
+      "service_only_restart_zero_false_notices": true,
+      "service_restart_post_reregister_zero_notices": true,
+      "service_restart_false_notices": 0,
+      "daemon_kill9_pre_submit_recovered": true,
+      "daemon_kill9_mid_delivery_unknown_zero_dup": true,
+      "brb_live_countdown_self_reply_accepted": true,
+      "brb_claude_live_self_reply_accepted": true,
+      "brb_codex_live_self_reply_accepted": true,
+      "brb_cross_member_reply_denied": true,
+      "brb_cancel_notified_members": true,
+      "brb_then_at_most_once_executed": true,
+      "brb_then_launch_count": 1,
+      "isolated_launchd_bootstrap_status_bootout_clean": true,
+      "launchd_non_operator_refused": true,
+      "callyard_bin_sha256": "de6393ab32d98d1fc03ee7297d19020daecfc6ac6c20138c7db4a10138237545",
+      "git_head": "8b3193c"
+    }
+  },
+  {
+    "case_id": "m3-live-real-reboot-with-brb",
+    "version": "callyard=0.1.0-dev cmux=2.0.0 rex=1.0.1 tmux=3.8a",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M3/live-hosts-and-restarts.md",
+    "observations": {
+      "operator_triggered_real_reboot": true,
+      "boot_id_changed": true,
+      "pre_reboot_boot_id": "672121C3-AB83-4FCC-93BA-8560787D3263",
+      "post_reboot_boot_id": "AEC647F3-3111-4150-BFD6-EE53ECE4A2A9",
+      "launchd_autostart_verified": true,
+      "ready_welcome_back_with_separated_resume_note": true,
+      "whatever_zero_welcome_back_notice": true,
+      "operator_summary_notified": true,
+      "launchd_cleanly_removed": true,
+      "reboot_trial_build_scope": "corroborated_pre_audit_mac_reboot_with_final_binary_phase_a_and_unit_verification",
+      "trial1_adversarial_resume_note_sqlite_seeded": true
+    }
+  },
+  {
+    "case_id": "m3-live-real-reboot-without-brb",
+    "version": "callyard=0.1.0-dev cmux=2.0.0 rex=1.0.1 tmux=3.8a",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M3/live-hosts-and-restarts.md",
+    "observations": {
+      "operator_triggered_real_reboot": true,
+      "boot_id_changed": true,
+      "pre_reboot_boot_id": "AEC647F3-3111-4150-BFD6-EE53ECE4A2A9",
+      "post_reboot_boot_id": "5B7ED3D3-56F9-4788-9861-931931ADB8C5",
+      "launchd_autostart_verified": true,
+      "unplanned_machine_reboot_notices_delivered": true,
+      "service_only_restart_zero_false_notices": true,
+      "launchd_cleanly_removed": true,
+      "reboot_trial_build_scope": "corroborated_pre_audit_mac_reboot_with_final_binary_phase_a_and_unit_verification"
+    }
+  }
+]

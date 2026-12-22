@@ -8,8 +8,8 @@ use callyard_harnesses::{
     DeliveryAttemptOutcome, DeliveryDispatch, HarnessDeliverer, STANDING_GUIDANCE,
 };
 use callyard_protocol::{
-    DEFAULT_INLINE_BODY_LIMIT, DeliveryStatus, MessageType, format_incoming_message,
-    format_join_event, format_operator_notice, sha256_hex,
+    DEFAULT_INLINE_BODY_LIMIT, DeliveryStatus, MessageType, RestartCause, format_agent_brb_notice,
+    format_incoming_message, format_join_event, format_operator_notice, sha256_hex,
 };
 use callyard_store::{ClaimedDelivery, DeliveryLane, Store, StoreError};
 use uuid::Uuid;
@@ -353,9 +353,15 @@ impl DeliveryWorker {
                 self.daemon_gen,
                 now,
             );
-            let _ = self
-                .store
-                .mark_attachment_offline(&claimed.attachment_id, now);
+            let _ = self.store.detach_dead_attachment(
+                &claimed.attachment_id,
+                RestartCause::SessionReplaced,
+                &format!(
+                    "root PID {} exited (detected by delivery worker)",
+                    claimed.root_pid
+                ),
+                now,
+            );
             drop(permit);
             return Ok(StepOutcome::FencedOutBeforeAttempting {
                 delivery_id: dispatch.delivery_id,
@@ -449,9 +455,15 @@ impl DeliveryWorker {
                 // If the registered root PID exited during handoff, transition offline (`H3`).
                 if claimed.root_pid > 0 && !self.probe.is_pid_alive(claimed.root_pid) {
                     let _permit = self.barrier.acquire(&claimed.recipient_conv_id);
-                    let _ = self
-                        .store
-                        .mark_attachment_offline(&claimed.attachment_id, finish_now);
+                    let _ = self.store.detach_dead_attachment(
+                        &claimed.attachment_id,
+                        RestartCause::SessionReplaced,
+                        &format!(
+                            "root PID {} exited (detected by delivery worker)",
+                            claimed.root_pid
+                        ),
+                        finish_now,
+                    );
                 }
                 status
             }
@@ -490,7 +502,11 @@ impl DeliveryWorker {
 /// post-compaction guidance metadata (`ADR-0004`, `ADR-0009`).
 pub fn build_dispatch(claimed: &ClaimedDelivery) -> DeliveryDispatch {
     let rendered_text = if claimed.msg_type == MessageType::Operator {
-        format_operator_notice(&claimed.short_id, &claimed.body)
+        if claimed.sender_conv_id.is_some() {
+            format_agent_brb_notice(&claimed.sender_name, &claimed.short_id, &claimed.body)
+        } else {
+            format_operator_notice(&claimed.short_id, &claimed.body)
+        }
     } else if claimed.msg_type == MessageType::Event {
         format_join_event(&claimed.sender_name, &claimed.short_id, &claimed.body)
     } else {

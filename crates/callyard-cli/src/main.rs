@@ -8,21 +8,27 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command as ProcessCommand, ExitCode};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use callyard_daemon::{
-    DaemonServer, ServerConfig, default_runtime_dir, default_state_dir, served_protocol_version,
+    BROKER_SOCK_NAME, DB_FILE_NAME, DEFAULT_LAUNCHD_LABEL, DaemonServer, LaunchAgentConfig,
+    OperatorProbe, OsOperatorProbe, ServerConfig, default_runtime_dir, default_state_dir,
+    extract_plist_env_var, install_launch_agent, launch_agent_status, now_epoch_secs,
+    plist_path_for, served_protocol_version, uninstall_launch_agent, validate_launchd_label,
 };
 use callyard_protocol::{
-    CONTINUATION_PREFIX, EventCmdPolicy, EventStreamPacket, GuardrailMode, MessageType, RpcMethod,
-    RpcResult, indent_continuation_lines, list_doc_topics, parse_short_id, render_doc,
-    sanitize_inline_text,
+    BrbRunStatus, BrbRunView, CONTINUATION_PREFIX, CallerClaim, ErrorCode, EventCmdPolicy,
+    EventStreamPacket, GuardrailMode, MessageType, RpcMethod, RpcResult, indent_continuation_lines,
+    list_doc_topics, parse_short_id, render_doc, sanitize_inline_text, sha256_hex,
 };
+use callyard_store::Store;
 use clap::{Parser, Subcommand};
+use uuid::Uuid;
 
-use crate::client::BrokerClient;
+use crate::client::{BrokerClient, ClientError};
 use crate::hook::{run_hook, split_send_recipients_and_body};
 use crate::install::{InstallPaths, run_dev_install, run_dev_uninstall};
 
@@ -290,9 +296,27 @@ pub(crate) enum Command {
         confirmation_id: Option<String>,
     },
     /// Coordinate a planned restart or reboot across live members (Milestone M3).
-    #[command(name = "prepare-restart", visible_alias = "brb")]
+    #[command(
+        name = "prepare-restart",
+        visible_alias = "brb",
+        long_about = "Coordinate a planned restart, host quit, or machine reboot across all live yard members.\n\n\
+Members receive a Type-5 priority notice (skipping stalled or backing-off peer mail and bypassing pause).\n\
+Before stopping tasks, each member verifies `callyard brb --status <id>` is still active for its membership,\n\
+then replies:\n\
+  callyard reply <id> ready --note \"what to resume after restart\"\n\
+  callyard reply <id> whatever\n\
+  callyard reply <id> wait pls \"reason to hold restart\"\n\n\
+After restart, restored `ready` members receive a single welcome-back notice with their saved resume note\n\
+(visibly separated as agent-authored data, never operator instructions); `whatever` members receive nothing.\n\
+A 10-minute awake post-boot monitor (pausing across sleep) sends one operator summary with resume commands\n\
+for any members still offline.\n\n\
+`--then <CMD>` is strictly outside-operator-terminal-only (never agent-callable, even in `yolo`),\n\
+requires out-of-band confirmation in `standard` mode, and claims an atomic at-most-once SQLite grant\n\
+mutually exclusive with `callyard brb --cancel`."
+    )]
     PrepareRestart {
-        #[arg(conflicts_with_all = ["status", "cancel"], allow_hyphen_values = true)]
+        /// Optional human-readable reason (e.g. "OS update").
+        #[arg(conflicts_with_all = ["status", "cancel", "proceed"], allow_hyphen_values = true)]
         reason: Option<String>,
         /// Check status for a specific run ID (e.g. `--status r2m`) or the active run (`--status`).
         #[arg(
@@ -301,17 +325,54 @@ pub(crate) enum Command {
             num_args = 0..=1,
             default_missing_value = "active",
             value_parser = parse_brb_status_selector,
-            conflicts_with_all = ["cancel", "then", "reason"]
+            conflicts_with_all = ["cancel", "proceed", "then", "reason"]
         )]
         status: Option<String>,
-        /// Cancel the active `brb` run.
-        #[arg(long, conflicts_with_all = ["status", "then", "reason"])]
-        cancel: bool,
-        /// Outside operator terminal only; executes at-most-once (`ADR-0004`).
-        #[arg(long, conflicts_with_all = ["status", "cancel"])]
+        /// Cancel the active `brb` run (or a specific run ID); reports "too late" if `--then` already claimed.
+        #[arg(
+            long,
+            value_name = "RUN_ID",
+            num_args = 0..=1,
+            default_missing_value = "active",
+            value_parser = parse_brb_status_selector,
+            conflicts_with_all = ["status", "proceed", "then", "reason"]
+        )]
+        cancel: Option<String>,
+        /// Explicitly proceed past `wait pls`, `departed_mid_run`, or countdown timeout (outside operator only).
+        #[arg(
+            long,
+            value_name = "RUN_ID",
+            num_args = 0..=1,
+            default_missing_value = "active",
+            value_parser = parse_brb_status_selector,
+            conflicts_with_all = ["status", "cancel", "then", "reason"]
+        )]
+        proceed: Option<String>,
+        /// Outside operator terminal only; executes at-most-once in this terminal when all members clear (`ADR-0004`).
+        #[arg(long, conflicts_with_all = ["status", "cancel", "proceed"])]
         then: Option<String>,
+        /// Countdown timeout in seconds before prompting the operator (default: 120).
         #[arg(long, default_value_t = 120)]
         wait: u64,
+        /// Confirmed out-of-band confirmation ID (required for `--then` in `standard` mode).
+        #[arg(long = "confirmation-id")]
+        confirmation_id: Option<String>,
+        /// Output structured JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stale-safely focus a member's terminal host surface (`cmux 2`, `rex`, `tmux`, or `plain` hint) (Milestone M3).
+    Focus {
+        /// Member name (e.g. `@backend` or `backend`).
+        member: String,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage the minimal reversible macOS `launchd` `LaunchAgent` for auto-start at login (Milestone M3).
+    Launchd {
+        #[command(subcommand)]
+        action: LaunchdAction,
     },
     /// Send a human notification (not an agent message) (Milestone M4).
     Alert {
@@ -383,9 +444,69 @@ pub(crate) enum EventCmdAction {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub(crate) enum LaunchdAction {
+    /// Write and bootstrap a reversible macOS `LaunchAgent` plist (`gui/<uid>`).
+    Install {
+        /// `LaunchAgent` label (default: `dev.callyard.daemon`; override for isolated tests).
+        #[arg(long, default_value = DEFAULT_LAUNCHD_LABEL)]
+        label: String,
+        /// Override `CALLYARD_RUNTIME_DIR` embedded in the `LaunchAgent` plist.
+        #[arg(long = "runtime-dir")]
+        runtime_dir: Option<PathBuf>,
+        /// Override `CALLYARD_STATE_DIR` embedded in the `LaunchAgent` plist.
+        #[arg(long = "state-dir")]
+        state_dir: Option<PathBuf>,
+        /// Optional `CallyardNotifier.app` bundle path embedded in the `LaunchAgent` plist.
+        #[arg(long = "notifier-app")]
+        notifier_app: Option<PathBuf>,
+        /// Optional configurable alert sound policy (`default`, `none`, or sound name/path).
+        #[arg(long = "urgent-sound")]
+        urgent_sound: Option<String>,
+        /// Override `~/Library/LaunchAgents` target directory (primarily for tests).
+        #[arg(long = "launch-agents-dir")]
+        launch_agents_dir: Option<PathBuf>,
+        /// Write plist only without calling `launchctl bootstrap`.
+        #[arg(long = "no-bootstrap")]
+        no_bootstrap: bool,
+        /// Confirmed out-of-band confirmation ID (required in `standard` mode when daemon is running).
+        #[arg(long = "confirmation-id")]
+        confirmation_id: Option<String>,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bootout and remove the `LaunchAgent` plist cleanly.
+    Uninstall {
+        #[arg(long, default_value = DEFAULT_LAUNCHD_LABEL)]
+        label: String,
+        /// Optional state directory holding `callyard.db` (auto-detected from plist `CALLYARD_STATE_DIR` when omitted).
+        #[arg(long = "state-dir")]
+        state_dir: Option<PathBuf>,
+        #[arg(long = "launch-agents-dir")]
+        launch_agents_dir: Option<PathBuf>,
+        /// Remove plist only without calling `launchctl bootout`.
+        #[arg(long = "no-bootout")]
+        no_bootout: bool,
+        /// Confirmed out-of-band confirmation ID (required in `standard` mode when daemon is running).
+        #[arg(long = "confirmation-id")]
+        confirmation_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check whether the `LaunchAgent` plist exists and is currently loaded in `gui/<uid>`.
+    Status {
+        #[arg(long, default_value = DEFAULT_LAUNCHD_LABEL)]
+        label: String,
+        #[arg(long = "launch-agents-dir")]
+        launch_agents_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn deferred_milestone_for(cmd: &Command) -> Option<&'static str> {
     match cmd {
-        Command::PrepareRestart { .. } => Some("M3"),
         Command::Alert { .. }
         | Command::Mute { .. }
         | Command::Dnd { .. }
@@ -789,6 +910,47 @@ pub(crate) fn format_rpc_result(res: &RpcResult) -> String {
             "retention sweep ({}d): bodies_purged={} tombstones_marked={} ops_deleted={}",
             s.retention_days, s.bodies_purged, s.tombstones_marked, s.idempotency_ops_deleted
         ),
+        RpcResult::BrbRun(view) => format_brb_view(view),
+        RpcResult::BrbCancelled {
+            short_id, notified, ..
+        } => format!("cancelled brb #{short_id} (notified {notified} live member(s))"),
+        RpcResult::BrbThenGrantClaimed {
+            short_id,
+            then_cmd,
+            roster_revision,
+            ..
+        } => format!(
+            "claimed at-most-once `--then` grant for brb #{short_id} (roster_rev={roster_revision}): {then_cmd}"
+        ),
+        RpcResult::BrbThenOutcomeRecorded {
+            short_id, status, ..
+        } => format!(
+            "recorded `--then` outcome for brb #{short_id}: {}",
+            status.as_str()
+        ),
+        RpcResult::MemberFocused {
+            member_name,
+            host_kind,
+            outcome,
+            detail,
+            resume_cmd,
+        } => {
+            let mut out = format!("focus @{member_name} ({host_kind}, {outcome}): {detail}");
+            if let Some(cmd) = resume_cmd {
+                let _ = write!(out, "\n  resume: {cmd}");
+            }
+            out
+        }
+        RpcResult::RestartsProbed {
+            boot_id,
+            restart_cause,
+            welcome_back_sent,
+            unplanned_notices_sent,
+            operator_summaries_sent,
+        } => format!(
+            "restarts probed (boot_id={boot_id}, cause={}, welcome_back={welcome_back_sent}, unplanned={unplanned_notices_sent}, summaries={operator_summaries_sent})",
+            restart_cause.map_or("none", |c| c.as_str())
+        ),
         other => serde_json::to_string_pretty(other).unwrap_or_else(|_| "ok".to_string()),
     }
 }
@@ -1170,7 +1332,904 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
             },
             stdout,
         ),
+        Command::PrepareRestart {
+            reason,
+            status,
+            cancel,
+            proceed,
+            then,
+            wait,
+            confirmation_id,
+            json,
+        } => run_prepare_restart(
+            reason.as_deref().unwrap_or(""),
+            status.as_deref(),
+            cancel.as_deref(),
+            proceed.as_deref(),
+            then.as_deref(),
+            *wait,
+            confirmation_id.as_deref(),
+            *json,
+            stdout,
+        ),
+        Command::Focus { member, json } => {
+            let client = BrokerClient::from_env();
+            match client.call(
+                false,
+                BrokerClient::caller_claim_from_env(),
+                RpcMethod::FocusMember {
+                    member_name: member.clone(),
+                },
+            ) {
+                Ok(res) => {
+                    if *json {
+                        let _ = writeln!(
+                            stdout,
+                            "{}",
+                            serde_json::to_string_pretty(&res).unwrap_or_default()
+                        );
+                    } else {
+                        let _ = writeln!(stdout, "{}", format_rpc_result(&res));
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "{err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::Launchd { action } => run_launchd(action, stdout),
         _ => ExitCode::from(2),
+    }
+}
+
+fn format_brb_view(view: &BrbRunView) -> String {
+    let mut lines = vec![format!(
+        "brb #{} [{}] (initiator={}, roster_rev={}, all_clear={}, active_for_caller={}{})",
+        view.short_id,
+        view.status.as_str(),
+        view.initiator_name,
+        view.roster_revision,
+        view.all_clear,
+        view.active_for_caller,
+        if view.refreshed { ", refreshed" } else { "" }
+    )];
+    if !view.reason.trim().is_empty() {
+        lines.push(format!("  reason: {}", sanitize_inline_text(&view.reason)));
+    }
+    if view.members.is_empty() {
+        lines.push("  members: (none)".to_string());
+    } else {
+        for m in &view.members {
+            let extra = if let Some(ref w) = m.wait_reason {
+                format!(" ({})", sanitize_inline_text(w))
+            } else if m.resume_note.is_some() {
+                " [resume note saved]".to_string()
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "  @{}: {}{extra}",
+                m.member_name,
+                m.decision.as_str()
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+static BRB_INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+#[allow(unsafe_code)]
+extern "C" fn handle_brb_interrupt_signal(_sig: libc::c_int) {
+    BRB_INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+#[allow(unsafe_code)]
+fn install_brb_signal_handlers() {
+    BRB_INTERRUPTED.store(false, Ordering::SeqCst);
+    let handler = handle_brb_interrupt_signal as *const () as libc::sighandler_t;
+    // SAFETY: `handle_brb_interrupt_signal` is async-signal-safe (single atomic store).
+    unsafe {
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGHUP, handler);
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn run_prepare_restart(
+    reason_raw: &str,
+    status_sel: Option<&str>,
+    cancel_sel: Option<&str>,
+    proceed_sel: Option<&str>,
+    then_cmd: Option<&str>,
+    wait_secs: u64,
+    confirmation_id: Option<&str>,
+    as_json: bool,
+    stdout: &mut impl Write,
+) -> ExitCode {
+    let client = BrokerClient::from_env();
+    let selector = |sel: &str| (sel != "active").then(|| sel.to_string());
+
+    if let Some(sel) = status_sel {
+        return match client.call(
+            false,
+            BrokerClient::caller_claim_from_env(),
+            RpcMethod::BrbStatus {
+                run_id: selector(sel),
+            },
+        ) {
+            Ok(res) => {
+                if as_json {
+                    let _ = writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::to_string_pretty(&res).unwrap_or_default()
+                    );
+                } else {
+                    let _ = writeln!(stdout, "{}", format_rpc_result(&res));
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "{err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if let Some(sel) = cancel_sel {
+        return match client.call(
+            true,
+            BrokerClient::caller_claim_from_env(),
+            RpcMethod::BrbCancel {
+                run_id: selector(sel),
+            },
+        ) {
+            Ok(res) => {
+                if as_json {
+                    let _ = writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::to_string_pretty(&res).unwrap_or_default()
+                    );
+                } else {
+                    let _ = writeln!(stdout, "{}", format_rpc_result(&res));
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "{err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if let Some(sel) = proceed_sel {
+        // Fetch live run status first so `--proceed` atomically re-confirms both
+        // `expected_cmd_hash` and `expected_roster_revision` when rebinding `--then` (`H6`, `M2`)!
+        let current_view = match client.call(
+            false,
+            BrokerClient::caller_claim_from_env(),
+            RpcMethod::BrbStatus {
+                run_id: selector(sel),
+            },
+        ) {
+            Ok(RpcResult::BrbRun(v)) => v,
+            Ok(other) => {
+                let _ = writeln!(io::stderr(), "unexpected brb status response: {other:?}");
+                return ExitCode::FAILURE;
+            }
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "{err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let client_id = format!("cli-{}", Uuid::now_v7().simple());
+        install_brb_signal_handlers();
+        return match client.call(
+            true,
+            BrokerClient::caller_claim_from_env(),
+            RpcMethod::BrbProceed {
+                run_id: Some(current_view.run_id),
+                client_id: Some(client_id.clone()),
+                expected_cmd_hash: current_view.then_cmd_hash,
+                expected_roster_revision: Some(current_view.roster_revision),
+            },
+        ) {
+            Ok(RpcResult::BrbThenGrantClaimed {
+                run_id,
+                short_id,
+                then_cmd: cmd,
+                ..
+            }) => {
+                execute_claimed_then_command(&client, &run_id, &short_id, &client_id, &cmd, stdout)
+            }
+            Ok(res) => {
+                if as_json {
+                    let _ = writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::to_string_pretty(&res).unwrap_or_default()
+                    );
+                } else {
+                    let _ = writeln!(stdout, "{}", format_rpc_result(&res));
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "{err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let reason = reason_raw.to_string();
+    let trimmed_then = then_cmd.map(str::trim).filter(|s| !s.is_empty());
+    let client_id = trimmed_then.map(|_| format!("cli-{}", Uuid::now_v7().simple()));
+    let then_hash = trimmed_then.map(|cmd| sha256_hex(cmd.as_bytes()));
+
+    let start_res = match client.call(
+        true,
+        BrokerClient::caller_claim_from_env(),
+        RpcMethod::BrbStart {
+            reason,
+            wait_secs: Some(wait_secs),
+            then_cmd: trimmed_then.map(ToString::to_string),
+            client_id: client_id.clone(),
+            confirmation_id: confirmation_id.map(ToString::to_string),
+        },
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let RpcResult::BrbRun(mut view) = start_res else {
+        let _ = writeln!(stdout, "{}", format_rpc_result(&start_res));
+        return ExitCode::SUCCESS;
+    };
+
+    // Without `--then`, return immediately (non-blocking inside harnesses & quick outside operator check!).
+    let (Some(bound_client_id), Some(expected_hash)) = (client_id, then_hash) else {
+        if as_json {
+            let _ = writeln!(
+                stdout,
+                "{}",
+                serde_json::to_string_pretty(&view).unwrap_or_default()
+            );
+        } else {
+            let _ = writeln!(stdout, "{}", format_brb_view(&view));
+            let _ = writeln!(
+                stdout,
+                "check progress anytime with `callyard brb --status {}`",
+                view.short_id
+            );
+        }
+        return ExitCode::SUCCESS;
+    };
+
+    // With `--then`: wait in the invoking outside operator terminal, printing live tally updates,
+    // claim the atomic at-most-once SQLite grant ONLY when `all_clear` holds for the current
+    // `roster_revision`, then execute in this operator terminal!
+    install_brb_signal_handlers();
+    let _ = writeln!(stdout, "{}", format_brb_view(&view));
+    let _ = stdout.flush();
+
+    let mut last_snapshot = format!("{}:{:?}", view.roster_revision, view.members);
+    loop {
+        if BRB_INTERRUPTED.load(Ordering::SeqCst) {
+            let _ = writeln!(
+                io::stderr(),
+                "brb #{} interrupted before `--then` grant was claimed (command NOT launched; run `callyard brb --cancel {}` or `--status {}`)",
+                view.short_id,
+                view.short_id,
+                view.short_id
+            );
+            return ExitCode::from(130);
+        }
+
+        if view.status == BrbRunStatus::Active && view.all_clear {
+            match client.call(
+                true,
+                BrokerClient::caller_claim_from_env(),
+                RpcMethod::BrbClaimThenGrant {
+                    run_id: view.run_id.clone(),
+                    client_id: bound_client_id.clone(),
+                    expected_cmd_hash: expected_hash.clone(),
+                    expected_roster_revision: view.roster_revision,
+                },
+            ) {
+                Ok(RpcResult::BrbThenGrantClaimed {
+                    run_id,
+                    short_id,
+                    then_cmd: granted_cmd,
+                    ..
+                }) => {
+                    return execute_claimed_then_command(
+                        &client,
+                        &run_id,
+                        &short_id,
+                        &bound_client_id,
+                        &granted_cmd,
+                        stdout,
+                    );
+                }
+                Err(ClientError::Broker(err))
+                    if err.code == ErrorCode::BadRequest
+                        && err.message.contains("roster changed") =>
+                {
+                    // Roster changed mid-countdown (e.g. a newcomer joined concurrently!) -> refresh status!
+                }
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "{err}");
+                    return ExitCode::FAILURE;
+                }
+                Ok(_) => return ExitCode::FAILURE,
+            }
+        } else if view.status == BrbRunStatus::AwaitingOperator {
+            let _ = writeln!(
+                io::stderr(),
+                "brb #{} requires operator decision (`wait pls`, `departed_mid_run`, or timeout reached); `--then` was NOT launched.\n  run `callyard brb --cancel {}` to abort, or `callyard brb --proceed {}` to continue.",
+                view.short_id,
+                view.short_id,
+                view.short_id
+            );
+            return ExitCode::FAILURE;
+        } else if !view.status.is_open_for_replies() {
+            let _ = writeln!(
+                io::stderr(),
+                "brb #{} ended in status `{}`; `--then` was NOT launched.",
+                view.short_id,
+                view.status.as_str()
+            );
+            return ExitCode::FAILURE;
+        }
+
+        thread::sleep(Duration::from_millis(200));
+        match client.call(
+            false,
+            BrokerClient::caller_claim_from_env(),
+            RpcMethod::BrbStatus {
+                run_id: Some(view.run_id.clone()),
+            },
+        ) {
+            Ok(RpcResult::BrbRun(updated)) => {
+                let snap = format!("{}:{:?}", updated.roster_revision, updated.members);
+                if snap != last_snapshot || updated.status != view.status {
+                    let _ = writeln!(stdout, "{}", format_brb_view(&updated));
+                    let _ = stdout.flush();
+                    last_snapshot = snap;
+                }
+                view = updated;
+            }
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "brb status poll error: {err}");
+                return ExitCode::FAILURE;
+            }
+            Ok(_) => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn execute_claimed_then_command(
+    client: &BrokerClient,
+    run_id: &str,
+    short_id: &str,
+    client_id: &str,
+    then_cmd: &str,
+    stdout: &mut impl Write,
+) -> ExitCode {
+    // Re-check interrupt flag immediately BEFORE spawning `/bin/sh -c` so Ctrl-C/SIGHUP during
+    // the claim round-trip NEVER launches the command (`M5`)!
+    if BRB_INTERRUPTED.load(Ordering::SeqCst) {
+        let _ = client.call(
+            true,
+            BrokerClient::caller_claim_from_env(),
+            RpcMethod::BrbReportThenOutcome {
+                run_id: run_id.to_string(),
+                client_id: client_id.to_string(),
+                exit_code: None,
+                uncertain: true,
+                note: "invoking terminal interrupted between grant claim and spawn; command not launched"
+                    .to_string(),
+            },
+        );
+        let _ = writeln!(
+            io::stderr(),
+            "brb #{short_id} interrupted right after grant claim; command NOT launched (recorded `then_uncertain`)"
+        );
+        return ExitCode::from(130);
+    }
+
+    let _ = writeln!(
+        stdout,
+        "brb #{short_id} all clear — executing operator `--then` command once: {then_cmd}"
+    );
+    let _ = stdout.flush();
+
+    let mut child = match ProcessCommand::new("/bin/sh")
+        .args(["-c", then_cmd])
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = client.call(
+                true,
+                BrokerClient::caller_claim_from_env(),
+                RpcMethod::BrbReportThenOutcome {
+                    run_id: run_id.to_string(),
+                    client_id: client_id.to_string(),
+                    exit_code: None,
+                    uncertain: true,
+                    note: format!("failed to spawn `--then` command: {err}"),
+                },
+            );
+            let _ = writeln!(io::stderr(), "failed to launch `--then` command: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    loop {
+        if BRB_INTERRUPTED.load(Ordering::SeqCst) {
+            // Interrupted AFTER launch: report `then_uncertain` — NEVER rerun (`ADR-0004`)!
+            let _ = client.call(
+                true,
+                BrokerClient::caller_claim_from_env(),
+                RpcMethod::BrbReportThenOutcome {
+                    run_id: run_id.to_string(),
+                    client_id: client_id.to_string(),
+                    exit_code: None,
+                    uncertain: true,
+                    note: "invoking terminal interrupted while `--then` was running; never rerun"
+                        .to_string(),
+                },
+            );
+            let _ = writeln!(
+                io::stderr(),
+                "brb #{short_id} interrupted after `--then` started; recorded `then_uncertain` (will never rerun)"
+            );
+            return ExitCode::from(130);
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let code = status.code();
+                let _ = client.call(
+                    true,
+                    BrokerClient::caller_claim_from_env(),
+                    RpcMethod::BrbReportThenOutcome {
+                        run_id: run_id.to_string(),
+                        client_id: client_id.to_string(),
+                        exit_code: code,
+                        uncertain: false,
+                        note: format!("exited with {status}"),
+                    },
+                );
+                return if status.success() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(u8::try_from(code.unwrap_or(1).clamp(1, 255)).unwrap_or(1))
+                };
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(err) => {
+                let _ = client.call(
+                    true,
+                    BrokerClient::caller_claim_from_env(),
+                    RpcMethod::BrbReportThenOutcome {
+                        run_id: run_id.to_string(),
+                        client_id: client_id.to_string(),
+                        exit_code: None,
+                        uncertain: true,
+                        note: format!("wait error on `--then` command: {err}"),
+                    },
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+}
+
+struct LaunchdIntentGuard {
+    intent_id: String,
+    via_daemon: bool,
+    active_runtime_dir: PathBuf,
+    cold_state_dir: PathBuf,
+    fallback_state_dirs: Vec<PathBuf>,
+}
+
+fn begin_launchd_external_intent(
+    kind: &str,
+    plist_path: &std::path::Path,
+    summary: &str,
+    cold_state_dir: &std::path::Path,
+    extra_fallback_dirs: &[PathBuf],
+    confirmation_id: Option<&str>,
+    now: i64,
+) -> Result<LaunchdIntentGuard, String> {
+    // Always enforce positive outside-operator terminal verification FIRST (`H1`, `ADR-0004`) —
+    // even when `--no-bootstrap` or `--launch-agents-dir` is supplied!
+    let verdict = OsOperatorProbe.check_current_process();
+    if !verdict.is_operator_terminal {
+        return Err(format!(
+            "callyard {kind} requires a verified outside operator terminal ({})",
+            verdict.reason
+        ));
+    }
+
+    let mut fallback_state_dirs = vec![cold_state_dir.to_path_buf()];
+    for d in extra_fallback_dirs {
+        if !fallback_state_dirs.contains(d) {
+            fallback_state_dirs.push(d.clone());
+        }
+    }
+
+    let target_paths = vec![plist_path.to_string_lossy().into_owned()];
+    let active_rt = default_runtime_dir();
+    let broker_sock = active_rt.join(BROKER_SOCK_NAME);
+    if broker_sock.exists() {
+        let client = BrokerClient::new(broker_sock);
+        match client.call(
+            false,
+            CallerClaim::default(),
+            RpcMethod::RecordExternalIntent {
+                kind: kind.to_string(),
+                target_paths: target_paths.clone(),
+                summary: summary.to_string(),
+                confirmation_id: confirmation_id.map(ToString::to_string),
+            },
+        ) {
+            Ok(RpcResult::ExternalIntentRecorded { intent_id }) => {
+                return Ok(LaunchdIntentGuard {
+                    intent_id,
+                    via_daemon: true,
+                    active_runtime_dir: active_rt,
+                    cold_state_dir: cold_state_dir.to_path_buf(),
+                    fallback_state_dirs,
+                });
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "callyard {kind}: unexpected response from daemon RecordExternalIntent"
+                ));
+            }
+            // Fall back to cold local SQLite ONLY when no daemon is listening (`ConnectBeforeSend`).
+            // Broker rejections (including `ConfirmationRequired` in `standard` mode!) ALWAYS fail closed (`H1`)!
+            Err(ClientError::ConnectBeforeSend(_)) => {}
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+
+    // Cold path (daemon not running yet): operator terminal was already verified above; record
+    // durable `external_intents` fail-closed in local SQLite before mutating any plist!
+    std::fs::create_dir_all(cold_state_dir).map_err(|e| format!("create state dir failed: {e}"))?;
+    let store = Store::open(&cold_state_dir.join(DB_FILE_NAME))
+        .map_err(|e| format!("open state DB failed: {e}"))?;
+    let intent_id = store
+        .record_external_intent(kind, &target_paths, summary, now)
+        .map_err(|e| format!("record external intent failed: {e}"))?;
+    Ok(LaunchdIntentGuard {
+        intent_id,
+        via_daemon: false,
+        active_runtime_dir: active_rt,
+        cold_state_dir: cold_state_dir.to_path_buf(),
+        fallback_state_dirs,
+    })
+}
+
+fn finish_launchd_external_intent(
+    guard: &LaunchdIntentGuard,
+    outcome: &str,
+    details: &str,
+    now: i64,
+) -> Result<(), String> {
+    if guard.via_daemon {
+        let client = BrokerClient::new(guard.active_runtime_dir.join(BROKER_SOCK_NAME));
+        match client.call(
+            false,
+            CallerClaim::default(),
+            RpcMethod::CompleteExternalIntent {
+                intent_id: guard.intent_id.clone(),
+                outcome: outcome.to_string(),
+                details: details.to_string(),
+            },
+        ) {
+            Ok(_) => return Ok(()),
+            // If `launchd uninstall` booted out the very daemon that recorded the intent,
+            // fall back cleanly to completing the durable intent directly in local SQLite
+            // across candidate state dirs (custom `--state-dir`, plist `CALLYARD_STATE_DIR`,
+            // and default state dir, `R2-M7`, `R3-L3`).
+            Err(ClientError::ConnectBeforeSend(_)) => {
+                let mut last_err: Option<String> = None;
+                for dir in &guard.fallback_state_dirs {
+                    let db_path = dir.join(DB_FILE_NAME);
+                    if !db_path.is_file() {
+                        continue;
+                    }
+                    match Store::open(&db_path).and_then(|s| {
+                        s.complete_external_intent(&guard.intent_id, outcome, details, now)
+                    }) {
+                        Ok(()) => return Ok(()),
+                        Err(e) => {
+                            last_err = Some(format!(
+                                "complete external intent in {} failed: {e}",
+                                db_path.display()
+                            ));
+                        }
+                    }
+                }
+                return Err(last_err.unwrap_or_else(|| {
+                    format!(
+                        "complete external intent `{}` failed: no candidate state DB found",
+                        guard.intent_id
+                    )
+                }));
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    let store = Store::open(&guard.cold_state_dir.join(DB_FILE_NAME))
+        .map_err(|e| format!("open state DB failed: {e}"))?;
+    store
+        .complete_external_intent(&guard.intent_id, outcome, details, now)
+        .map_err(|e| format!("complete external intent failed: {e}"))
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_launchd(action: &LaunchdAction, stdout: &mut impl Write) -> ExitCode {
+    let now = now_epoch_secs();
+    match action {
+        LaunchdAction::Install {
+            label,
+            runtime_dir,
+            state_dir,
+            notifier_app,
+            urgent_sound,
+            launch_agents_dir,
+            no_bootstrap,
+            confirmation_id,
+            json,
+        } => {
+            let valid_label = match validate_launchd_label(label) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "launchd install failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let plist_path = match plist_path_for(valid_label, launch_agents_dir.as_deref()) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "launchd install failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let exe = match std::env::current_exe() {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "cannot locate callyard binary: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let rt = runtime_dir.clone().unwrap_or_else(default_runtime_dir);
+            let st = state_dir.clone().unwrap_or_else(default_state_dir);
+            let extra_fallbacks = vec![default_state_dir()];
+            let summary = format!("install LaunchAgent {valid_label}");
+            let intent_guard = match begin_launchd_external_intent(
+                "launchd_install",
+                &plist_path,
+                &summary,
+                &st,
+                &extra_fallbacks,
+                confirmation_id.as_deref(),
+                now,
+            ) {
+                Ok(g) => g,
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "{err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            let cfg = LaunchAgentConfig {
+                label: valid_label.to_string(),
+                callyard_bin: exe,
+                runtime_dir: rt,
+                state_dir: st,
+                notifier_app: notifier_app.clone(),
+                urgent_sound: urgent_sound.clone(),
+                launch_agents_dir: launch_agents_dir.clone(),
+            };
+            match install_launch_agent(&cfg, !no_bootstrap, None, now) {
+                Ok(status) => {
+                    if let Err(err) = finish_launchd_external_intent(
+                        &intent_guard,
+                        "completed",
+                        &status.detail,
+                        now,
+                    ) {
+                        let _ = writeln!(io::stderr(), "launchd intent completion failed: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                    if *json {
+                        let _ = writeln!(
+                            stdout,
+                            "{}",
+                            serde_json::json!({
+                                "label": status.label,
+                                "plist_path": status.plist_path,
+                                "plist_exists": status.plist_exists,
+                                "loaded": status.loaded,
+                                "pid": status.pid,
+                                "detail": status.detail,
+                            })
+                        );
+                    } else {
+                        let _ = writeln!(
+                            stdout,
+                            "launchd {} installed (plist={}, loaded={}, pid={:?}): {}",
+                            status.label,
+                            status.plist_path.display(),
+                            status.loaded,
+                            status.pid,
+                            status.detail
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    let _ = finish_launchd_external_intent(
+                        &intent_guard,
+                        "interrupted",
+                        &err.to_string(),
+                        now,
+                    );
+                    let _ = writeln!(io::stderr(), "launchd install failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        LaunchdAction::Uninstall {
+            label,
+            state_dir,
+            launch_agents_dir,
+            no_bootout,
+            confirmation_id,
+            json,
+        } => {
+            let valid_label = match validate_launchd_label(label) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "launchd uninstall failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let plist_path = match plist_path_for(valid_label, launch_agents_dir.as_deref()) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "launchd uninstall failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            // Capture plist's `CALLYARD_STATE_DIR` BEFORE `uninstall_launch_agent` deletes the
+            // plist so self-uninstalling a custom-state-dir daemon completes its durable intent
+            // cleanly in SQLite (`R2-M7`, `R3-L3`).
+            let plist_state_dir =
+                extract_plist_env_var(&plist_path, "CALLYARD_STATE_DIR").map(PathBuf::from);
+            let st = state_dir
+                .clone()
+                .or_else(|| plist_state_dir.clone())
+                .unwrap_or_else(default_state_dir);
+            let mut extra_fallbacks = Vec::new();
+            if let Some(ps) = plist_state_dir {
+                extra_fallbacks.push(ps);
+            }
+            extra_fallbacks.push(default_state_dir());
+            let summary = format!("uninstall LaunchAgent {valid_label}");
+            let intent_guard = match begin_launchd_external_intent(
+                "launchd_uninstall",
+                &plist_path,
+                &summary,
+                &st,
+                &extra_fallbacks,
+                confirmation_id.as_deref(),
+                now,
+            ) {
+                Ok(g) => g,
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "{err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match uninstall_launch_agent(
+                valid_label,
+                launch_agents_dir.as_deref(),
+                !no_bootout,
+                None,
+                now,
+            ) {
+                Ok(status) => {
+                    if let Err(err) = finish_launchd_external_intent(
+                        &intent_guard,
+                        "completed",
+                        &status.detail,
+                        now,
+                    ) {
+                        let _ = writeln!(io::stderr(), "launchd intent completion failed: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                    if *json {
+                        let _ = writeln!(
+                            stdout,
+                            "{}",
+                            serde_json::json!({
+                                "label": status.label,
+                                "plist_path": status.plist_path,
+                                "plist_exists": status.plist_exists,
+                                "loaded": status.loaded,
+                                "detail": status.detail,
+                            })
+                        );
+                    } else {
+                        let _ = writeln!(
+                            stdout,
+                            "launchd {} uninstalled: {}",
+                            status.label, status.detail
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    let _ = finish_launchd_external_intent(
+                        &intent_guard,
+                        "interrupted",
+                        &err.to_string(),
+                        now,
+                    );
+                    let _ = writeln!(io::stderr(), "launchd uninstall failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        LaunchdAction::Status {
+            label,
+            launch_agents_dir,
+            json,
+        } => match launch_agent_status(label, launch_agents_dir.as_deref()) {
+            Ok(status) => {
+                if *json {
+                    let _ = writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::json!({
+                            "label": status.label,
+                            "plist_path": status.plist_path,
+                            "plist_exists": status.plist_exists,
+                            "loaded": status.loaded,
+                            "pid": status.pid,
+                            "detail": status.detail,
+                        })
+                    );
+                } else {
+                    let _ = writeln!(
+                        stdout,
+                        "launchd {}: plist_exists={} loaded={} pid={:?} ({})",
+                        status.label, status.plist_exists, status.loaded, status.pid, status.detail
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "launchd status failed: {err}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 
@@ -1532,6 +2591,49 @@ pub(crate) fn parse_agent_cli_to_rpc(argv: &[String]) -> Result<(bool, RpcMethod
                 },
             ))
         }
+        Command::PrepareRestart {
+            reason,
+            status,
+            cancel,
+            proceed,
+            then,
+            wait,
+            confirmation_id,
+            json: _,
+        } => {
+            if then.is_some() || proceed.is_some() || confirmation_id.is_some() {
+                return Err(
+                    "flags `--then`, `--proceed`, and `--confirmation-id` are strictly outside-operator-only and forbidden for agents"
+                        .to_string(),
+                );
+            }
+            if let Some(sel) = status {
+                return Ok((
+                    false,
+                    RpcMethod::BrbStatus {
+                        run_id: (sel != "active").then_some(sel),
+                    },
+                ));
+            }
+            if let Some(sel) = cancel {
+                return Ok((
+                    true,
+                    RpcMethod::BrbCancel {
+                        run_id: (sel != "active").then_some(sel),
+                    },
+                ));
+            }
+            Ok((
+                true,
+                RpcMethod::BrbStart {
+                    reason: reason.unwrap_or_default(),
+                    wait_secs: Some(wait),
+                    then_cmd: None,
+                    client_id: None,
+                    confirmation_id: None,
+                },
+            ))
+        }
         _ => Err(format!(
             "callyard subcommand `{}` cannot be invoked via agent hook relay",
             argv[0]
@@ -1806,5 +2908,50 @@ mod tests {
                 "forged header must never start at column 0"
             );
         }
+    }
+
+    #[test]
+    fn finish_launchd_external_intent_falls_back_to_custom_state_dir_after_self_uninstall_r3_l3() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let default_st = tmp.path().join("default-state");
+        let custom_st = tmp.path().join("custom-state");
+        std::fs::create_dir_all(&default_st).expect("mkdir default");
+        std::fs::create_dir_all(&custom_st).expect("mkdir custom");
+
+        // Record the intent in `custom_st` (simulating a daemon booted with `--state-dir custom-state`
+        // that was just booted out by `callyard launchd uninstall`).
+        let custom_store = Store::open(&custom_st.join(DB_FILE_NAME)).expect("open custom db");
+        let intent_id = custom_store
+            .record_external_intent(
+                "launchd_uninstall",
+                &["/tmp/dev.callyard.custom.plist".to_string()],
+                "uninstall LaunchAgent dev.callyard.custom",
+                1_700_000_000,
+            )
+            .expect("record intent");
+        drop(custom_store);
+
+        // Guard points at a short nonexistent daemon socket (`ConnectBeforeSend`, <= 80 bytes)
+        // and has `default_st` first, `custom_st` second (discovered from plist `CALLYARD_STATE_DIR`).
+        let guard = LaunchdIntentGuard {
+            intent_id: intent_id.clone(),
+            via_daemon: true,
+            active_runtime_dir: PathBuf::from(format!("/tmp/cy-r3l3-dead-{}", std::process::id())),
+            cold_state_dir: default_st.clone(),
+            fallback_state_dirs: vec![default_st, custom_st.clone()],
+        };
+        finish_launchd_external_intent(&guard, "completed", "booted out cleanly", 1_700_000_005)
+            .expect("SQLite fallback must find and complete intent in custom state dir (`R3-L3`)");
+
+        // Verify the durable intent row is now `completed` (not `pending`).
+        let verify_store = Store::open(&custom_st.join(DB_FILE_NAME)).expect("reopen custom db");
+        assert_eq!(
+            verify_store
+                .get_external_intent_status(&intent_id)
+                .expect("query status")
+                .as_deref(),
+            Some("completed"),
+            "completed intent must have status='completed' in custom state dir"
+        );
     }
 }

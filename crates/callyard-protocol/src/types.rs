@@ -9,6 +9,153 @@ use thiserror::Error;
 /// Current Callyard wire protocol version.
 pub const PROTOCOL_VERSION: u16 = 1;
 
+/// Lifecycle state of a durable `callyard brb` (`prepare-restart`) run (`M3-03`, `ADR-0004`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrbRunStatus {
+    Active,
+    LaunchingThen,
+    ThenLaunched,
+    ThenUncertain,
+    AwaitingOperator,
+    Cancelled,
+    Completed,
+    PostBootMonitoring,
+    Finished,
+}
+
+impl BrbRunStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::LaunchingThen => "launching_then",
+            Self::ThenLaunched => "then_launched",
+            Self::ThenUncertain => "then_uncertain",
+            Self::AwaitingOperator => "awaiting_operator",
+            Self::Cancelled => "cancelled",
+            Self::Completed => "completed",
+            Self::PostBootMonitoring => "post_boot_monitoring",
+            Self::Finished => "finished",
+        }
+    }
+
+    pub const fn is_open_for_replies(self) -> bool {
+        matches!(self, Self::Active | Self::AwaitingOperator)
+    }
+}
+
+impl FromStr for BrbRunStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "active" => Ok(Self::Active),
+            "launching_then" => Ok(Self::LaunchingThen),
+            "then_launched" => Ok(Self::ThenLaunched),
+            "then_uncertain" => Ok(Self::ThenUncertain),
+            "awaiting_operator" => Ok(Self::AwaitingOperator),
+            "cancelled" => Ok(Self::Cancelled),
+            "completed" => Ok(Self::Completed),
+            "post_boot_monitoring" => Ok(Self::PostBootMonitoring),
+            "finished" => Ok(Self::Finished),
+            other => Err(format!("unknown brb run status `{other}`")),
+        }
+    }
+}
+
+/// Per-member readiness decision within a `brb` run (`ADR-0004`, `M3-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrbDecision {
+    Pending,
+    Ready,
+    Whatever,
+    WaitPls,
+    DepartedMidRun,
+}
+
+impl BrbDecision {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Ready => "ready",
+            Self::Whatever => "whatever",
+            Self::WaitPls => "wait_pls",
+            Self::DepartedMidRun => "departed_mid_run",
+        }
+    }
+
+    pub const fn is_ready_or_whatever(self) -> bool {
+        matches!(self, Self::Ready | Self::Whatever)
+    }
+}
+
+impl FromStr for BrbDecision {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pending" => Ok(Self::Pending),
+            "ready" => Ok(Self::Ready),
+            "whatever" => Ok(Self::Whatever),
+            "wait_pls" => Ok(Self::WaitPls),
+            "departed_mid_run" => Ok(Self::DepartedMidRun),
+            other => Err(format!("unknown brb decision `{other}`")),
+        }
+    }
+}
+
+/// Who initiated a `brb` run (`ADR-0004`: bounded `yolo` agent `brb` NEVER spoofs `operator`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrbInitiatorKind {
+    Operator,
+    AgentYolo,
+}
+
+impl BrbInitiatorKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Operator => "operator",
+            Self::AgentYolo => "agent_yolo",
+        }
+    }
+}
+
+/// Classified restart cause determined from boot ID, host instance, attachment PID/start-time,
+/// and daemon UUID (`SPEC.md` L81, `M3-02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartCause {
+    MachineReboot,
+    HostQuit,
+    SessionReplaced,
+    ServiceRestart,
+    Uncertain,
+}
+
+impl RestartCause {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MachineReboot => "machine_reboot",
+            Self::HostQuit => "host_quit",
+            Self::SessionReplaced => "session_replaced",
+            Self::ServiceRestart => "service_restart",
+            Self::Uncertain => "uncertain",
+        }
+    }
+
+    pub const fn human_label(self) -> &'static str {
+        match self {
+            Self::MachineReboot => "machine reboot",
+            Self::HostQuit => "terminal host quit",
+            Self::SessionReplaced => "session replaced",
+            Self::ServiceRestart => "service restart",
+            Self::Uncertain => "uncertain restart",
+        }
+    }
+}
+
 /// Stable per-machine identifier (`UUIDv4` string), ready for `@name@machine` federation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MachineId(pub String);

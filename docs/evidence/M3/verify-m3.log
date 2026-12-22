@@ -1,0 +1,45 @@
+==> Callyard verification gate for milestone: m3
+==> [M0] Continuity files, ADRs, SPEC SHA-256 & split milestone dossiers
+==> [M0] Evidence path-redaction check
+==> [M0] cargo fmt --check
+==> [M0] cargo clippy --workspace --all-targets -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.10s
+==> [M0] cargo test --workspace (executed, 0 ignored)
+==> [M0] Embedded --doc smoke check & closed-pipe safety
+==> [M1a] Go/no-go empirical probes, strict JSON matrix & ACCEPTED ADRs 0005..0008
+==> [M1b] Remaining empirical probes, TS smoke tests & ACCEPTED ADRs 0009..0011
+test_agy_settings_guard_type_sensitive_and_race_safe_r3_h1 (__main__.TestAgySafeCleanupR2H2.test_agy_settings_guard_type_sensitive_and_race_safe_r3_h1)
+R3-H1: Changing JSON `1` -> `true` must NOT be overwritten by orig snapshot (`1 == True` trap!). ... ok
+test_unrelated_and_preexisting_conversations_never_deleted (__main__.TestAgySafeCleanupR2H2.test_unrelated_and_preexisting_conversations_never_deleted) ... ok
+test_absent_then_external_create_before_trust_is_preserved_r2_h1 (__main__.TestClaudeConfigGuardFaultInjection.test_absent_then_external_create_before_trust_is_preserved_r2_h1)
+R2-H1 Interleaving B: Originally absent, operator creates {"n":2} BEFORE trust_workspace(). ... ok
+test_absent_then_external_replace_with_empty_obj_is_preserved_r3_h1 (__main__.TestClaudeConfigGuardFaultInjection.test_absent_then_external_replace_with_empty_obj_is_preserved_r3_h1)
+R3-H1: Originally absent, trust_workspace(), then external writer replaces with `{}`. ... ok
+test_atomic_write_private_mode_0600_under_permissive_umask (__main__.TestClaudeConfigGuardFaultInjection.test_atomic_write_private_mode_0600_under_permissive_umask) ... ok
+test_broker_startup_failure_restores_exact_snapshot (__main__.TestClaudeConfigGuardFaultInjection.test_broker_startup_failure_restores_exact_snapshot) ... ok
+test_concurrent_operator_edit_after_trust_is_preserved (__main__.TestClaudeConfigGuardFaultInjection.test_concurrent_operator_edit_after_trust_is_preserved) ... ok
+test_concurrent_operator_edit_before_trust_is_preserved_r2_h1 (__main__.TestClaudeConfigGuardFaultInjection.test_concurrent_operator_edit_before_trust_is_preserved_r2_h1)
+R2-H1 Interleaving A: Initial {"n":1}, external edit to {"n":2} BEFORE trust_workspace(). ... ok
+test_keyboard_interrupt_restores_cleanly (__main__.TestClaudeConfigGuardFaultInjection.test_keyboard_interrupt_restores_cleanly) ... ok
+test_originally_absent_claude_json_removed (__main__.TestClaudeConfigGuardFaultInjection.test_originally_absent_claude_json_removed) ... ok
+test_race_between_read_and_commit_preserves_external_write_r3_h1 (__main__.TestClaudeConfigGuardFaultInjection.test_race_between_read_and_commit_preserves_external_write_r3_h1)
+R3-H1: External write between restoration read and unlink/replace must NEVER be lost. ... ok
+test_session_startup_and_purge_failure_restores_cleanly (__main__.TestClaudeConfigGuardFaultInjection.test_session_startup_and_purge_failure_restores_cleanly) ... ok
+test_settings_json_mutation_is_detected_and_fails (__main__.TestClaudeConfigGuardFaultInjection.test_settings_json_mutation_is_detected_and_fails) ... ok
+test_make_disposable_env_strips_inherited_overrides (__main__.TestRedactionAndUdsBrokerAndEnv.test_make_disposable_env_strips_inherited_overrides) ... ok
+test_opencode_compaction_completion_predicate_r2_h4 (__main__.TestRedactionAndUdsBrokerAndEnv.test_opencode_compaction_completion_predicate_r2_h4) ... ok
+test_redaction_catches_blind_spots_and_r2_m8 (__main__.TestRedactionAndUdsBrokerAndEnv.test_redaction_catches_blind_spots_and_r2_m8) ... ok
+test_resolve_pi_tools_dir_dynamic (__main__.TestRedactionAndUdsBrokerAndEnv.test_resolve_pi_tools_dir_dynamic) ... ok
+test_uds_sqlite_broker_restart_and_fail_closed_auth_r3_h3_h4 (__main__.TestRedactionAndUdsBrokerAndEnv.test_uds_sqlite_broker_restart_and_fail_closed_auth_r3_h3_h4) ... ok
+
+----------------------------------------------------------------------
+Ran 18 tests in 1.132s
+
+OK
+==> [M2a] Minimal core, executed fake-adapter tests, compiled Claude/Codex adapters & live verdicts
+==> [M2b] Full core, join events, pause barrier, safe event commands, minimal Swift notifier & live verdicts
+Building for debugging...
+Build complete! (0.19 sec)
+==> [M3] Terminal hosts (cmux2, rex, tmux, plain), minimal launchd, restarts & brb
+    M3 live binary SHA-256 verified: de6393ab32d98d1fc03ee7297d19020daecfc6ac6c20138c7db4a10138237545
+==> m3 gate checks passed.

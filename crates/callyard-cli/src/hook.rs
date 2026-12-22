@@ -23,7 +23,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use callyard_daemon::{current_ppid, find_harness_ancestor_pid, process_cmdline};
+use callyard_daemon::{
+    current_ppid, find_harness_ancestor_pid, process_cmdline, process_start_time_secs,
+};
 use callyard_harnesses::HOOK_BUDGET_MS;
 use callyard_harnesses::claude::{
     ClaudeHookInput, ClaudePreToolDecision, classify_claude_pre_tool_use, claude_deny_output,
@@ -1077,6 +1079,19 @@ fn register_on_hook_client(
     let (sandbox_mode, derived_perm) =
         derive_real_sandbox_and_permission(harness, root_pid, cwd, permission_mode);
 
+    let mut merged_meta = if endpoint_meta.is_object() {
+        endpoint_meta
+    } else {
+        serde_json::json!({})
+    };
+    enrich_endpoint_meta_with_host_surface(
+        &mut merged_meta,
+        harness,
+        native_session_id,
+        root_pid,
+        cwd,
+    );
+
     let req = RpcRequest::new(
         None,
         CallerClaim::default(),
@@ -1091,7 +1106,7 @@ fn register_on_hook_client(
             cwd: cwd.to_string(),
             git_branch: None,
             model: model.map(ToString::to_string),
-            endpoint_meta,
+            endpoint_meta: merged_meta,
             agent_id: None,
             start_source: start_source.map(ToString::to_string),
             derived_from_session_id: derived_from_session_id.map(ToString::to_string),
@@ -1103,6 +1118,123 @@ fn register_on_hook_client(
         }) => Ok(reclaim_candidate),
         Ok(_) => Ok(None),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Populates `root_pid_start_time`, `resume_cmd`, and instant zero-subprocess terminal host
+/// routing fields + `host_env_hints` into `endpoint_meta` (`<0.1 ms` inside the 150 ms hook
+/// budget; full `cmux`/`rex`/`tmux` CLI metadata & OS window enrichment runs asynchronously
+/// inside `callyard-daemon`!).
+#[allow(clippy::too_many_lines)]
+fn enrich_endpoint_meta_with_host_surface(
+    meta: &mut serde_json::Value,
+    harness: &str,
+    native_session_id: &str,
+    root_pid: u32,
+    cwd: &str,
+) {
+    let Some(obj) = meta.as_object_mut() else {
+        return;
+    };
+    if let Some(start_ts) = process_start_time_secs(root_pid) {
+        obj.insert(
+            "root_pid_start_time".to_string(),
+            serde_json::json!(start_ts),
+        );
+    }
+    let resume_cmd = callyard_protocol::format_safe_resume_cmd(harness, native_session_id);
+    obj.entry("resume_cmd".to_string())
+        .or_insert_with(|| serde_json::json!(resume_cmd));
+
+    // If caller already injected explicit host fields (e.g., tests), preserve them.
+    if obj.contains_key("host_kind") {
+        return;
+    }
+
+    let env_map: std::collections::HashMap<String, String> = env::vars().collect();
+    let mut hints = serde_json::Map::new();
+    for key in [
+        "CMUX_TUI_TERMINAL_ID",
+        "CMUX_SURFACE_ID",
+        "CMUX_TUI_SESSION_ID",
+        "CMUX_WORKSPACE_ID",
+        "CMUX_SOCKET_PATH",
+        "CMUX_BUNDLE_ID",
+        "REX_BLOCK",
+        "REX_SERVER",
+        "TMUX",
+        "TMUX_PANE",
+    ] {
+        if let Some(val) = env_map.get(key).filter(|s| !s.trim().is_empty()) {
+            hints.insert(key.to_string(), serde_json::json!(val));
+        }
+    }
+    if !hints.is_empty() {
+        obj.insert(
+            "host_env_hints".to_string(),
+            serde_json::Value::Object(hints),
+        );
+    }
+
+    if let Some(surface) = env_map
+        .get("CMUX_TUI_TERMINAL_ID")
+        .or_else(|| env_map.get("CMUX_SURFACE_ID"))
+        .filter(|s| !s.trim().is_empty())
+    {
+        obj.insert("host_kind".to_string(), serde_json::json!("cmux2"));
+        obj.insert(
+            "host_instance".to_string(),
+            serde_json::json!(
+                env_map
+                    .get("CMUX_TUI_SESSION_ID")
+                    .or_else(|| env_map.get("CMUX_SOCKET_PATH"))
+                    .cloned()
+                    .unwrap_or_else(|| "cmux2-default".to_string())
+            ),
+        );
+        obj.insert("host_surface".to_string(), serde_json::json!(surface));
+        if let Some(ws) = env_map.get("CMUX_WORKSPACE_ID") {
+            obj.insert("host_workspace_id".to_string(), serde_json::json!(ws));
+        }
+        if let Some(sp) = env_map.get("CMUX_SOCKET_PATH") {
+            obj.insert("host_socket_path".to_string(), serde_json::json!(sp));
+        }
+    } else if let Some(block) = env_map.get("REX_BLOCK").filter(|s| !s.trim().is_empty()) {
+        obj.insert("host_kind".to_string(), serde_json::json!("rex"));
+        obj.insert(
+            "host_instance".to_string(),
+            serde_json::json!("rex-default"),
+        );
+        obj.insert("host_surface".to_string(), serde_json::json!(block));
+        if let Some(ep) = env_map
+            .get("REX_SERVER")
+            .filter(|s| s.starts_with("unix:///") || s.starts_with('/'))
+        {
+            obj.insert("host_socket_path".to_string(), serde_json::json!(ep));
+        }
+    } else if let (Some(tmux_env), Some(pane)) = (
+        env_map.get("TMUX").filter(|s| !s.trim().is_empty()),
+        env_map.get("TMUX_PANE").filter(|s| !s.trim().is_empty()),
+    ) {
+        let mut parts = tmux_env.split(',');
+        let sock = parts.next().unwrap_or("");
+        let pid_str = parts.next().unwrap_or("0");
+        obj.insert("host_kind".to_string(), serde_json::json!("tmux"));
+        obj.insert(
+            "host_instance".to_string(),
+            serde_json::json!(format!("{sock}:{pid_str}")),
+        );
+        obj.insert("host_surface".to_string(), serde_json::json!(pane));
+        obj.insert("host_socket_path".to_string(), serde_json::json!(sock));
+        obj.insert("host_pane_id".to_string(), serde_json::json!(pane));
+    } else {
+        obj.insert("host_kind".to_string(), serde_json::json!("plain"));
+        obj.insert("host_instance".to_string(), serde_json::json!("plain"));
+        obj.insert(
+            "host_surface".to_string(),
+            serde_json::json!(format!("pid:{root_pid}")),
+        );
+        obj.insert("host_cwd".to_string(), serde_json::json!(cwd));
     }
 }
 

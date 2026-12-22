@@ -203,6 +203,11 @@ pub trait OperatorProbe: Send + Sync {
     fn is_pid_alive(&self, pid: u32) -> bool {
         is_pid_alive(pid)
     }
+
+    /// Returns the OS process start timestamp (Unix epoch seconds) for `pid` to detect PID reuse (`M3-02`).
+    fn pid_start_time(&self, pid: u32) -> Option<i64> {
+        process_start_time_secs(pid)
+    }
 }
 
 /// Production macOS/POSIX operator-terminal and process-ancestry probe.
@@ -236,6 +241,10 @@ impl OperatorProbe for OsOperatorProbe {
     fn is_pid_alive(&self, pid: u32) -> bool {
         is_pid_alive(pid)
     }
+
+    fn pid_start_time(&self, pid: u32) -> Option<i64> {
+        process_start_time_secs(pid)
+    }
 }
 
 /// Returns current effective UID.
@@ -260,6 +269,142 @@ pub fn now_epoch_secs() -> i64 {
         .ok()
         .and_then(|d| i64::try_from(d.as_secs()).ok())
         .unwrap_or(0)
+}
+
+/// Returns awake monotonic uptime in seconds since OS boot, PAUSING across system sleep (`M3-02`).
+///
+/// Uses `CLOCK_UPTIME_RAW` on macOS and `CLOCK_MONOTONIC` on Linux (both exclude sleep/suspend).
+#[allow(unsafe_code)]
+pub fn os_awake_uptime_secs() -> i64 {
+    #[cfg(target_os = "macos")]
+    const CLOCK_ID: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
+    #[cfg(not(target_os = "macos"))]
+    const CLOCK_ID: libc::clockid_t = libc::CLOCK_MONOTONIC;
+
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid writable `timespec` struct.
+    let rc = unsafe { libc::clock_gettime(CLOCK_ID, &raw mut ts) };
+    if rc == 0 {
+        #[allow(clippy::unnecessary_cast)]
+        let secs = ts.tv_sec as i64;
+        secs.max(0)
+    } else {
+        now_epoch_secs()
+    }
+}
+
+/// Returns the kernel boot session UUID (`kern.bootsessionuuid` on macOS, `/proc/sys/kernel/random/boot_id` on Linux).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn os_boot_id() -> String {
+    let name = CString::new("kern.bootsessionuuid").expect("static string");
+    let mut buf = [0u8; 128];
+    let mut len = buf.len();
+    // SAFETY: `name` is NUL-terminated; `buf` and `len` are valid writable buffers.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && len > 0 {
+        let slice = &buf[..len.min(buf.len())];
+        let trimmed = String::from_utf8_lossy(slice)
+            .trim_matches(['\0', '\n', '\r', ' '])
+            .to_string();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+    Command::new("/usr/sbin/sysctl")
+        .args(["-n", "kern.bootsessionuuid"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown-macos-boot".to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn os_boot_id() -> String {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown-posix-boot".to_string())
+}
+
+/// Returns the OS boot wall-clock Unix epoch timestamp (`kern.boottime` on macOS) to distinguish
+/// actual OS boot time from a delayed user login (`M3-02`, `Codex #8`).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn os_boot_epoch_secs() -> i64 {
+    let name = CString::new("kern.boottime").expect("static string");
+    let mut tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut len = std::mem::size_of::<libc::timeval>();
+    // SAFETY: `name` is NUL-terminated; `tv` and `len` are valid writable buffers.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&raw mut tv).cast::<libc::c_void>(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && tv.tv_sec > 0 {
+        tv.tv_sec
+    } else {
+        now_epoch_secs().saturating_sub(os_awake_uptime_secs())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn os_boot_epoch_secs() -> i64 {
+    now_epoch_secs().saturating_sub(os_awake_uptime_secs())
+}
+
+/// Returns the process creation time (Unix epoch seconds) for `pid`, enabling PID-reuse detection
+/// across service restarts (`M3-02`).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn process_start_time_secs(pid: u32) -> Option<i64> {
+    if pid == 0 {
+        return None;
+    }
+    let pid_i32 = i32::try_from(pid).ok()?;
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    // SAFETY: `info` is valid writable memory of exact size `size`.
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            pid_i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast::<libc::c_void>(),
+            size,
+        )
+    };
+    if rc == size && info.pbi_start_tvsec > 0 {
+        i64::try_from(info.pbi_start_tvsec).ok()
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn process_start_time_secs(_pid: u32) -> Option<i64> {
+    None
 }
 
 /// Resolves Callyard's runtime socket directory (`CALLYARD_RUNTIME_DIR` or `/tmp/callyard-<uid>`).

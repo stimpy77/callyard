@@ -7,24 +7,30 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use callyard_harnesses::STANDING_GUIDANCE;
+use callyard_hosts::{CommandRunner, FocusOutcome, OsCommandRunner, host_for_kind_with_runner};
 use callyard_notify::{ConfirmationNotice, NoopNotifier, NotifierBackend};
 use callyard_protocol::{
-    ErrorCode, EventCmdPolicy, GuardrailMode, PROTOCOL_VERSION, RecipientTarget, RpcError,
-    RpcMethod, RpcRequest, RpcResponse, RpcResult, canonical_request_digest, classify_isolation,
-    parse_recipient_token, parse_short_id, sanitize_inline_text, sha256_hex, validate_member_name,
+    BrbInitiatorKind, ErrorCode, EventCmdPolicy, GuardrailMode, PROTOCOL_VERSION, RecipientTarget,
+    RpcError, RpcMethod, RpcRequest, RpcResponse, RpcResult, canonical_request_digest,
+    classify_isolation, parse_recipient_token, parse_short_id, sanitize_inline_text, sha256_hex,
+    validate_member_name,
 };
 use callyard_store::{
-    AttachmentRecord, CreateMessageParams, DEFAULT_BROADCAST_TTL_SECS,
-    DEFAULT_CALL_TICKET_TTL_SECS, DEFAULT_CONFIRMATION_TTL_SECS, DEFAULT_IDEMPOTENCY_TTL_SECS,
-    MembershipRecord, RateLimitPolicy, RegisterSessionParams, Store, StoreError,
-    TicketConsumeResult,
+    AttachmentRecord, BrbReplyParams, BrbStartParams, CreateMessageParams, DEFAULT_BRB_WAIT_SECS,
+    DEFAULT_BROADCAST_TTL_SECS, DEFAULT_CALL_TICKET_TTL_SECS, DEFAULT_CONFIRMATION_TTL_SECS,
+    DEFAULT_IDEMPOTENCY_TTL_SECS, MembershipRecord, RateLimitPolicy, RegisterSessionParams, Store,
+    StoreError, TicketConsumeResult,
 };
 
 use crate::auth::{
     ActionClass, AuthDecision, GuardrailState, OperatorSurface, Principal, authorize_control_action,
 };
 use crate::event_runner::{EventCommandRunner, EventStreamHub, validate_event_command_spec};
-use crate::sys::{OperatorProbe, OsOperatorProbe, PeerCreds, current_euid, now_epoch_secs};
+use crate::restarts::{RestartEngine, RestartProbeSummary, host_surface_from_attachment};
+use crate::sys::{
+    OperatorProbe, OsOperatorProbe, PeerCreds, current_euid, now_epoch_secs, os_awake_uptime_secs,
+    os_boot_epoch_secs, os_boot_id,
+};
 use crate::worker::DispatchBarrier;
 
 /// Unix socket listener channel on which an RPC request arrived (`C2`, `C3`, `H1`).
@@ -41,18 +47,46 @@ pub enum SocketChannel {
     Hook,
 }
 
-/// Injectable wall clock for deterministic retention-sweep and TTL tests.
+/// Injectable wall & sleep-aware OS clock for deterministic TTL, sleep/wake, and reboot tests.
 pub trait Clock: Send + Sync {
     fn now_secs(&self) -> i64;
+
+    /// Awake monotonic uptime in seconds since OS boot (pauses across macOS sleep; `M3-02`).
+    fn awake_secs(&self) -> i64 {
+        self.now_secs()
+    }
+
+    /// Kernel boot session UUID (`kern.bootsessionuuid` on macOS; `M3-02`).
+    fn boot_id(&self) -> String {
+        "default-boot-id".to_string()
+    }
+
+    /// OS boot wall-clock epoch timestamp (`kern.boottime` on macOS; distinguishes delayed login!).
+    fn boot_epoch_secs(&self) -> i64 {
+        0
+    }
 }
 
-/// Real system wall clock.
+/// Real macOS/POSIX system clock backed by wall clock, `CLOCK_UPTIME_RAW`, `kern.bootsessionuuid`,
+/// and `kern.boottime`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_secs(&self) -> i64 {
         now_epoch_secs()
+    }
+
+    fn awake_secs(&self) -> i64 {
+        os_awake_uptime_secs()
+    }
+
+    fn boot_id(&self) -> String {
+        os_boot_id()
+    }
+
+    fn boot_epoch_secs(&self) -> i64 {
+        os_boot_epoch_secs()
     }
 }
 
@@ -123,6 +157,8 @@ pub struct Broker {
     event_hub: Arc<EventStreamHub>,
     event_runner: Option<Arc<EventCommandRunner>>,
     notifier: Arc<dyn NotifierBackend>,
+    restart_engine: Arc<RestartEngine>,
+    host_runner: Arc<dyn CommandRunner>,
     inflight_notifiers: Arc<AtomicUsize>,
     daemon_gen: i64,
     expected_uid: u32,
@@ -136,6 +172,7 @@ impl Broker {
     /// (`claimed -> stored`, `attempting -> unknown`), and validating cold-start guardrails.
     pub fn new(store: Arc<Store>, cfg: BrokerConfig) -> Result<Self, StoreError> {
         let now = cfg.clock.now_secs();
+        let awake = cfg.clock.awake_secs();
         let daemon_gen = store.bump_daemon_gen()?;
         let _recovery = store.recover_on_startup(daemon_gen, now)?;
         let guardrails = GuardrailState::initialize(
@@ -153,6 +190,8 @@ impl Broker {
             event_hub: Arc::new(EventStreamHub::default()),
             event_runner: None,
             notifier: Arc::new(NoopNotifier),
+            restart_engine: Arc::new(RestartEngine::new(now, awake)),
+            host_runner: Arc::new(OsCommandRunner),
             inflight_notifiers: Arc::new(AtomicUsize::new(0)),
             daemon_gen,
             expected_uid: current_euid(),
@@ -181,6 +220,31 @@ impl Broker {
     pub fn with_notifier(mut self, notifier: Arc<dyn NotifierBackend>) -> Self {
         self.notifier = notifier;
         self
+    }
+
+    #[must_use]
+    pub fn with_restart_engine(mut self, engine: Arc<RestartEngine>) -> Self {
+        self.restart_engine = engine;
+        self
+    }
+
+    #[must_use]
+    pub fn with_host_runner(mut self, runner: Arc<dyn CommandRunner>) -> Self {
+        self.host_runner = runner;
+        self
+    }
+
+    pub fn notifier(&self) -> &Arc<dyn NotifierBackend> {
+        &self.notifier
+    }
+
+    pub fn restart_engine(&self) -> &Arc<RestartEngine> {
+        &self.restart_engine
+    }
+
+    /// Runs cold-start OS boot-ID, stale `--then`, same-boot PID, and post-boot monitor analysis.
+    pub fn run_startup_restart_probe(&self) -> RestartProbeSummary {
+        self.restart_engine.on_daemon_start(self)
     }
 
     pub fn store(&self) -> &Arc<Store> {
@@ -313,16 +377,20 @@ impl Broker {
                         .verify_harness_executable(old.root_pid, &old.harness)
             }
         };
-        if let Some(old) = existing {
+        let reg = if let Some(old) = existing {
             let _permit = self.barrier.acquire(&old.conversation_id);
             self.store
                 .register_plugin_session(params, allow_takeover)
-                .map_err(store_to_rpc_err)
+                .map_err(store_to_rpc_err)?
         } else {
             self.store
                 .register_plugin_session(params, allow_takeover)
-                .map_err(store_to_rpc_err)
-        }
+                .map_err(store_to_rpc_err)?
+        };
+        let _ = self
+            .restart_engine
+            .on_session_reconnected(self, &reg.conversation_id);
+        Ok(reg)
     }
 
     /// Authenticates a Claude plugin HTTP-over-UDS caller strictly against `plugin_cap_hash` +
@@ -544,6 +612,32 @@ impl Broker {
             RpcMethod::Find { term } => self.handle_find(&principal, term),
             RpcMethod::Inbox { cursor } => self.handle_inbox(&principal, cursor.as_deref(), now),
             RpcMethod::Show { short_id } => self.handle_show(&principal, short_id),
+            RpcMethod::BrbStart {
+                reason,
+                wait_secs,
+                then_cmd,
+                client_id,
+                confirmation_id,
+            } => self.handle_brb_start(
+                &principal,
+                op_id.as_deref(),
+                method,
+                reason,
+                *wait_secs,
+                then_cmd.as_deref(),
+                client_id.as_deref(),
+                confirmation_id.as_deref(),
+                now,
+            ),
+            RpcMethod::BrbStatus { run_id } => {
+                self.handle_brb_status(&principal, run_id.as_deref(), now)
+            }
+            RpcMethod::BrbCancel { run_id } => {
+                self.handle_brb_cancel(&principal, op_id.as_deref(), method, run_id.as_deref(), now)
+            }
+            RpcMethod::FocusMember { member_name } => {
+                self.handle_focus_member(&principal, member_name)
+            }
             _ => Err(RpcError::new(
                 ErrorCode::Forbidden,
                 "method not permitted on /callyard plugin command surface",
@@ -747,6 +841,10 @@ impl Broker {
                     },
                     allow_takeover,
                 )?;
+                self.spawn_async_host_enrichment(&reg.attachment_id, *root_pid, cwd, endpoint_meta);
+                let _ = self
+                    .restart_engine
+                    .on_session_reconnected(self, &reg.conversation_id);
                 Ok(RpcResult::RegisteredSession {
                     conversation_id: reg.conversation_id,
                     attachment_id: reg.attachment_id,
@@ -784,6 +882,17 @@ impl Broker {
                     .store
                     .get_active_attachment_by_native(&harness_lower, native_session_id)
                     .map_err(store_to_rpc_err)?;
+                // Snapshot host attachment metadata BEFORE detaching so graceful `SIGHUP` host quits
+                // (`cmux 2`, `rex`, `tmux`) can still be distinguished from normal tab closes!
+                let detached_host_rec = att.as_ref().and_then(|a| {
+                    self.store
+                        .list_active_host_attachments()
+                        .ok()
+                        .and_then(|list| {
+                            list.into_iter()
+                                .find(|r| r.attachment_id == a.attachment_id)
+                        })
+                });
                 let _permit = att
                     .as_ref()
                     .map(|a| self.barrier.acquire(&a.conversation_id));
@@ -812,6 +921,11 @@ impl Broker {
                         }),
                         now,
                     );
+                    if reason != "clear"
+                        && let Some(host_rec) = detached_host_rec
+                    {
+                        self.spawn_post_session_end_host_quit_check(host_rec);
+                    }
                 }
                 Ok(RpcResult::SessionEnded {
                     conversation_id: out.conversation_id,
@@ -1432,6 +1546,111 @@ impl Broker {
                 }
                 let summary = self.store.sweep_retention(now).map_err(store_to_rpc_err)?;
                 Ok(RpcResult::RetentionSweep(summary))
+            }
+            RpcMethod::BrbStart {
+                reason,
+                wait_secs,
+                then_cmd,
+                client_id,
+                confirmation_id,
+            } => match self.authenticate_caller(channel, peer, req)? {
+                AuthOutcome::ReplayOnly {
+                    principal,
+                    request_digest,
+                } => {
+                    self.serve_cached_replay(&principal, req.op_id.as_deref(), &request_digest, now)
+                }
+                AuthOutcome::Ready(principal) => self.handle_brb_start(
+                    &principal,
+                    req.op_id.as_deref(),
+                    &req.method,
+                    reason,
+                    *wait_secs,
+                    then_cmd.as_deref(),
+                    client_id.as_deref(),
+                    confirmation_id.as_deref(),
+                    now,
+                ),
+            },
+            RpcMethod::BrbStatus { run_id } => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_brb_status(&principal, run_id.as_deref(), now)
+            }
+            RpcMethod::BrbCancel { run_id } => {
+                match self.authenticate_caller(channel, peer, req)? {
+                    AuthOutcome::ReplayOnly {
+                        principal,
+                        request_digest,
+                    } => self.serve_cached_replay(
+                        &principal,
+                        req.op_id.as_deref(),
+                        &request_digest,
+                        now,
+                    ),
+                    AuthOutcome::Ready(principal) => self.handle_brb_cancel(
+                        &principal,
+                        req.op_id.as_deref(),
+                        &req.method,
+                        run_id.as_deref(),
+                        now,
+                    ),
+                }
+            }
+            RpcMethod::BrbProceed {
+                run_id,
+                client_id,
+                expected_cmd_hash,
+                expected_roster_revision,
+            } => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_brb_proceed(
+                    &principal,
+                    peer.pid,
+                    req.op_id.as_deref(),
+                    &req.method,
+                    run_id.as_deref(),
+                    client_id.as_deref(),
+                    expected_cmd_hash.as_deref(),
+                    *expected_roster_revision,
+                    now,
+                )
+            }
+            RpcMethod::BrbClaimThenGrant {
+                run_id,
+                client_id,
+                expected_cmd_hash,
+                expected_roster_revision,
+            } => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_brb_claim_then_grant(
+                    &principal,
+                    peer.pid,
+                    run_id,
+                    client_id,
+                    expected_cmd_hash,
+                    *expected_roster_revision,
+                    now,
+                )
+            }
+            RpcMethod::BrbReportThenOutcome {
+                run_id,
+                client_id,
+                exit_code,
+                uncertain,
+                note,
+            } => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_brb_report_then_outcome(
+                    &principal, run_id, client_id, *exit_code, *uncertain, note, now,
+                )
+            }
+            RpcMethod::FocusMember { member_name } => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_focus_member(&principal, member_name)
+            }
+            RpcMethod::ProbeRestarts => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_probe_restarts(&principal)
             }
         }
     }
@@ -3317,6 +3536,81 @@ impl Broker {
 
         let normalized_id = parse_short_id(target_short_id)
             .map_err(|e| RpcError::new(ErrorCode::BadRequest, e.to_string()))?;
+
+        // Check if `target_short_id` references a planned-restart (`brb`) run or notice (`M3-03`).
+        if self
+            .store
+            .resolve_brb_run_for_short_id(&normalized_id)
+            .map_err(store_to_rpc_err)?
+            .is_some()
+        {
+            if !extra_recipients.is_empty() {
+                return Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    "`brb` readiness replies cannot add extra peer recipients",
+                ));
+            }
+            let digest = canonical_request_digest(method)
+                .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+            let reply_params = BrbReplyParams {
+                target_short_id: normalized_id.clone(),
+                sender_conv_id: caller_conv_id.clone(),
+                sender_epoch: caller_epoch,
+                sender_name: caller_name.clone(),
+                raw_body: body.to_string(),
+                explicit_note: note.map(ToString::to_string),
+                now,
+            };
+            let mut recorded_decision = None;
+            let mut recorded_all_clear = false;
+            let outcome = self
+                .store
+                .execute_idempotent(
+                    &principal.idempotency_key(),
+                    op_id,
+                    &digest,
+                    now,
+                    DEFAULT_IDEMPOTENCY_TTL_SECS,
+                    |tx| {
+                        let out = Store::record_brb_reply_tx(tx, &reply_params)?;
+                        recorded_decision = Some(out.decision);
+                        recorded_all_clear = out.all_clear;
+                        Ok(RpcResult::Replied {
+                            msg_id: out.reply_msg_id,
+                            short_id: out.reply_short_id,
+                            reply_to_short_id: out.run_short_id,
+                            sender_name: caller_name.clone(),
+                            recipients: vec!["operator".to_string()],
+                            delivery_ids: Vec::new(),
+                            closed_obligation: true,
+                        })
+                    },
+                )
+                .map_err(store_to_rpc_err)?;
+            let executed = outcome.is_executed();
+            let result = outcome.into_inner();
+            if executed
+                && let RpcResult::Replied {
+                    ref reply_to_short_id,
+                    ref short_id,
+                    ..
+                } = result
+            {
+                self.emit_event(
+                    "brb_replied",
+                    serde_json::json!({
+                        "run_short_id": reply_to_short_id,
+                        "reply_short_id": short_id,
+                        "member": caller_name,
+                        "decision": recorded_decision.map(callyard_protocol::BrbDecision::as_str),
+                        "all_clear": recorded_all_clear,
+                    }),
+                    now,
+                );
+            }
+            return Ok(result);
+        }
+
         let full_body = match note {
             Some(n) if !n.trim().is_empty() => format!("{body}\n[note] {n}"),
             _ => body.to_string(),
@@ -3522,6 +3816,770 @@ impl Broker {
             remaining_count: page.remaining_count,
             next_cursor: page.next_cursor,
         })
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn handle_brb_start(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        reason: &str,
+        wait_secs: Option<u64>,
+        then_cmd: Option<&str>,
+        grant_client_id: Option<&str>,
+        confirmation_id: Option<&str>,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        let trimmed_then = then_cmd.map(str::trim).filter(|s| !s.is_empty());
+        let action_class = if trimmed_then.is_some() {
+            // `--then` is strictly outside-operator-only — NEVER agent-callable even in `yolo`
+            // AND NEVER allowed from Claude's `/callyard` composer (`ADR-0004`).
+            ActionClass::HighImpactHostControl
+        } else {
+            ActionClass::YardControl
+        };
+
+        let then_hash = trimmed_then.map(|cmd| sha256_hex(cmd.as_bytes()));
+        let client_id = if trimmed_then.is_some() {
+            let cid = grant_client_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::BadRequest,
+                        "`brb --then` requires a non-empty `grant_client_id`",
+                    )
+                })?;
+            Some(cid.to_string())
+        } else {
+            None
+        };
+
+        let effective_wait = wait_secs.unwrap_or(DEFAULT_BRB_WAIT_SECS).clamp(5, 3600);
+        let safe_reason = sanitize_single_line_bounded(reason, 200);
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+
+        let (initiator_kind, initiator_name, initiator_conv_id, caller_member) = match principal {
+            Principal::Operator { .. } => (
+                BrbInitiatorKind::Operator,
+                "operator".to_string(),
+                None,
+                None,
+            ),
+            Principal::JoinedRoot {
+                conversation_id,
+                epoch,
+                member_name,
+                ..
+            } => (
+                BrbInitiatorKind::AgentYolo,
+                member_name.clone(),
+                Some(conversation_id.clone()),
+                Some((conversation_id.as_str(), *epoch)),
+            ),
+            Principal::UnjoinedRoot { .. } => {
+                return Err(RpcError::new(
+                    ErrorCode::NotJoined,
+                    "unjoined session cannot initiate `brb`",
+                ));
+            }
+            Principal::Hook { .. } => {
+                return Err(RpcError::new(
+                    ErrorCode::Forbidden,
+                    "lifecycle hooks cannot initiate `brb`",
+                ));
+            }
+        };
+
+        let g = self
+            .guardrails
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let summary = if let Some(cmd) = trimmed_then {
+            format!(
+                "start brb ({}) with --then `{}`",
+                if safe_reason.is_empty() {
+                    "planned restart"
+                } else {
+                    safe_reason.as_str()
+                },
+                sanitize_single_line_bounded(cmd, 80)
+            )
+        } else {
+            format!(
+                "start brb ({})",
+                if safe_reason.is_empty() {
+                    "planned restart"
+                } else {
+                    safe_reason.as_str()
+                }
+            )
+        };
+        let pending_consume = self.prepare_control_with_confirmation_locked(
+            &g,
+            principal,
+            action_class,
+            if trimmed_then.is_some() {
+                "brb_then"
+            } else {
+                "brb"
+            },
+            &serde_json::json!({
+                "reason": safe_reason,
+                "wait_secs": effective_wait,
+                "then_cmd_hash": then_hash,
+            }),
+            &summary,
+            confirmation_id,
+            now,
+        )?;
+
+        let start_params = BrbStartParams {
+            reason: safe_reason,
+            wait_secs: effective_wait,
+            initiator_kind,
+            initiator_name,
+            initiator_conv_id,
+            then_cmd: trimmed_then.map(ToString::to_string),
+            then_cmd_hash: then_hash,
+            grant_client_id: client_id,
+            current_boot_id: self.clock.boot_id(),
+            now,
+        };
+
+        let outcome = self
+            .store
+            .execute_idempotent(
+                &principal.idempotency_key(),
+                op_id,
+                &digest,
+                now,
+                DEFAULT_IDEMPOTENCY_TTL_SECS,
+                |tx| {
+                    if let Some((ref cid, ref ak, ref sha)) = pending_consume {
+                        Store::consume_confirmation_tx(tx, cid, ak, sha, now)?;
+                    }
+                    let view = Store::start_or_refresh_brb_tx(tx, &start_params, caller_member)?;
+                    Ok(RpcResult::BrbRun(view))
+                },
+            )
+            .map_err(store_to_rpc_err)?;
+        let executed = outcome.is_executed();
+        let result = outcome.into_inner();
+        drop(g);
+        if executed && let RpcResult::BrbRun(ref view) = result {
+            self.emit_event(
+                if view.refreshed {
+                    "brb_refreshed"
+                } else {
+                    "brb_started"
+                },
+                serde_json::json!({
+                    "run_id": view.run_id,
+                    "short_id": view.short_id,
+                    "initiator_kind": view.initiator_kind.as_str(),
+                    "initiator_name": view.initiator_name,
+                    "has_then_cmd": view.has_then_cmd(),
+                    "member_count": view.members.len(),
+                }),
+                now,
+            );
+        }
+        Ok(result)
+    }
+
+    fn handle_brb_status(
+        &self,
+        principal: &Principal,
+        run_id: Option<&str>,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        // Strict per-principal ACL (`H7`, `ADR-0004`):
+        // - Hooks are refused (`Forbidden`).
+        // - Unjoined sessions are refused (`NotJoined`) so they cannot read yard brb state.
+        // - Joined peers receive only the aggregate tally plus their own row (other members'
+        //   `resume_note`, `wait_reason`, `conversation_id`, and operator grant fields redacted).
+        // - Only verified operators receive the full unredacted view.
+        let caller_member = match principal {
+            Principal::Hook { .. } => {
+                return Err(RpcError::new(
+                    ErrorCode::Forbidden,
+                    "lifecycle hooks cannot query brb status",
+                ));
+            }
+            Principal::UnjoinedRoot { .. } => {
+                return Err(RpcError::new(
+                    ErrorCode::NotJoined,
+                    "unjoined session cannot query brb status",
+                ));
+            }
+            Principal::JoinedRoot {
+                conversation_id,
+                epoch,
+                ..
+            } => Some((conversation_id.as_str(), *epoch)),
+            Principal::Operator { .. } => None,
+        };
+        let mut view = self
+            .store
+            .get_brb_status(run_id, caller_member, now)
+            .map_err(store_to_rpc_err)?;
+        if let Some((caller_cid, caller_epoch)) = caller_member {
+            view.grant_client_id = None;
+            view.then_cmd_hash = None;
+            for member in &mut view.members {
+                if !(member.conversation_id == caller_cid
+                    && member.membership_epoch == caller_epoch)
+                {
+                    member.conversation_id.clear();
+                    member.resume_note = None;
+                    member.wait_reason = None;
+                }
+            }
+        }
+        Ok(RpcResult::BrbRun(view))
+    }
+
+    fn handle_brb_cancel(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        run_id: Option<&str>,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        // Check base control authority (operators always allowed; `yolo` joined roots allowed
+        // for ordinary runs; cancelling a `--then` run is enforced atomically INSIDE
+        // `cancel_brb_tx` to eliminate TOCTOU races, `M7`, and agent cancellations are attributed
+        // to `@<agent>` instead of `callyard operator`, `H2`!).
+        if !principal.is_outside_operator() {
+            let g = self
+                .guardrails
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let AuthDecision::Denied(err) = authorize_control_action(
+                g.effective_mode(),
+                ActionClass::YardControl,
+                principal,
+                true,
+            ) {
+                return Err(err);
+            }
+        }
+
+        let (initiator_kind, sender_conv_id, sender_epoch, sender_name) = match principal {
+            Principal::Operator { .. } => (BrbInitiatorKind::Operator, None, None, "operator"),
+            Principal::JoinedRoot {
+                conversation_id,
+                epoch,
+                member_name,
+                ..
+            } => (
+                BrbInitiatorKind::AgentYolo,
+                Some(conversation_id.as_str()),
+                Some(*epoch),
+                member_name.as_str(),
+            ),
+            Principal::UnjoinedRoot { .. } => {
+                return Err(RpcError::new(
+                    ErrorCode::NotJoined,
+                    "unjoined session cannot cancel `brb`",
+                ));
+            }
+            Principal::Hook { .. } => {
+                return Err(RpcError::new(
+                    ErrorCode::Forbidden,
+                    "lifecycle hooks cannot cancel `brb`",
+                ));
+            }
+        };
+        let is_outside_op = principal.is_outside_operator();
+
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        let outcome = self
+            .store
+            .execute_idempotent(
+                &principal.idempotency_key(),
+                op_id,
+                &digest,
+                now,
+                DEFAULT_IDEMPOTENCY_TTL_SECS,
+                |tx| {
+                    let (rid, short_id, notified) = Store::cancel_brb_tx(
+                        tx,
+                        run_id,
+                        is_outside_op,
+                        initiator_kind,
+                        sender_conv_id,
+                        sender_epoch,
+                        sender_name,
+                        now,
+                    )?;
+                    Ok(RpcResult::BrbCancelled {
+                        run_id: rid,
+                        short_id,
+                        notified,
+                    })
+                },
+            )
+            .map_err(store_to_rpc_err)?;
+        let executed = outcome.is_executed();
+        let result = outcome.into_inner();
+        if executed
+            && let RpcResult::BrbCancelled {
+                ref run_id,
+                ref short_id,
+                notified,
+            } = result
+        {
+            self.emit_event(
+                "brb_cancelled",
+                serde_json::json!({
+                    "run_id": run_id,
+                    "short_id": short_id,
+                    "initiator_kind": initiator_kind.as_str(),
+                    "initiator_name": sender_name,
+                    "notified_members": notified,
+                }),
+                now,
+            );
+        }
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_brb_proceed(
+        &self,
+        principal: &Principal,
+        peer_pid: u32,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        run_id: Option<&str>,
+        client_id: Option<&str>,
+        expected_cmd_hash: Option<&str>,
+        expected_roster_revision: Option<i64>,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        if !principal.is_outside_operator() {
+            return Err(RpcError::new(
+                ErrorCode::NotOperatorTerminal,
+                "`callyard brb --proceed` requires a verified outside operator terminal",
+            ));
+        }
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        let outcome = self
+            .store
+            .execute_idempotent(
+                &principal.idempotency_key(),
+                op_id,
+                &digest,
+                now,
+                DEFAULT_IDEMPOTENCY_TTL_SECS,
+                |tx| {
+                    let (view, grant) = Store::proceed_brb_tx(
+                        tx,
+                        run_id,
+                        client_id,
+                        peer_pid,
+                        expected_cmd_hash,
+                        expected_roster_revision,
+                        now,
+                    )?;
+                    if let Some(g) = grant {
+                        Ok(RpcResult::BrbThenGrantClaimed {
+                            run_id: g.run_id,
+                            short_id: g.short_id,
+                            then_cmd: g.then_cmd,
+                            then_cmd_hash: g.then_cmd_hash,
+                            roster_revision: g.roster_revision,
+                        })
+                    } else {
+                        Ok(RpcResult::BrbRun(view))
+                    }
+                },
+            )
+            .map_err(store_to_rpc_err)?;
+        Ok(outcome.into_inner())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_brb_claim_then_grant(
+        &self,
+        principal: &Principal,
+        peer_pid: u32,
+        run_id: &str,
+        client_id: &str,
+        then_cmd_hash: &str,
+        roster_revision: i64,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        if !principal.is_outside_operator() {
+            return Err(RpcError::new(
+                ErrorCode::NotOperatorTerminal,
+                "claiming a `brb --then` grant requires a verified outside operator terminal",
+            ));
+        }
+        let res = self
+            .store
+            .execute_idempotent(
+                &principal.idempotency_key(),
+                None,
+                "",
+                now,
+                DEFAULT_IDEMPOTENCY_TTL_SECS,
+                |tx| {
+                    let grant = Store::claim_brb_then_grant_tx(
+                        tx,
+                        run_id,
+                        client_id,
+                        peer_pid,
+                        then_cmd_hash,
+                        roster_revision,
+                        now,
+                    )?;
+                    Ok(RpcResult::BrbThenGrantClaimed {
+                        run_id: grant.run_id,
+                        short_id: grant.short_id,
+                        then_cmd: grant.then_cmd,
+                        then_cmd_hash: grant.then_cmd_hash,
+                        roster_revision: grant.roster_revision,
+                    })
+                },
+            )
+            .map_err(store_to_rpc_err)?
+            .into_inner();
+        if let RpcResult::BrbThenGrantClaimed {
+            ref run_id,
+            ref short_id,
+            roster_revision,
+            ..
+        } = res
+        {
+            self.emit_event(
+                "brb_then_granted",
+                serde_json::json!({
+                    "run_id": run_id,
+                    "short_id": short_id,
+                    "roster_revision": roster_revision,
+                }),
+                now,
+            );
+        }
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_brb_report_then_outcome(
+        &self,
+        principal: &Principal,
+        run_id: &str,
+        client_id: &str,
+        exit_code: Option<i32>,
+        uncertain: bool,
+        note: &str,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        if !principal.is_outside_operator() {
+            return Err(RpcError::new(
+                ErrorCode::NotOperatorTerminal,
+                "reporting a `brb --then` outcome requires a verified outside operator terminal",
+            ));
+        }
+        let (rid, short_id, status) = self
+            .store
+            .execute_idempotent(
+                &principal.idempotency_key(),
+                None,
+                "",
+                now,
+                DEFAULT_IDEMPOTENCY_TTL_SECS,
+                |tx| {
+                    Store::report_brb_then_outcome_tx(
+                        tx, run_id, client_id, exit_code, uncertain, note, now,
+                    )
+                },
+            )
+            .map_err(store_to_rpc_err)?
+            .into_inner();
+        self.emit_event(
+            "brb_then_outcome",
+            serde_json::json!({
+                "run_id": rid,
+                "short_id": short_id,
+                "status": status.as_str(),
+                "exit_code": exit_code,
+                "uncertain": uncertain,
+            }),
+            now,
+        );
+        Ok(RpcResult::BrbThenOutcomeRecorded {
+            run_id: rid,
+            short_id,
+            status,
+        })
+    }
+
+    fn handle_focus_member(
+        &self,
+        principal: &Principal,
+        member: &str,
+    ) -> Result<RpcResult, RpcError> {
+        if !principal.is_operator() {
+            return Err(RpcError::new(
+                ErrorCode::NotOperatorTerminal,
+                "`callyard focus` requires a verified operator",
+            ));
+        }
+        let clean = member.trim().trim_start_matches('@');
+        let att = self
+            .store
+            .get_member_host_attachment(clean)
+            .map_err(store_to_rpc_err)?
+            .ok_or_else(|| {
+                RpcError::new(ErrorCode::NotFound, format!("member `@{clean}` not found"))
+            })?;
+        let surface = host_surface_from_attachment(&att);
+        let host = host_for_kind_with_runner(surface.host_kind, Arc::clone(&self.host_runner));
+        let (outcome_label, detail, resume_cmd) = match host.focus(&surface) {
+            Ok(FocusOutcome::Focused) => (
+                "focused".to_string(),
+                format!(
+                    "focused {} surface {}",
+                    surface.host_kind, surface.surface_id
+                ),
+                att.resume_cmd,
+            ),
+            Ok(FocusOutcome::UnsupportedWithHint {
+                location_summary,
+                resume_cmd,
+            }) => (
+                "unsupported_with_hint".to_string(),
+                location_summary,
+                resume_cmd.or(att.resume_cmd),
+            ),
+            Ok(FocusOutcome::StaleSurface { reason, resume_cmd }) => (
+                "stale_surface".to_string(),
+                reason,
+                resume_cmd.or(att.resume_cmd),
+            ),
+            Err(err) => ("failed".to_string(), err.to_string(), att.resume_cmd),
+        };
+        Ok(RpcResult::MemberFocused {
+            member_name: att.member_name.unwrap_or_else(|| clean.to_string()),
+            host_kind: surface.host_kind.as_str().to_string(),
+            outcome: outcome_label,
+            detail,
+            resume_cmd,
+        })
+    }
+
+    fn handle_probe_restarts(&self, principal: &Principal) -> Result<RpcResult, RpcError> {
+        if !principal.is_outside_operator() {
+            return Err(RpcError::new(
+                ErrorCode::NotOperatorTerminal,
+                "probing restart state requires a verified outside operator terminal",
+            ));
+        }
+        let summary = self.restart_engine.probe_now(self);
+        Ok(RpcResult::RestartsProbed {
+            boot_id: summary.boot_id,
+            restart_cause: summary.restart_cause,
+            welcome_back_sent: 0,
+            unplanned_notices_sent: 0,
+            operator_summaries_sent: summary.operator_summaries_sent,
+        })
+    }
+
+    /// Asynchronously enriches `cmux2`/`rex`/`tmux` host instance, tab/window/pane IDs, and
+    /// `os_window_meta_json` from an explicit allowlist of non-executable `host_env_hints`
+    /// captured in `SessionStart` (`M1`; runs outside the 150 ms hook budget).
+    fn spawn_async_host_enrichment(
+        &self,
+        attachment_id: &str,
+        root_pid: u32,
+        cwd: &str,
+        endpoint_meta: &serde_json::Value,
+    ) {
+        const ALLOWED_HINT_KEYS: &[&str] = &[
+            "CMUX_TUI_TERMINAL_ID",
+            "CMUX_SURFACE_ID",
+            "CMUX_TUI_SESSION_ID",
+            "CMUX_WORKSPACE_ID",
+            "CMUX_SOCKET_PATH",
+            "CMUX_BUNDLE_ID",
+            "REX_BLOCK",
+            "REX_SERVER",
+            "TMUX",
+            "TMUX_PANE",
+        ];
+        let Some(hints_obj) = endpoint_meta
+            .get("host_env_hints")
+            .and_then(|v| v.as_object())
+        else {
+            return;
+        };
+        if hints_obj.is_empty() {
+            return;
+        }
+        let mut env_hints = std::collections::HashMap::new();
+        for (k, v) in hints_obj {
+            if ALLOWED_HINT_KEYS.contains(&k.as_str())
+                && let Some(s) = v.as_str()
+            {
+                env_hints.insert(k.clone(), s.to_string());
+            }
+        }
+        if env_hints.is_empty() {
+            return;
+        }
+        let resume_cmd = endpoint_meta
+            .get("resume_cmd")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let store = Arc::clone(&self.store);
+        let runner = Arc::clone(&self.host_runner);
+        let clock = Arc::clone(&self.clock);
+        let att_id = attachment_id.to_string();
+        let cwd_owned = cwd.to_string();
+        std::thread::spawn(move || {
+            let loc = callyard_hosts::detect_host_surface_with_runner(
+                &env_hints,
+                root_pid,
+                None,
+                Some(&cwd_owned),
+                resume_cmd.as_deref(),
+                runner,
+            );
+            let mut extra = serde_json::Map::new();
+            if let Some(sp) = loc.socket_path {
+                extra.insert("host_socket_path".to_string(), serde_json::json!(sp));
+            }
+            if let Some(ws) = loc.workspace_id {
+                extra.insert("host_workspace_id".to_string(), serde_json::json!(ws));
+            }
+            if let Some(pane) = loc.pane_id {
+                extra.insert("host_pane_id".to_string(), serde_json::json!(pane));
+            }
+            if let Some(tab) = loc.tab_id {
+                extra.insert("host_tab_id".to_string(), serde_json::json!(tab));
+            }
+            if let Some(tty) = loc.tty {
+                extra.insert("host_tty".to_string(), serde_json::json!(tty));
+            }
+            let ow = serde_json::to_value(&loc.os_window).unwrap_or_else(|_| serde_json::json!({}));
+            let _ = store.update_attachment_host_surface(
+                &att_id,
+                loc.host_kind.as_str(),
+                &loc.host_instance,
+                &loc.surface_id,
+                &ow,
+                &extra,
+                clock.now_secs(),
+            );
+        });
+    }
+
+    /// Probes the terminal host (`cmux2`/`rex`/`tmux`) shortly after a non-`clear` `SessionEnd`
+    /// so graceful `SIGHUP` host quits (where the harness fires `SessionEnd` before the 1s
+    /// watchdog ticks) are accurately classified as `host_quit` while normal tab closes stay
+    /// quiet (`M3-02`).
+    fn spawn_post_session_end_host_quit_check(
+        &self,
+        host_rec: callyard_store::HostAttachmentRecord,
+    ) {
+        if !matches!(host_rec.host_kind.as_str(), "cmux2" | "rex" | "tmux") {
+            return;
+        }
+        let Some(host_instance) = host_rec
+            .host_instance
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return;
+        };
+        let Ok(kind) = host_rec
+            .host_kind
+            .parse::<callyard_hosts::TerminalHostKind>()
+        else {
+            return;
+        };
+        let surface = host_surface_from_attachment(&host_rec);
+        let store = Arc::clone(&self.store);
+        let runner = Arc::clone(&self.host_runner);
+        let probe = Arc::clone(&self.probe);
+        let clock = Arc::clone(&self.clock);
+        let event_hub = Arc::clone(&self.event_hub);
+        let event_runner = self.event_runner.clone();
+        std::thread::spawn(move || {
+            // Fail-closed sibling liveness check (`R2-H1`, `R3-L4`): DB errors or `root_pid == 0`
+            // count conservatively as a live sibling so we never falsely detach live peers.
+            let has_live_sibling = || -> bool {
+                match store.list_active_host_attachments() {
+                    Ok(atts) => atts.iter().any(|a| {
+                        a.conversation_id != host_rec.conversation_id
+                            && a.host_kind == host_rec.host_kind
+                            && a.host_instance.as_deref() == Some(host_instance.as_str())
+                            && (a.root_pid == 0 || probe.is_pid_alive(a.root_pid))
+                    }),
+                    Err(_) => true,
+                }
+            };
+            // Bounded retry backoff for slow terminal host teardown after graceful `SIGHUP` (`L6`).
+            // Use `continue` (never `return`) when a sibling is still exiting so staggered
+            // multi-session host quits are still detected on the 500ms/1000ms retries (`R3-M2`).
+            let host = host_for_kind_with_runner(kind, runner);
+            for delay_ms in [250u64, 500, 1000] {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                if has_live_sibling() {
+                    continue;
+                }
+                if let Ok(events) =
+                    host.probe_lifecycle(&host_instance, std::slice::from_ref(&surface))
+                {
+                    for ev in events {
+                        if let callyard_hosts::HostLifecycleEvent::HostQuit { reason, .. } = ev {
+                            // Re-check sibling liveness right before mutating SQLite (`R2-H1`, `R3-M2`).
+                            if has_live_sibling() {
+                                continue;
+                            }
+                            let now = clock.now_secs();
+                            let _ = store.mark_conversation_pending_restart(
+                                &host_rec.conversation_id,
+                                callyard_protocol::RestartCause::HostQuit,
+                                &format!("{} ({host_instance}): {reason}", host_rec.host_kind),
+                                now,
+                            );
+                            let _ = store.record_host_quit(
+                                &host_rec.host_kind,
+                                &host_instance,
+                                &reason,
+                                now,
+                            );
+                            if let Some(entry) = event_hub.append_and_publish(
+                                &store,
+                                "host_quit_detected",
+                                serde_json::json!({
+                                    "host_kind": host_rec.host_kind,
+                                    "host_instance": host_instance,
+                                    "reason": reason,
+                                    "conversation_id": host_rec.conversation_id,
+                                    "via": "session_end_probe",
+                                }),
+                                now,
+                            ) && let Some(ref er) = event_runner
+                            {
+                                er.dispatch_event(&entry);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::types::{DeliveryStatus, GuardrailMode, HoldFlags, MessageType, PROTOCOL_VERSION};
+use crate::types::{
+    BrbDecision, BrbInitiatorKind, BrbRunStatus, DeliveryStatus, GuardrailMode, HoldFlags,
+    MessageType, PROTOCOL_VERSION, RestartCause,
+};
 
 /// Maximum allowed serialized frame size on the local UDS RPC socket (1 MiB).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -206,6 +209,8 @@ pub enum ErrorCode {
     PredecessorStillActive,
     RateLimited,
     CausalDepthExceeded,
+    TooLate,
+    BrbInactive,
     Internal,
 }
 
@@ -597,6 +602,65 @@ pub enum RpcMethod {
         details: String,
     },
     RunRetentionSweep,
+    /// Initiates or refreshes a planned restart countdown (`callyard brb` / `prepare-restart`, `M3-03`).
+    BrbStart {
+        #[serde(default)]
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        then_cmd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_id: Option<String>,
+    },
+    /// Inspects the active `brb` run or a specific `run_id` (`callyard brb --status [run_id]`).
+    BrbStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+    },
+    /// Atomically cancels an active `brb` run unless `--then` grant was already claimed.
+    BrbCancel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+    },
+    /// Explicit operator go-ahead after `wait_pls`, `departed_mid_run`, or timeout.
+    BrbProceed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_cmd_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_roster_revision: Option<i64>,
+    },
+    /// At-most-once atomic claim of the `--then` execution grant bound to
+    /// `(invoking_client_id, canonical_cmd_hash, run_id, roster_revision)` (`ADR-0004`).
+    BrbClaimThenGrant {
+        run_id: String,
+        client_id: String,
+        expected_cmd_hash: String,
+        expected_roster_revision: i64,
+    },
+    /// Records the final or uncertain outcome of the invoking client's `--then` execution.
+    BrbReportThenOutcome {
+        run_id: String,
+        client_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default)]
+        uncertain: bool,
+        #[serde(default)]
+        note: String,
+    },
+    /// Stale-safely focuses a member's recorded terminal host surface (`cmux2`/`rex`/`tmux`/`plain`).
+    FocusMember {
+        member_name: String,
+    },
+    /// Runs a host lifecycle probe / restart-cause sweep (testing & watchdog trigger).
+    ProbeRestarts,
 }
 
 /// Failure/timeout policy for operator-configured `execve` event commands (`M2b-05`).
@@ -952,6 +1016,91 @@ pub enum RpcResult {
         outcome: String,
     },
     RetentionSweep(RetentionSweepSummary),
+    BrbRun(BrbRunView),
+    BrbCancelled {
+        run_id: String,
+        short_id: String,
+        notified: usize,
+    },
+    BrbThenGrantClaimed {
+        run_id: String,
+        short_id: String,
+        then_cmd: String,
+        then_cmd_hash: String,
+        roster_revision: i64,
+    },
+    BrbThenOutcomeRecorded {
+        run_id: String,
+        short_id: String,
+        status: BrbRunStatus,
+    },
+    MemberFocused {
+        member_name: String,
+        host_kind: String,
+        outcome: String,
+        detail: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_cmd: Option<String>,
+    },
+    RestartsProbed {
+        boot_id: String,
+        restart_cause: Option<RestartCause>,
+        welcome_back_sent: usize,
+        unplanned_notices_sent: usize,
+        operator_summaries_sent: usize,
+    },
+}
+
+/// Per-member status inside a `brb` run (`M3-03`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrbMemberView {
+    pub conversation_id: String,
+    pub membership_epoch: i64,
+    pub member_name: String,
+    pub decision: BrbDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub welcome_back_sent_at: Option<i64>,
+}
+
+/// Structured status snapshot of a `brb` (`prepare-restart`) run (`M3-03`, `ADR-0004`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrbRunView {
+    pub run_id: String,
+    pub short_id: String,
+    pub reason: String,
+    pub status: BrbRunStatus,
+    pub initiator_kind: BrbInitiatorKind,
+    pub initiator_name: String,
+    pub roster_revision: i64,
+    pub wait_timeout_secs: u64,
+    pub deadline_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub then_cmd_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_client_id: Option<String>,
+    pub all_clear: bool,
+    /// `true` strictly when this exact `run_id` is currently active for the caller's live
+    /// `(conversation_id, membership_epoch)` — checked by recipients before doing shutdown work!
+    pub active_for_caller: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_decision: Option<BrbDecision>,
+    pub refreshed: bool,
+    pub members: Vec<BrbMemberView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_boot_started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_summary_sent_at: Option<i64>,
+}
+
+impl BrbRunView {
+    /// Returns `true` when this `brb` run has a `--then` command bound to it.
+    pub const fn has_then_cmd(&self) -> bool {
+        self.then_cmd_hash.is_some()
+    }
 }
 
 // ---------------------------------------------------------------------------

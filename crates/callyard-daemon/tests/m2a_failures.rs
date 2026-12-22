@@ -3369,7 +3369,12 @@ fn m2a_disconnected_claude_fast_fails_and_observe_prompt_resolves_unknown() {
     dead_pids.lock().expect("dead").remove(&6002);
     let _re = register_and_join(&broker, op_pid, "claude", "sid-dead", "ghost", 6002);
     let claimed = store
-        .claim_next_delivery("w-obs", broker.daemon_gen(), clock.now_secs() + 120, None)
+        .claim_next_delivery(
+            "w-obs",
+            broker.daemon_gen(),
+            clock.now_secs() + 120,
+            Some(DeliveryLane::Peer),
+        )
         .expect("claim")
         .expect("claimed");
     let dispatch = callyard_daemon::build_dispatch(&claimed);

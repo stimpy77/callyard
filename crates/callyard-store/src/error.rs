@@ -36,12 +36,18 @@ pub enum StoreError {
     ConfirmationInvalid { confirmation_id: String },
     #[error("forbidden: {0}")]
     Forbidden(String),
+    #[error("operator terminal required: {0}")]
+    NotOperatorTerminal(String),
     #[error("predecessor conversation `{conversation_id}` still has an active attachment")]
     PredecessorStillActive { conversation_id: String },
     #[error("rate limit exceeded: {0}")]
     RateLimited(String),
     #[error("reply causal depth limit exceeded ({depth} > {max_depth})")]
     CausalDepthExceeded { depth: i64, max_depth: i64 },
+    #[error("too late: {0}")]
+    TooLate(String),
+    #[error("brb run is not active: {0}")]
+    BrbInactive(String),
     #[error("injected fault: {0}")]
     InjectedFault(String),
 }
@@ -61,9 +67,12 @@ impl StoreError {
             Self::PeerPidMismatch { .. } => ErrorCode::PeerPidMismatch,
             Self::ConfirmationInvalid { .. } => ErrorCode::ConfirmationInvalid,
             Self::Forbidden(_) => ErrorCode::Forbidden,
+            Self::NotOperatorTerminal(_) => ErrorCode::NotOperatorTerminal,
             Self::PredecessorStillActive { .. } => ErrorCode::PredecessorStillActive,
             Self::RateLimited(_) => ErrorCode::RateLimited,
             Self::CausalDepthExceeded { .. } => ErrorCode::CausalDepthExceeded,
+            Self::TooLate(_) => ErrorCode::TooLate,
+            Self::BrbInactive(_) => ErrorCode::BrbInactive,
             Self::Sqlite(_) | Self::Json(_) | Self::Io(_) | Self::InjectedFault(_) => {
                 ErrorCode::Internal
             }

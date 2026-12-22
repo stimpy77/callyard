@@ -26,9 +26,9 @@ use uuid::Uuid;
 
 use crate::error::StoreError;
 
-/// Current Callyard SQLite schema version (`M2b`: v2 adds subscriptions, registry events,
-/// `/clear` lineage, event commands, frozen recipient lists, and pause metadata).
-pub const SCHEMA_VERSION: i64 = 2;
+/// Current Callyard SQLite schema version (`M3`: v3 adds `brb_runs`, `brb_responses`,
+/// attachment process start times + OS window metadata, and restart-cause tracking).
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Default plaintext history retention window in days (`ADR-0004`).
 pub const DEFAULT_RETENTION_DAYS: u32 = 30;
@@ -149,6 +149,9 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     }
     if current < 2 {
         apply_v2(&tx)?;
+    }
+    if current < 3 {
+        apply_v3(&tx)?;
     }
 
     tx.commit()?;
@@ -470,6 +473,93 @@ fn apply_v2(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
     }
     tx.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '2')",
+        [],
+    )?;
+    Ok(())
+}
+
+const V3_SCHEMA_SQL: &str = "
+ALTER TABLE attachments ADD COLUMN root_pid_start_time INTEGER;
+ALTER TABLE attachments ADD COLUMN os_window_meta_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE conversations ADD COLUMN pending_restart_cause TEXT;
+ALTER TABLE conversations ADD COLUMN pending_restart_detail TEXT;
+ALTER TABLE conversations ADD COLUMN last_restart_notified_boot_id TEXT;
+ALTER TABLE conversations ADD COLUMN last_session_end_at INTEGER;
+ALTER TABLE conversations ADD COLUMN last_session_end_reason TEXT;
+
+CREATE TABLE IF NOT EXISTS brb_runs (
+    run_id TEXT PRIMARY KEY,
+    short_id TEXT NOT NULL UNIQUE,
+    notice_msg_id TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK (status IN (
+        'active', 'launching_then', 'then_launched', 'then_uncertain',
+        'awaiting_operator', 'cancelled', 'completed', 'post_boot_monitoring', 'finished'
+    )),
+    initiator_kind TEXT NOT NULL CHECK (initiator_kind IN ('operator', 'agent_yolo')),
+    initiator_name TEXT NOT NULL,
+    initiator_conv_id TEXT,
+    roster_revision INTEGER NOT NULL DEFAULT 1,
+    wait_timeout_secs INTEGER NOT NULL DEFAULT 120,
+    deadline_at INTEGER NOT NULL,
+    then_cmd TEXT,
+    then_cmd_hash TEXT,
+    grant_client_id TEXT,
+    grant_client_pid INTEGER,
+    grant_claimed_at INTEGER,
+    then_exit_code INTEGER,
+    then_outcome_note TEXT,
+    created_boot_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    cancelled_at INTEGER,
+    post_boot_started_at INTEGER,
+    post_boot_boot_id TEXT,
+    post_boot_elapsed_awake_secs INTEGER NOT NULL DEFAULT 0,
+    operator_summary_sent_at INTEGER,
+    FOREIGN KEY (short_id) REFERENCES short_id_registry(short_id),
+    FOREIGN KEY (notice_msg_id) REFERENCES messages(msg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_brb_runs_status ON brb_runs(status);
+
+CREATE TABLE IF NOT EXISTS brb_responses (
+    run_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    membership_epoch INTEGER NOT NULL,
+    member_name TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK (decision IN (
+        'pending', 'ready', 'whatever', 'wait_pls', 'departed_mid_run'
+    )),
+    resume_note TEXT,
+    wait_reason TEXT,
+    reply_msg_id TEXT,
+    welcome_back_sent_at INTEGER,
+    welcome_back_msg_id TEXT,
+    host_quit_during_run_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (run_id, conversation_id, membership_epoch),
+    FOREIGN KEY (run_id) REFERENCES brb_runs(run_id)
+);
+CREATE INDEX IF NOT EXISTS idx_brb_responses_member
+    ON brb_responses(conversation_id, membership_epoch, run_id);
+";
+
+fn apply_v3(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute_batch(V3_SCHEMA_SQL)?;
+    let defaults: &[(&str, &str)] = &[
+        ("last_boot_id", ""),
+        ("last_daemon_uuid", ""),
+        ("total_sleep_offset_secs", "0"),
+    ];
+    for (k, v) in defaults {
+        tx.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES (?1, ?2)",
+            [k, v],
+        )?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '3')",
         [],
     )?;
     Ok(())

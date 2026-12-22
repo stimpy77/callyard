@@ -10,8 +10,8 @@ use callyard_protocol::{
     DEFAULT_INLINE_BODY_LIMIT, DeliveryStatus, EventCmdPolicy, EventCommandSpec, EventLogEntry,
     GuardrailMode, HoldFlags, InboxItem, IsolationBoundary, MAX_JOIN_DESC_BYTES, MemberSummary,
     MessageType, PendingConfirmationPrompt, RecipientDeliveryView, ReclaimCandidate,
-    RetentionSweepSummary, classify_isolation, format_incoming_message, format_join_event,
-    format_operator_notice, sanitize_inline_text, sha256_hex, wildcard_matches,
+    RetentionSweepSummary, classify_isolation, format_agent_brb_notice, format_incoming_message,
+    format_join_event, format_operator_notice, sanitize_inline_text, sha256_hex, wildcard_matches,
 };
 use rand::Rng;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -250,6 +250,7 @@ pub struct ClaimedDelivery {
     pub delivery_id: String,
     pub msg_id: String,
     pub short_id: String,
+    pub sender_conv_id: Option<String>,
     pub sender_name: String,
     pub msg_type: MessageType,
     pub reply_to_short_id: Option<String>,
@@ -427,6 +428,10 @@ impl Store {
             .store(fail, Ordering::SeqCst);
     }
 
+    pub(crate) fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
+        self.lock()
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
         self.conn
             .lock()
@@ -461,7 +466,7 @@ impl Store {
 
     pub fn bump_daemon_gen(&self) -> Result<i64, StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let cur: i64 = tx
             .query_row("SELECT value FROM meta WHERE key = 'daemon_gen'", [], |r| {
                 r.get::<_, String>(0)
@@ -761,21 +766,52 @@ impl Store {
             )
             .optional()?;
 
+        let resume_cmd_meta = p
+            .endpoint_meta
+            .get("resume_cmd")
+            .and_then(serde_json::Value::as_str);
+        let host_kind_meta = p
+            .endpoint_meta
+            .get("host_kind")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let host_instance_meta = p
+            .endpoint_meta
+            .get("host_instance")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let host_surface_meta = p
+            .endpoint_meta
+            .get("host_surface")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let root_pid_start_time_meta = p
+            .endpoint_meta
+            .get("root_pid_start_time")
+            .and_then(serde_json::Value::as_i64);
+        let os_window_meta_str = p
+            .endpoint_meta
+            .get("os_window")
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::to_string(v).ok());
+
         let conversation_id = if let Some(cid) = existing_conv {
             tx.execute(
                 "UPDATE conversations
                  SET cwd = ?1, git_branch = COALESCE(?2, git_branch),
-                     model = COALESCE(?3, model), updated_at = ?4
-                 WHERE conversation_id = ?5",
-                params![p.cwd, p.git_branch, p.model, p.now, cid],
+                     model = COALESCE(?3, model),
+                     resume_cmd = COALESCE(?4, resume_cmd),
+                     updated_at = ?5
+                 WHERE conversation_id = ?6",
+                params![p.cwd, p.git_branch, p.model, resume_cmd_meta, p.now, cid],
             )?;
             cid
         } else {
             let cid = Uuid::now_v7().to_string();
             tx.execute(
                 "INSERT INTO conversations
-                    (conversation_id, harness, profile_ns, native_id, cwd, git_branch, model, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                    (conversation_id, harness, profile_ns, native_id, cwd, git_branch, model, resume_cmd, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
                 params![
                     cid,
                     p.harness,
@@ -784,6 +820,7 @@ impl Store {
                     p.cwd,
                     p.git_branch,
                     p.model,
+                    resume_cmd_meta,
                     p.now
                 ],
             )?;
@@ -813,7 +850,7 @@ impl Store {
             )
             .optional()?;
 
-        let (attachment_id, attachment_gen, hook_token) = if let Some((
+        let (attachment_id, attachment_gen, hook_token, took_over_different_pid) = if let Some((
             att_id,
             att_gen,
             existing_root_pid,
@@ -821,7 +858,8 @@ impl Store {
             old_ver,
             old_sb,
             old_perm,
-        )) = existing_active
+        )) =
+            existing_active
         {
             if existing_root_pid == i64::from(p.root_pid) {
                 // Exact same live OS `root_pid`: co-bind the requested channel token without
@@ -868,21 +906,57 @@ impl Store {
                         "UPDATE attachments
                          SET plugin_cap_hash = ?1, endpoint_meta_json = ?2,
                              harness_version = ?3, sandbox_mode = ?4, permission_mode = ?5,
-                             updated_at = ?6
-                         WHERE attachment_id = ?7",
-                        params![cap_hash, meta_str, new_ver, new_sb, new_perm, p.now, att_id],
+                             host_kind = CASE WHEN ?6 IS NOT NULL AND (?6 != 'plain' OR host_kind = 'plain') THEN ?6 ELSE host_kind END,
+                             host_instance = COALESCE(?7, host_instance),
+                             host_surface = COALESCE(?8, host_surface),
+                             root_pid_start_time = COALESCE(?9, root_pid_start_time),
+                             os_window_meta_json = COALESCE(?10, os_window_meta_json),
+                             updated_at = ?11
+                         WHERE attachment_id = ?12",
+                        params![
+                            cap_hash,
+                            meta_str,
+                            new_ver,
+                            new_sb,
+                            new_perm,
+                            host_kind_meta,
+                            host_instance_meta,
+                            host_surface_meta,
+                            root_pid_start_time_meta,
+                            os_window_meta_str,
+                            p.now,
+                            att_id
+                        ],
                     )?;
                 } else {
                     tx.execute(
                         "UPDATE attachments
                          SET auth_cap_hash = ?1, endpoint_meta_json = ?2,
                              harness_version = ?3, sandbox_mode = ?4, permission_mode = ?5,
-                             updated_at = ?6
-                         WHERE attachment_id = ?7",
-                        params![cap_hash, meta_str, new_ver, new_sb, new_perm, p.now, att_id],
+                             host_kind = CASE WHEN ?6 IS NOT NULL AND (?6 != 'plain' OR host_kind = 'plain') THEN ?6 ELSE host_kind END,
+                             host_instance = COALESCE(?7, host_instance),
+                             host_surface = COALESCE(?8, host_surface),
+                             root_pid_start_time = COALESCE(?9, root_pid_start_time),
+                             os_window_meta_json = COALESCE(?10, os_window_meta_json),
+                             updated_at = ?11
+                         WHERE attachment_id = ?12",
+                        params![
+                            cap_hash,
+                            meta_str,
+                            new_ver,
+                            new_sb,
+                            new_perm,
+                            host_kind_meta,
+                            host_instance_meta,
+                            host_surface_meta,
+                            root_pid_start_time_meta,
+                            os_window_meta_str,
+                            p.now,
+                            att_id
+                        ],
                     )?;
                 }
-                (att_id, att_gen, token)
+                (att_id, att_gen, token, false)
             } else {
                 // Different root_pid attempting to replace an active attachment (`C2`):
                 // refuse unless caller proved prior PID is dead or has explicit operator approval!
@@ -914,9 +988,10 @@ impl Store {
                 tx.execute(
                     "INSERT INTO attachments
                         (attachment_id, conversation_id, attachment_gen, auth_cap_hash, plugin_cap_hash,
-                         root_pid, harness, harness_version, sandbox_mode, permission_mode, state,
-                         endpoint_meta_json, active, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'idle', ?11, 1, ?12, ?12)",
+                         root_pid, root_pid_start_time, harness, harness_version, sandbox_mode, permission_mode,
+                         host_kind, host_instance, host_surface, os_window_meta_json,
+                         state, endpoint_meta_json, active, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'idle', ?16, 1, ?17, ?17)",
                     params![
                         new_att_id,
                         conversation_id,
@@ -924,15 +999,20 @@ impl Store {
                         auth_hash,
                         plugin_hash,
                         i64::from(p.root_pid),
+                        root_pid_start_time_meta,
                         p.harness,
                         p.harness_version,
                         p.sandbox_mode,
                         p.permission_mode,
+                        host_kind_meta.unwrap_or("plain"),
+                        host_instance_meta,
+                        host_surface_meta,
+                        os_window_meta_str.as_deref().unwrap_or("{}"),
                         meta_json,
                         p.now
                     ],
                 )?;
-                (new_att_id, next_gen, token)
+                (new_att_id, next_gen, token, true)
             }
         } else {
             let next_gen: i64 = tx.query_row(
@@ -954,9 +1034,10 @@ impl Store {
             tx.execute(
                 "INSERT INTO attachments
                     (attachment_id, conversation_id, attachment_gen, auth_cap_hash, plugin_cap_hash,
-                     root_pid, harness, harness_version, sandbox_mode, permission_mode, state,
-                     endpoint_meta_json, active, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'idle', ?11, 1, ?12, ?12)",
+                     root_pid, root_pid_start_time, harness, harness_version, sandbox_mode, permission_mode,
+                     host_kind, host_instance, host_surface, os_window_meta_json,
+                     state, endpoint_meta_json, active, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'idle', ?16, 1, ?17, ?17)",
                 params![
                     att_id,
                     conversation_id,
@@ -964,32 +1045,99 @@ impl Store {
                     auth_hash,
                     plugin_hash,
                     i64::from(p.root_pid),
+                    root_pid_start_time_meta,
                     p.harness,
                     p.harness_version,
                     p.sandbox_mode,
                     p.permission_mode,
+                    host_kind_meta.unwrap_or("plain"),
+                    host_instance_meta,
+                    host_surface_meta,
+                    os_window_meta_str.as_deref().unwrap_or("{}"),
                     meta_json,
                     p.now
                 ],
             )?;
-            (att_id, next_gen, token)
+            (att_id, next_gen, token, false)
         };
 
-        let already_joined_as: Option<String> = tx
+        // Clear any prior session-end markers now that this conversation has a live attachment,
+        // and bump the daemon's monotonic `last_daemon_alive_at` heartbeat (`R8-#4`).
+        tx.execute(
+            "UPDATE conversations
+             SET last_session_end_at = NULL, last_session_end_reason = NULL, updated_at = ?1
+             WHERE conversation_id = ?2",
+            params![p.now, conversation_id],
+        )?;
+        crate::brb_store::bump_daemon_alive_tx(&tx, p.now)?;
+
+        let existing_mem: Option<(i64, String, String)> = tx
             .query_row(
-                "SELECT name FROM memberships
+                "SELECT epoch, name, status FROM memberships
                  WHERE conversation_id = ?1 AND status IN ('active', 'offline')
                  ORDER BY epoch DESC LIMIT 1",
                 [&conversation_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
+        let already_joined_as = existing_mem.as_ref().map(|(_, n, _)| n.clone());
 
-        if already_joined_as.is_some() {
+        if let Some((ep, name, mem_status)) = existing_mem {
+            let resumed_from_offline = mem_status == "offline";
+            if resumed_from_offline {
+                tx.execute(
+                    "UPDATE memberships SET status = 'active'
+                     WHERE conversation_id = ?1 AND status = 'offline'",
+                    [&conversation_id],
+                )?;
+            }
+            if resumed_from_offline || took_over_different_pid {
+                // 1. Immediately enroll an offline/pruned member resuming mid-countdown into any
+                //    open `brb` run (`R6-#2`).
+                let enrolled = crate::brb_store::notify_active_brb_on_join_tx(
+                    &tx,
+                    &conversation_id,
+                    ep,
+                    &name,
+                    p.now,
+                )?;
+                // 2. If already tracked in an open `brb` run with stale `ready` (or `departed_mid_run`)
+                //    and NO `pending_restart_cause` exists for `deliver_reconnect_notices` (`R6-#5` —
+                //    graceful `SessionEnd` exit + resume or pre-tick PID takeover), reset to `pending`,
+                //    bump `roster_revision`, and re-send a fresh countdown notice!
+                if !enrolled {
+                    let _ = crate::brb_store::reset_stale_ready_on_resume_without_restart_tx(
+                        &tx,
+                        &conversation_id,
+                        ep,
+                        &name,
+                        p.now,
+                    )?;
+                }
+                // 3. On a clean resume without pending restart cause, clear any leftover per-run
+                //    restart stamps and consume already-finished `whatever` rows (`R8-#1`, `R8-#2`).
+                let has_pending_cause: bool = tx.query_row(
+                    "SELECT pending_restart_cause IS NOT NULL FROM conversations WHERE conversation_id = ?1",
+                    [&conversation_id],
+                    |r| r.get(0),
+                )?;
+                if !has_pending_cause {
+                    crate::brb_store::clear_stale_brb_reconnect_markers_tx(
+                        &tx,
+                        &conversation_id,
+                        ep,
+                        p.now,
+                    )?;
+                }
+            }
+        } else {
+            // Unjoined conversation re-registering: clear any pre-join `pending_restart_cause` so
+            // joining later and restarting the daemon can NEVER emit a stale reboot notice (`R8-#3`).
             tx.execute(
-                "UPDATE memberships SET status = 'active'
-                 WHERE conversation_id = ?1 AND status = 'offline'",
-                [&conversation_id],
+                "UPDATE conversations
+                 SET pending_restart_cause = NULL, pending_restart_detail = NULL, updated_at = ?1
+                 WHERE conversation_id = ?2 AND pending_restart_cause IS NOT NULL",
+                params![p.now, conversation_id],
             )?;
         }
 
@@ -1146,6 +1294,29 @@ impl Store {
                  WHERE conversation_id = ?1 AND status = 'active'",
                 [&conv_id],
             )?;
+            tx.execute(
+                "UPDATE conversations
+                 SET last_session_end_at = ?1, last_session_end_reason = ?2, updated_at = ?1
+                 WHERE conversation_id = ?3",
+                params![now, reason, conv_id],
+            )?;
+            crate::brb_store::bump_daemon_alive_tx(&tx, now)?;
+            // Immediately flag any pending/wait_pls `brb` response as `departed_mid_run` on a
+            // normal session exit (except `/clear`, which reclaims seamlessly, `R3-M3`) so the
+            // operator is prompted right away instead of waiting for the countdown timeout.
+            if !reason.eq_ignore_ascii_case("clear")
+                && let Some(ep) = tx
+                    .query_row(
+                        "SELECT epoch FROM memberships
+                         WHERE conversation_id = ?1 AND status = 'offline'
+                         ORDER BY epoch DESC LIMIT 1",
+                        [&conv_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+            {
+                let _ = crate::brb_store::mark_brb_departed_on_leave_tx(&tx, &conv_id, ep, now)?;
+            }
         }
 
         let mut clear_lineage_recorded = false;
@@ -3003,7 +3174,7 @@ impl Store {
         let mut stmt = tx.prepare(
             "WITH ranked AS (
                  SELECT
-                     d.delivery_id, m.msg_id, m.short_id, m.sender_name, m.msg_type,
+                     d.delivery_id, m.msg_id, m.short_id, m.sender_conv_id, m.sender_name, m.msg_type,
                      p.short_id AS reply_to_short_id, d.status, d.held_paused, d.held_dnd,
                      COALESCE(m.body, '') AS body, m.created_at, d.inbox_fetched_at,
                      CASE
@@ -3033,7 +3204,7 @@ impl Store {
                    AND d.held_dnd = 0
                    AND (d.status NOT IN ('stored', 'failed_retryable') OR m.expires_at > ?3)
              )
-             SELECT delivery_id, msg_id, short_id, sender_name, msg_type, reply_to_short_id,
+             SELECT delivery_id, msg_id, short_id, sender_conv_id, sender_name, msg_type, reply_to_short_id,
                     status, held_paused, held_dnd, body, created_at, inbox_fetched_at,
                     tier, primary_ord, lane_rank, seq_ord
              FROM ranked
@@ -3052,34 +3223,36 @@ impl Store {
                     conv_id, epoch, now, has_cursor, c_tier, c_primary, c_lane, c_seq, limit_i64
                 ],
                 |r| {
-                    let status_str: String = r.get(6)?;
+                    let status_str: String = r.get(7)?;
                     let status =
                         parse_delivery_status(&status_str).unwrap_or(DeliveryStatus::Unknown);
                     let holds = HoldFlags {
-                        paused: r.get::<_, i64>(7)? != 0,
-                        dnd: r.get::<_, i64>(8)? != 0,
+                        paused: r.get::<_, i64>(8)? != 0,
+                        dnd: r.get::<_, i64>(9)? != 0,
                     };
                     let msg_type =
-                        MessageType::try_from(u8::try_from(r.get::<_, i64>(4)?).unwrap_or(1))
+                        MessageType::try_from(u8::try_from(r.get::<_, i64>(5)?).unwrap_or(1))
                             .unwrap_or(MessageType::Fyi);
                     let delivery_id: String = r.get(0)?;
                     let msg_id: String = r.get(1)?;
                     let short_id: String = r.get(2)?;
-                    let sender_name: String = r.get(3)?;
-                    let reply_to_short_id: Option<String> = r.get(5)?;
-                    let body: String = r.get(9)?;
-                    let created_at: i64 = r.get(10)?;
-                    let already_fetched: bool = r.get::<_, Option<i64>>(11)?.is_some();
+                    let sender_conv_id: Option<String> = r.get(3)?;
+                    let sender_name: String = r.get(4)?;
+                    let reply_to_short_id: Option<String> = r.get(6)?;
+                    let body: String = r.get(10)?;
+                    let created_at: i64 = r.get(11)?;
+                    let already_fetched: bool = r.get::<_, Option<i64>>(12)?.is_some();
                     let key = (
-                        r.get::<_, i64>(12)?,
                         r.get::<_, i64>(13)?,
                         r.get::<_, i64>(14)?,
                         r.get::<_, i64>(15)?,
+                        r.get::<_, i64>(16)?,
                     );
                     Ok((
                         delivery_id,
                         msg_id,
                         short_id,
+                        sender_conv_id,
                         sender_name,
                         msg_type,
                         reply_to_short_id,
@@ -3099,6 +3272,7 @@ impl Store {
             delivery_id,
             msg_id,
             short_id,
+            sender_conv_id,
             sender_name,
             msg_type,
             reply_to_short_id,
@@ -3111,7 +3285,11 @@ impl Store {
         ) in rows
         {
             let mut rendered_preview = if msg_type == MessageType::Operator {
-                format_operator_notice(&short_id, &body)
+                if sender_conv_id.is_some() {
+                    format_agent_brb_notice(&sender_name, &short_id, &body)
+                } else {
+                    format_operator_notice(&short_id, &body)
+                }
             } else if msg_type == MessageType::Event {
                 format_join_event(&sender_name, &short_id, &body)
             } else {
@@ -3392,6 +3570,7 @@ impl Store {
         let (
             msg_id,
             short_id,
+            sender_conv_id,
             sender_name,
             msg_type_raw,
             reply_to_short_id,
@@ -3407,6 +3586,7 @@ impl Store {
         ): (
             String,
             String,
+            Option<String>,
             String,
             i64,
             Option<String>,
@@ -3420,7 +3600,7 @@ impl Store {
             i64,
             i64,
         ) = tx.query_row(
-            "SELECT m.msg_id, m.short_id, m.sender_name, m.msg_type, p.short_id,
+            "SELECT m.msg_id, m.short_id, m.sender_conv_id, m.sender_name, m.msg_type, p.short_id,
                     COALESCE(m.body, ''), d.recipient_conv_id, d.recipient_epoch,
                     mem.name, c.harness, c.native_id, a.endpoint_meta_json,
                     mem.compaction_epoch, mem.guidance_delivered_epoch
@@ -3449,6 +3629,7 @@ impl Store {
                     r.get(11)?,
                     r.get(12)?,
                     r.get(13)?,
+                    r.get(14)?,
                 ))
             },
         )?;
@@ -3480,6 +3661,7 @@ impl Store {
             delivery_id,
             msg_id,
             short_id,
+            sender_conv_id,
             sender_name,
             msg_type,
             reply_to_short_id,
@@ -4560,6 +4742,22 @@ impl Store {
         Ok(())
     }
 
+    /// Returns the durable status (`pending`, `completed`, `interrupted`, `rolled_back`) for an
+    /// external file-edit intent ID, if present.
+    pub fn get_external_intent_status(
+        &self,
+        intent_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT status FROM external_intents WHERE intent_id = ?1",
+            [intent_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
     /// Appends an entry to the local monotonic `event_log` inside an existing transaction.
     pub fn append_event_log_tx(
         tx: &Transaction<'_>,
@@ -4903,11 +5101,22 @@ impl Store {
         )?;
         let event_log_deleted =
             tx.execute("DELETE FROM event_log WHERE created_at < ?1", [cutoff])?;
-        // Purge old `registry_events.payload_json` under the 30-day retention window while
-        // preserving immutable ID/tombstone metadata (`ADR-0004`, `M12`).
+        // Purge old `registry_events.payload_json` and old `brb_responses.resume_note` under the
+        // 30-day retention window while preserving immutable ID/tombstone metadata (`ADR-0004`, `M12`).
         let _ = tx.execute(
             "UPDATE registry_events SET payload_json = '{}'
              WHERE created_at < ?1 AND payload_json != '{}'",
+            [cutoff],
+        )?;
+        let _ = tx.execute(
+            "UPDATE brb_responses SET resume_note = NULL, wait_reason = NULL
+             WHERE updated_at < ?1
+               AND (resume_note IS NOT NULL OR wait_reason IS NOT NULL)
+               AND EXISTS (
+                   SELECT 1 FROM brb_runs r
+                   WHERE r.run_id = brb_responses.run_id
+                     AND r.status IN ('cancelled', 'finished', 'completed', 'then_launched', 'then_uncertain', 'awaiting_operator')
+               )",
             [cutoff],
         )?;
 
@@ -5184,6 +5393,16 @@ fn join_conversation_with_events_tx(
         ],
     )?;
 
+    // Clear any stale pre-join `pending_restart_cause` / session-end markers on a fresh join so
+    // a subsequent same-boot daemon upgrade can NEVER emit a stale reboot notice (`R8-#3`).
+    tx.execute(
+        "UPDATE conversations
+         SET pending_restart_cause = NULL, pending_restart_detail = NULL,
+             last_session_end_at = NULL, last_session_end_reason = NULL, updated_at = ?1
+         WHERE conversation_id = ?2",
+        params![now, conversation_id],
+    )?;
+
     let membership = MembershipRecord {
         conversation_id: conversation_id.to_string(),
         epoch: next_epoch,
@@ -5344,6 +5563,16 @@ fn join_conversation_with_events_tx(
         join_event_notified = eligible_subscribers.len();
     }
 
+    // If a `brb` countdown is currently active, atomically enroll this newly joined member,
+    // bump `roster_revision`, and enqueue their Type-5 notice immediately (`M3-03`, `M3-04`).
+    let _ = crate::brb_store::notify_active_brb_on_join_tx(
+        tx,
+        conversation_id,
+        next_epoch,
+        &resolved_name,
+        now,
+    )?;
+
     Ok(JoinedOutcome {
         membership,
         join_event_short_id,
@@ -5442,6 +5671,9 @@ fn leave_conversation_tx(
          WHERE conversation_id = ?1 AND membership_epoch = ?2",
         params![conversation_id, rec.epoch],
     )?;
+
+    // Transition any open `brb` run entry for this departed member to `departed_mid_run` (`ADR-0004`).
+    let _ = crate::brb_store::mark_brb_departed_on_leave_tx(tx, conversation_id, rec.epoch, now)?;
 
     Ok(MembershipRecord {
         status: "left".to_string(),
@@ -5585,7 +5817,7 @@ fn is_tombstoned_short_id_tx(tx: &Transaction<'_>, short_id: &str) -> Result<boo
     Ok(matches!(found, Some(Some(_))))
 }
 
-fn allocate_short_id_tx(
+pub(crate) fn allocate_short_id_tx(
     tx: &Transaction<'_>,
     kind: &str,
     full_id: &str,

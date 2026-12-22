@@ -816,7 +816,7 @@ fn handle_cmd(
     let Some(method) = parse_plugin_slash_args(&cmd.args) else {
         let resp = PluginCmdResponse {
             ok: false,
-            output: "usage: /callyard joinas [--reclaim] <name> [desc] | leave | rename <name> | describe <desc> | list | find <term> | inbox | show <id> | subscribe <event> | unsubscribe <event> | pause [reason] | resume [--drop-held] [--include-dnd]"
+            output: "usage: /callyard joinas [--reclaim] <name> [desc] | leave | rename <name> | describe <desc> | list | find <term> | inbox | show <id> | subscribe <event> | unsubscribe <event> | pause [reason] | resume [--drop-held] [--include-dnd] | brb [reason | --status [id] | --cancel [id]] | focus @member"
                 .to_string(),
             error_code: Some(callyard_protocol::ErrorCode::BadRequest),
         };
@@ -1076,6 +1076,66 @@ fn parse_plugin_slash_args(args: &[String]) -> Option<RpcMethod> {
             let id = parse_short_id(args.get(1)?).ok()?;
             Some(RpcMethod::Show { short_id: id })
         }
+        "brb" | "prepare-restart" => {
+            let rest = &args[1..];
+            if rest.first().is_some_and(|t| t == "--status") {
+                if rest.len() > 2 {
+                    return None;
+                }
+                return Some(RpcMethod::BrbStatus {
+                    run_id: rest.get(1).cloned(),
+                });
+            }
+            if rest.first().is_some_and(|t| t == "--cancel") {
+                if rest.len() > 2 {
+                    return None;
+                }
+                return Some(RpcMethod::BrbCancel {
+                    run_id: rest.get(1).cloned(),
+                });
+            }
+            let mut wait_secs = None;
+            let mut then_cmd = None;
+            let mut reason_parts = Vec::new();
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                let tok = rest[idx].as_str();
+                if tok == "--wait" {
+                    let parsed = rest.get(idx + 1)?.parse::<u64>().ok()?;
+                    wait_secs = Some(parsed);
+                    idx += 2;
+                } else if let Some(val) = tok.strip_prefix("--wait=") {
+                    let parsed = val.parse::<u64>().ok()?;
+                    wait_secs = Some(parsed);
+                    idx += 1;
+                } else if tok == "--then" {
+                    let val = rest.get(idx + 1)?;
+                    then_cmd = Some(val.clone());
+                    idx += 2;
+                } else if let Some(val) = tok.strip_prefix("--then=") {
+                    then_cmd = Some(val.to_string());
+                    idx += 1;
+                } else if tok.starts_with('-') {
+                    // Reject unknown flags (e.g. `--proceed`, `--typo`) instead of treating them
+                    // as reason text and inadvertently starting a `brb` countdown (`M8`).
+                    return None;
+                } else {
+                    reason_parts.push(tok.to_string());
+                    idx += 1;
+                }
+            }
+            Some(RpcMethod::BrbStart {
+                reason: reason_parts.join(" "),
+                wait_secs,
+                then_cmd,
+                client_id: None,
+                confirmation_id: None,
+            })
+        }
+        "focus" => {
+            let member_name = args.get(1)?.clone();
+            Some(RpcMethod::FocusMember { member_name })
+        }
         _ => None,
     }
 }
@@ -1258,6 +1318,30 @@ fn format_plugin_result(res: &RpcResult) -> String {
                 lines.join("\n")
             }
         }
+        RpcResult::BrbRun(view) => {
+            let mut lines = vec![format!(
+                "brb #{} [{}] ({} member(s), all_clear={}, active_for_caller={})",
+                view.short_id,
+                view.status.as_str(),
+                view.members.len(),
+                view.all_clear,
+                view.active_for_caller
+            )];
+            for m in &view.members {
+                lines.push(format!("  @{}: {}", m.member_name, m.decision.as_str()));
+            }
+            lines.join("\n")
+        }
+        RpcResult::BrbCancelled {
+            short_id, notified, ..
+        } => format!("brb #{short_id} cancelled (notified {notified} member(s))"),
+        RpcResult::MemberFocused {
+            member_name,
+            host_kind,
+            outcome,
+            detail,
+            ..
+        } => format!("focus @{member_name} ({host_kind}, {outcome}): {detail}"),
         other => serde_json::to_string(other).unwrap_or_else(|_| "ok".to_string()),
     }
 }
@@ -1398,4 +1482,31 @@ fn write_json_response<T: serde::Serialize>(
     stream.write_all(header.as_bytes())?;
     stream.write_all(&body)?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_brb_parser_rejects_unknown_flags_instead_of_starting_run() {
+        assert!(parse_plugin_slash_args(&["brb".into(), "--proceed".into(), "x".into()]).is_none());
+        assert!(parse_plugin_slash_args(&["brb".into(), "--bogus".into()]).is_none());
+        assert!(
+            parse_plugin_slash_args(&["brb".into(), "--wait".into(), "notanumber".into()])
+                .is_none()
+        );
+        assert!(
+            parse_plugin_slash_args(&["brb".into(), "--status".into(), "a".into(), "b".into()])
+                .is_none()
+        );
+        assert!(matches!(
+            parse_plugin_slash_args(&["brb".into(), "reboot".into(), "--wait=45".into()]),
+            Some(RpcMethod::BrbStart {
+                reason,
+                wait_secs: Some(45),
+                ..
+            }) if reason == "reboot"
+        ));
+    }
 }

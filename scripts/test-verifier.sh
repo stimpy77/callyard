@@ -37,11 +37,11 @@ run_verifier_fn() {
   )
 }
 
-echo "==> [1/6] Empty/uncompleted future gates must fail closed (isolated + cumulative)"
+echo "==> [1/7] Empty/uncompleted future gates must fail closed (isolated + cumulative)"
 EMPTY_FIX="$TMP_WORK/empty"
 mkdir -p "$EMPTY_FIX/scripts"
 cp scripts/verify-milestone.sh "$EMPTY_FIX/scripts/verify-milestone.sh"
-for fn in check_m1a check_m1b check_m2a check_m2b; do
+for fn in check_m1a check_m1b check_m2a check_m2b check_m3; do
   if out="$(run_verifier_fn "$EMPTY_FIX" "$fn" 2>&1)"; then
     die "unexpected isolated pass on empty repo for $fn"
   fi
@@ -50,7 +50,7 @@ for fn in check_m1a check_m1b check_m2a check_m2b; do
   pass_msg "isolated fail [$fn on empty repo]: $fail_line"
 done
 
-for fn in check_m3 check_m4 check_m5 check_m6 check_m7a check_m7b check_m7c check_m7d; do
+for fn in check_m4 check_m5 check_m6 check_m7a check_m7b check_m7c check_m7d; do
   if out="$(run_verifier_fn "$ROOT_DIR" "$fn" 2>&1)"; then
     die "unexpected isolated pass on untouched repo for $fn"
   fi
@@ -59,12 +59,12 @@ for fn in check_m3 check_m4 check_m5 check_m6 check_m7a check_m7b check_m7c chec
   pass_msg "isolated fail [$fn]: $fail_line"
 done
 
-if out="$("${BASH:-/bin/bash}" ./scripts/verify-milestone.sh m3 2>&1)"; then
-  die "unexpected cumulative pass for ./scripts/verify-milestone.sh m3 on pre-M3 repo"
+if out="$("${BASH:-/bin/bash}" ./scripts/verify-milestone.sh m4 2>&1)"; then
+  die "unexpected cumulative pass for ./scripts/verify-milestone.sh m4 on pre-M4 repo"
 fi
 fail_line="$(printf '%s\n' "$out" | grep '^FAIL:' | tail -n 1 || true)"
-[[ -n "$fail_line" ]] || die "cumulative failure for m3 produced no FAIL: diagnostic (output was: $out)"
-pass_msg "cumulative fail [verify-milestone.sh m3]: $fail_line"
+[[ -n "$fail_line" ]] || die "cumulative failure for m4 produced no FAIL: diagnostic (output was: $out)"
+pass_msg "cumulative fail [verify-milestone.sh m4]: $fail_line"
 
 echo "==> [2/6] Building realistic non-stub M1a + M1b passing fixture in disposable temp dir"
 FIX="$TMP_WORK/fixture"
@@ -1371,5 +1371,154 @@ fi
 }
 rm -rf "$BUNDLE_TEST_DIR"
 pass_msg "bundle-app.sh rejected unrelated bundle, symlink, and .. traversal without mutating target"
+
+echo "==> [7/7] M3 typed live-results.json adversarial mutations"
+M3_FIX="$TMP_WORK/m3-fix"
+mkdir -p "$M3_FIX/docs/evidence/M3" "$M3_FIX/scripts"
+cp "$ROOT_DIR/scripts/verify-milestone.sh" "$M3_FIX/scripts/verify-milestone.sh"
+echo "# synthetic M3 live evidence" > "$M3_FIX/docs/evidence/M3/live-hosts-and-restarts.md"
+cat > "$M3_FIX/docs/evidence/M3/live-results.json" <<'JSON'
+[
+  {
+    "case_id": "m3-live-four-hosts-locate-validate-focus-notify",
+    "version": "callyard=0.1.0-dev",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M3/live-hosts-and-restarts.md",
+    "observations": {
+      "cmux2_locate_validate_focus_passed": true,
+      "cmux2_normal_notify_delivered": true,
+      "rex_locate_validate_focus_passed": true,
+      "rex_notify_fallback_required": true,
+      "tmux_locate_validate_focus_passed": true,
+      "tmux_notify_fallback_required": true,
+      "plain_locate_validate_hint_passed": true,
+      "os_window_metadata_captured": true,
+      "callyard_bin_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  },
+  {
+    "case_id": "m3-live-host-quit-service-restart-kill9-and-brb",
+    "version": "callyard=0.1.0-dev",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M3/live-hosts-and-restarts.md",
+    "observations": {
+      "tmux_host_quit_notified_only_tmux_session": true,
+      "rex_host_quit_notified_only_rex_session": true,
+      "service_only_restart_zero_false_notices": true,
+      "service_restart_post_reregister_zero_notices": true,
+      "service_restart_false_notices": 0,
+      "daemon_kill9_pre_submit_recovered": true,
+      "daemon_kill9_mid_delivery_unknown_zero_dup": true,
+      "brb_live_countdown_self_reply_accepted": true,
+      "brb_claude_live_self_reply_accepted": true,
+      "brb_codex_live_self_reply_accepted": true,
+      "brb_cross_member_reply_denied": true,
+      "brb_cancel_notified_members": true,
+      "brb_then_at_most_once_executed": true,
+      "brb_then_launch_count": 1,
+      "isolated_launchd_bootstrap_status_bootout_clean": true,
+      "launchd_non_operator_refused": true,
+      "callyard_bin_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  },
+  {
+    "case_id": "m3-live-real-reboot-with-brb",
+    "version": "callyard=0.1.0-dev",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M3/live-hosts-and-restarts.md",
+    "observations": {
+      "operator_triggered_real_reboot": true,
+      "boot_id_changed": true,
+      "pre_reboot_boot_id": "BOOT-UUID-A",
+      "post_reboot_boot_id": "BOOT-UUID-B",
+      "launchd_autostart_verified": true,
+      "ready_welcome_back_with_separated_resume_note": true,
+      "whatever_zero_welcome_back_notice": true,
+      "operator_summary_notified": true,
+      "launchd_cleanly_removed": true
+    }
+  },
+  {
+    "case_id": "m3-live-real-reboot-without-brb",
+    "version": "callyard=0.1.0-dev",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M3/live-hosts-and-restarts.md",
+    "observations": {
+      "operator_triggered_real_reboot": true,
+      "boot_id_changed": true,
+      "pre_reboot_boot_id": "BOOT-UUID-B",
+      "post_reboot_boot_id": "BOOT-UUID-C",
+      "launchd_autostart_verified": true,
+      "unplanned_machine_reboot_notices_delivered": true,
+      "service_only_restart_zero_false_notices": true,
+      "launchd_cleanly_removed": true
+    }
+  }
+]
+JSON
+
+# Historical post-M3 mode (`enforce_bin_sha=0` when validating M3 evidence during M4+ gates, `R3-M4`)
+run_verifier_fn "$M3_FIX" "validate_m3_live_results_json docs/evidence/M3/live-results.json docs/evidence/M3 0 m4" >/dev/null \
+  || die "complete M3 live-results fixture (post-M3 mode) should have PASSED!"
+pass_msg "complete M3 live-results fixture PASSED (post-M3 historical mode)"
+
+# Real M3 mode (`enforce_bin_sha=1`) MUST reject a stale/mismatched binary SHA-256 (`R2-M8`) AND
+# MUST reject any `CALLYARD_SKIP_BIN_SHA_MATCH=1` silent bypass attempt (`R3-M4`)!
+mkdir -p "$M3_FIX/target/debug"
+printf 'fake-callyard-binary-bytes\n' > "$M3_FIX/target/debug/callyard"
+if out="$(run_verifier_fn "$M3_FIX" "validate_m3_live_results_json docs/evidence/M3/live-results.json docs/evidence/M3 1 m3" 2>&1)"; then
+  die "M3 stale binary SHA-256 mismatch UNEXPECTEDLY PASSED!"
+fi
+pass_msg "M3 binary SHA-256 mismatch rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
+
+if out="$(CALLYARD_SKIP_BIN_SHA_MATCH=1 run_verifier_fn "$M3_FIX" "validate_m3_live_results_json docs/evidence/M3/live-results.json docs/evidence/M3 1 m3" 2>&1)"; then
+  die "M3 CALLYARD_SKIP_BIN_SHA_MATCH env bypass UNEXPECTEDLY PASSED!"
+fi
+pass_msg "M3 env bypass rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
+
+# Matching binary SHA-256 MUST pass AND print visible `M3 live binary SHA-256 verified:` line (`R3-M4`)!
+MATCH_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$M3_FIX/target/debug/callyard")"
+M3_MATCH_FIX="$TMP_WORK/m3-match-fix"
+rm -rf "$M3_MATCH_FIX"
+cp -R "$M3_FIX" "$M3_MATCH_FIX"
+(cd "$M3_MATCH_FIX" && python3 -c "import json; p='docs/evidence/M3/live-results.json'; d=json.load(open(p)); d[0]['observations']['callyard_bin_sha256']='$MATCH_SHA'; d[1]['observations']['callyard_bin_sha256']='$MATCH_SHA'; json.dump(d,open(p,'w'))")
+out="$(run_verifier_fn "$M3_MATCH_FIX" "validate_m3_live_results_json docs/evidence/M3/live-results.json docs/evidence/M3 1 m3" 2>&1)" \
+  || die "M3 matching binary SHA-256 fixture should have PASSED! Output: $out"
+echo "$out" | grep -Fq "M3 live binary SHA-256 verified: $MATCH_SHA" \
+  || die "M3 matching binary SHA-256 failed to print verified SHA line! Output: $out"
+pass_msg "M3 matching binary SHA-256 PASSED with visible verified SHA output"
+
+assert_m3_mutation_fails() {
+  local name="$1"
+  local mut_py="$2"
+  local copy="$TMP_WORK/m3-mut-$name"
+  rm -rf "$copy"
+  cp -R "$M3_FIX" "$copy"
+  (cd "$copy" && python3 -c "$mut_py")
+  if out="$(run_verifier_fn "$copy" "validate_m3_live_results_json docs/evidence/M3/live-results.json docs/evidence/M3 0 m4" 2>&1)"; then
+    die "M3 MUTATION '$name' UNEXPECTEDLY PASSED!"
+  fi
+  local fail_line
+  fail_line="$(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1 || true)"
+  [[ -n "$fail_line" ]] || die "M3 MUTATION '$name' failed without FAIL: diagnostic (output was: $out)"
+  pass_msg "M3 mutation rejected [$name]: $fail_line"
+}
+
+assert_m3_mutation_fails "rex-focus-false" \
+  'import json; p="docs/evidence/M3/live-results.json"; d=json.load(open(p)); d[0]["observations"]["rex_locate_validate_focus_passed"]=False; json.dump(d,open(p,"w"))'
+assert_m3_mutation_fails "then-launch-count-2" \
+  'import json; p="docs/evidence/M3/live-results.json"; d=json.load(open(p)); d[1]["observations"]["brb_then_launch_count"]=2; json.dump(d,open(p,"w"))'
+assert_m3_mutation_fails "service-restart-false-notice-1" \
+  'import json; p="docs/evidence/M3/live-results.json"; d=json.load(open(p)); d[1]["observations"]["service_restart_false_notices"]=1; json.dump(d,open(p,"w"))'
+assert_m3_mutation_fails "same-boot-id-faked-reboot" \
+  'import json; p="docs/evidence/M3/live-results.json"; d=json.load(open(p)); d[2]["observations"]["post_reboot_boot_id"]="BOOT-UUID-A"; json.dump(d,open(p,"w"))'
+assert_m3_mutation_fails "missing-launchd-autostart" \
+  'import json; p="docs/evidence/M3/live-results.json"; d=json.load(open(p)); d[2]["observations"]["launchd_autostart_verified"]=False; json.dump(d,open(p,"w"))'
+assert_m3_mutation_fails "missing-unplanned-reboot-case" \
+  'import json; p="docs/evidence/M3/live-results.json"; d=json.load(open(p))[:-1]; json.dump(d,open(p,"w"))'
+assert_m3_mutation_fails "missing-bin-sha256" \
+  'import json; p="docs/evidence/M3/live-results.json"; d=json.load(open(p)); d[0]["observations"]["callyard_bin_sha256"]="not-a-sha"; json.dump(d,open(p,"w"))'
+assert_m3_mutation_fails "codex-brb-reply-false" \
+  'import json; p="docs/evidence/M3/live-results.json"; d=json.load(open(p)); d[1]["observations"]["brb_codex_live_self_reply_accepted"]=False; json.dump(d,open(p,"w"))'
 
 echo "==> All verifier regression tests PASSED!"

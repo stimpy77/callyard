@@ -105,6 +105,7 @@ version = "0.1.0-dev"
 dependencies = [
  "base64",
  "callyard-harnesses",
+ "callyard-hosts",
  "callyard-notify",
  "callyard-protocol",
  "callyard-store",
@@ -133,6 +134,13 @@ dependencies = [
 [[package]]
 name = "callyard-hosts"
 version = "0.1.0-dev"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
 
 [[package]]
 name = "callyard-notify"

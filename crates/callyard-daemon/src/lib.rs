@@ -8,7 +8,9 @@
 pub mod auth;
 pub mod broker;
 pub mod event_runner;
+pub mod launchd;
 pub mod plugin_http;
+pub mod restarts;
 pub mod server;
 pub mod sys;
 pub mod worker;
@@ -24,7 +26,13 @@ pub use event_runner::{
     EventStreamSubscriber, MAX_CONCURRENT_EVENT_CMDS, MAX_EVENT_CMD_QUEUE, MAX_EVENT_CMD_RETRIES,
     validate_event_command_spec,
 };
+pub use launchd::{
+    DEFAULT_LAUNCHD_LABEL, LaunchAgentConfig, LaunchAgentStatus, extract_plist_env_var,
+    install_launch_agent, launch_agent_status, plist_path_for, render_launch_agent_plist,
+    uninstall_launch_agent, validate_launchd_label,
+};
 pub use plugin_http::{DEFAULT_PLUGIN_ACK_TIMEOUT, PluginHub};
+pub use restarts::{RestartEngine, RestartProbeSummary, SLEEP_DETECT_THRESHOLD_SECS};
 pub use server::{
     BROKER_SOCK_NAME, DB_FILE_NAME, DaemonServer, HOOK_SOCK_NAME, LOCK_FILE_NAME, PLUGIN_SOCK_NAME,
     ServerConfig,
@@ -34,8 +42,9 @@ pub use sys::{
     PeerCreds, acquire_daemon_lock, classify_agent_process_path_and_args, current_euid,
     current_ppid, default_runtime_dir, default_state_dir, ensure_socket_dir,
     env_key_is_agent_marker, find_harness_ancestor_pid, is_pid_alive, is_pid_ancestor_of,
-    is_pid_self_callyard_binary, now_epoch_secs, peer_credentials, prepare_socket_path,
-    process_cmdline, process_executable_path, process_parent_pid, restrict_socket_permissions,
+    is_pid_self_callyard_binary, now_epoch_secs, os_awake_uptime_secs, os_boot_epoch_secs,
+    os_boot_id, peer_credentials, prepare_socket_path, process_cmdline, process_executable_path,
+    process_parent_pid, process_start_time_secs, restrict_socket_permissions,
     verify_client_endpoint, verify_dir_identity, verify_harness_executable_path,
     verify_pid_harness_executable,
 };
