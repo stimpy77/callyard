@@ -20,10 +20,11 @@ pub use name::{
     wildcard_matches,
 };
 pub use rpc::{
-    CallerClaim, ErrorCode, FrameError, InboxItem, IsolationBoundary, MAX_FRAME_BYTES,
-    MemberSummary, PendingConfirmationPrompt, PluginAckRequest, PluginCmdRequest,
-    PluginCmdResponse, PluginHelloRequest, PluginHelloResponse, PluginOutboundEvent,
-    RecipientDeliveryView, RetentionSweepSummary, RpcError, RpcMethod, RpcRequest, RpcResponse,
+    CallerClaim, ErrorCode, EventCmdPolicy, EventCommandSpec, EventLogEntry, EventStreamPacket,
+    FrameError, InboxItem, IsolationBoundary, MAX_FRAME_BYTES, MemberSummary,
+    PendingConfirmationPrompt, PluginAckRequest, PluginCmdRequest, PluginCmdResponse,
+    PluginHelloRequest, PluginHelloResponse, PluginOutboundEvent, RecipientDeliveryView,
+    ReclaimCandidate, RetentionSweepSummary, RpcError, RpcMethod, RpcRequest, RpcResponse,
     RpcResult, canonical_command_sha256, canonical_request_digest, classify_isolation, read_frame,
     sha256_hex, write_frame,
 };

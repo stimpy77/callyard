@@ -291,6 +291,16 @@ pub fn claude_settings_hooks_json(callyard_bin: &str) -> serde_json::Value {
                 ]
             }
         ],
+        "SessionEnd": [
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": format!("{quoted} hook claude session-end")
+                    }
+                ]
+            }
+        ],
         "PreToolUse": [
             {
                 "matcher": "Bash",
@@ -348,6 +358,57 @@ pub struct ClaudeHookInput {
     pub prompt: Option<String>,
     #[serde(default)]
     pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub transcript_path: Option<String>,
+}
+
+/// Scans at most the first 20 lines (and at most 64 KiB) of a Claude transcript `.jsonl` for a
+/// `{"type":"derived-from",...}` record written on `/clear` (`via == "clear"`, `ADR-0010`) so
+/// large transcripts never breach the 150 ms `SessionStart` hook budget (`M11`).
+pub fn extract_derived_from_clear_session_id(transcript_path: &Path) -> Option<String> {
+    use std::io::{BufRead as _, Read as _};
+
+    const MAX_HEADER_BYTES: u64 = 64 * 1024;
+    let file = std::fs::File::open(transcript_path).ok()?;
+    let reader = std::io::BufReader::new(file.take(MAX_HEADER_BYTES));
+    for line_res in reader.lines().take(20) {
+        let Ok(line) = line_res else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if val.get("type").and_then(serde_json::Value::as_str) != Some("derived-from") {
+            continue;
+        }
+        if let Some(sessions) = val.get("sessions").and_then(serde_json::Value::as_array) {
+            let top_via = val.get("via").and_then(serde_json::Value::as_str);
+            for entry in sessions {
+                let via = entry
+                    .get("via")
+                    .and_then(serde_json::Value::as_str)
+                    .or(top_via)
+                    .unwrap_or("");
+                if via.eq_ignore_ascii_case("clear")
+                    && let Some(id) = entry
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 impl ClaudeHookInput {
@@ -497,6 +558,28 @@ pub fn extract_incoming_envelope_sha256(prompt: &str) -> Option<(String, String)
 }
 
 fn parse_envelope_header_short_id(line: &str) -> Option<String> {
+    if line.starts_with("callyard event ") {
+        let mut tokens = line.split_whitespace();
+        if tokens.next()? != "callyard" || tokens.next()? != "event" {
+            return None;
+        }
+        let _kind = tokens.next()?;
+        let member = tokens.next()?;
+        if !member.starts_with('@') || member.len() <= 1 {
+            return None;
+        }
+        let id_tok = tokens.next()?;
+        let short_raw = id_tok.strip_prefix('#')?.trim_end_matches(':');
+        if !short_raw.is_empty()
+            && short_raw
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            && short_raw.chars().next()?.is_ascii_alphanumeric()
+        {
+            return Some(short_raw.to_ascii_lowercase());
+        }
+        return None;
+    }
     if !(line.starts_with("callyard @") || line.starts_with("callyard operator #")) {
         return None;
     }
@@ -841,5 +924,20 @@ mod tests {
         );
         assert!(js.contains("HooksError"));
         assert!(js.contains("submit_rejected_before_enqueue: isConfirmedPreEnqueueReject"));
+
+        // M2b: `SessionEnd` hook is emitted and `derived-from` `via: "clear"` is extracted cleanly.
+        let hooks = claude_settings_hooks_json("/usr/local/bin/callyard");
+        assert!(hooks.get("SessionEnd").is_some());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tpath = tmp.path().join("new-sid.jsonl");
+        std::fs::write(
+            &tpath,
+            "{\"type\":\"derived-from\",\"sessions\":[{\"id\":\"old-clear-sid\",\"via\":\"clear\"}]}\n{\"type\":\"message\"}\n",
+        )
+        .expect("write transcript");
+        assert_eq!(
+            extract_derived_from_clear_session_id(&tpath).as_deref(),
+            Some("old-clear-sid")
+        );
     }
 }

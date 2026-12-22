@@ -4,11 +4,11 @@
 
 ## Resume Pointer
 
-- **Active Milestone:** `M2a` — `AWAITING_REVIEW` (Minimal Core, Fake-Adapter Crash Suite, Retention Sweep, `confirm`, Dev Installer & Sandboxed Live Claude↔Codex; ready for operator sign-off at `milestone/m2a`)
-- **Milestone Tag:** `milestone/m2a` (awaiting operator sign-off before starting `M2b`)
+- **Active Milestone:** `M2b` — `AWAITING_REVIEW` (Full Core, Fan-Out, `@all`, `join` Events, `pause`/`resume` Barrier, `/clear --reclaim`, Safe `execve` Event Commands, Minimal Swift Notifier & ≥3-Root Live Qualification)
+- **Milestone Tag:** `milestone/m2b` (`AWAITING_REVIEW`, built on `milestone/m2a` @ `6912ff9`)
 - **Branch:** `main`
-- **Next Concrete Action:** Operator review & sign-off on `milestone/m2a` (`git diff milestone/m1b..milestone/m2a` and `docs/milestones/M2a-minimal-claude-codex.md`), then begin `M2b` (multi-recipient fan-out, `@all`, `join` events & subscriptions, `pause`/`resume`, `/clear --reclaim`, safe `execve` event commands, minimal Swift notifier, and ≥3-root ACL matrix).
-- **Open Blockers:** None (`M2a` verification gates + 5-round independent cross-vendor audit `VERDICT: APPROVE` complete; paused for operator sign-off).
+- **Next Concrete Action:** Operator reviews and approves `M2b` (`git diff milestone/m2a..milestone/m2b` & Review Packet in `docs/milestones/M2b-full-core-events-notifier.md`) before starting `M3` (terminal hosts `cmux 2`/`rex`/`tmux`/`plain`, minimal `launchd`, restart cause analyzer & `brb`).
+- **Open Blockers:** None (paused at `M2b` sign-off gate per `AGENTS.md`).
 
 ## Open Operator Items
 
@@ -23,8 +23,8 @@
 | `M0` / `M0.3` | Prep | Repo Foundation, Continuity, Revised Plan, Hardened Verifier & Cargo Skeleton | `APPROVED` | `milestone/m0.3` | root..`milestone/m0.3` | [M0-foundation.md](milestones/M0-foundation.md) |
 | `M1a` | Step 1a | Go/No-Go Empirical Probes (Joint Transport+Identity, Delivery, Authority, `!callyard`) | `APPROVED` | `milestone/m1a` | `milestone/m0.3`..`milestone/m1a` | [M1a-go-no-go-probes.md](milestones/M1a-go-no-go-probes.md) |
 | `M1b` | Step 1b | Remaining Probes (Subagents, Hooks, Guidance Order, `/clear`, Focus & TS Smoke) | `APPROVED` | `milestone/m1b` | `milestone/m1a`..`milestone/m1b` | [M1b-remaining-probes.md](milestones/M1b-remaining-probes.md) |
-| `M2a` | Step 2a | Minimal Core, Fake-Adapter Crash Suite, Retention Sweep, `confirm`, Dev Installer & Claude↔Codex | `AWAITING_REVIEW` | `milestone/m2a` | `milestone/m1b`..`milestone/m2a` | [M2a-minimal-claude-codex.md](milestones/M2a-minimal-claude-codex.md) |
-| `M2b` | Step 2b | Full Core, Fan-Out, Join Events, Pause, Reclaim & Minimal Notifier | `NOT_STARTED` | — | — | [M2b-full-core-events-notifier.md](milestones/M2b-full-core-events-notifier.md) |
+| `M2a` | Step 2a | Minimal Core, Fake-Adapter Crash Suite, Retention Sweep, `confirm`, Dev Installer & Claude↔Codex | `APPROVED` | `milestone/m2a` | `milestone/m1b`..`milestone/m2a` | [M2a-minimal-claude-codex.md](milestones/M2a-minimal-claude-codex.md) |
+| `M2b` | Step 2b | Full Core, Fan-Out, Join Events, Pause, Reclaim & Minimal Notifier | `AWAITING_REVIEW` | `milestone/m2b` | `milestone/m2a`..`milestone/m2b` | [M2b-full-core-events-notifier.md](milestones/M2b-full-core-events-notifier.md) |
 | `M3` | Step 3 | Terminal Hosts (`cmux 2`, `rex`, `tmux`, plain), Minimal `launchd` & Restarts/`brb` | `NOT_STARTED` | — | — | [M3-hosts-and-restarts.md](milestones/M3-hosts-and-restarts.md) |
 | `M4` | Step 4 | Full Alerts, Swift Notifier, `watch`, DND Overlap & Open Requests (`owed`) | `NOT_STARTED` | — | — | [M4-alerts-and-watch.md](milestones/M4-alerts-and-watch.md) |
 | *Checkpoint* | *Post-`M4` Aside* | *Formal Midpoint Review: evaluate [`BRAINSTORM_SIDEBAR_APP.md`](BRAINSTORM_SIDEBAR_APP.md) & any new brainstorms before `M5`* | `QUEUED` | — | — | [BRAINSTORM_SIDEBAR_APP.md](BRAINSTORM_SIDEBAR_APP.md) |

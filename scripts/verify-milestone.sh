@@ -2103,19 +2103,121 @@ check_m2a() {
   check_evidence_redacted
 }
 
+validate_m2b_live_results_json() {
+  local json_path="${1:-docs/evidence/M2b/live-results.json}"
+  local ev_dir="${2:-docs/evidence/M2b}"
+  validate_live_results_json "$json_path" "$ev_dir" 5
+  python3 - "$json_path" <<'PY' || fail "M2b typed live-results.json verification failed for $json_path"
+import json, sys
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+by_id = {}
+for rec in data:
+    by_id[rec["case_id"]] = rec
+
+required_bool_obs = {
+    "m2b-live-join-event-onboarding-and-subagent-denial": (
+        "three_roots_registered_and_joined",
+        "join_event_delivered_to_coordinator",
+        "coordinator_onboarding_reply_accepted_by_newcomer",
+        "live_subagent_denied",
+    ),
+    "m2b-live-swift-notifier-and-three-roots-fanout-all": (
+        "swift_notifier_built_codesigned_and_tmp_refused",
+        "one_to_one_accepted",
+        "one_to_many_both_accepted",
+        "also_to_rendered_on_wire",
+        "all_broadcast_excludes_sender_and_delivers",
+        "all_offline_recipient_catches_up_on_reconnect",
+    ),
+    "m2b-live-acl-three-roots-and-name-transfer": (
+        "peer_c_show_denied",
+        "peer_c_reply_denied",
+        "peer_c_events_denied",
+        "live_b_reconnect_stale_attachment_fenced",
+        "stale_b_show_reply_events_denied",
+        "name_transfer_new_owner_show_denied",
+        "name_transfer_new_owner_reply_denied",
+        "name_transfer_new_owner_events_denied",
+        "name_transfer_new_owner_still_denied",
+    ),
+    "m2b-live-approval-integrity-peer-text-and-bounded-yolo": (
+        "confirmation_replay_rejected",
+        "mutated_target_confirmation_invalidated",
+        "peer_text_command_inert",
+        "yolo_badge_visible",
+        "yolo_agent_self_join_and_subscribe_allowed",
+        "yolo_agent_pause_and_resume_allowed",
+        "yolo_agent_event_cmd_add_and_purge_denied",
+    ),
+    "m2b-live-safe-execve-operator-stream-stalled-hook-and-kill9": (
+        "tmp_event_cmd_rejected",
+        "execve_literal_json_captured",
+        "shell_punctuation_marker_absent",
+        "live_slow_event_cmd_skipped_on_stream",
+        "live_stalled_subscriber_observed_gap",
+        "operator_event_stream_monotonic",
+        "stalled_daemon_hook_fail_closed",
+        "real_pre_submit_kill9_recovered",
+        "real_mid_delivery_kill9_unknown_zero_dup",
+    ),
+}
+
+def die(msg):
+    print(f"FAIL: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+missing_cases = sorted(set(required_bool_obs) - set(by_id))
+if missing_cases:
+    die(f"missing required M2b live cases: {missing_cases}")
+
+for cid, bool_keys in required_bool_obs.items():
+    rec = by_id[cid]
+    obs = rec.get("observations")
+    if not isinstance(obs, dict):
+        die(f"case '{cid}' requires non-empty observations object")
+    for k in bool_keys:
+        if obs.get(k) is not True:
+            die(f"case '{cid}' requires observations.{k} === true (got {obs.get(k)!r})")
+
+# Typed non-boolean predicates (`R4-M7`)
+c1_obs = by_id["m2b-live-join-event-onboarding-and-subagent-denial"]["observations"]
+jid = c1_obs.get("join_event_short_id")
+if not isinstance(jid, str) or not jid.strip():
+    die(f"case 1 requires non-empty string observations.join_event_short_id (got {jid!r})")
+sub_msgs = c1_obs.get("subagent_messages_in_db")
+if type(sub_msgs) is not int or sub_msgs != 0:
+    die(f"case 1 requires integer observations.subagent_messages_in_db == 0 (got {sub_msgs!r})")
+
+c5_obs = by_id["m2b-live-safe-execve-operator-stream-stalled-hook-and-kill9"]["observations"]
+ev_cnt = c5_obs.get("operator_event_stream_count")
+if type(ev_cnt) is not int or ev_cnt < 10:
+    die(f"case 5 requires integer observations.operator_event_stream_count >= 10 (got {ev_cnt!r})")
+for lat_key in ("stalled_daemon_hook_internal_ms", "stalled_daemon_hook_wall_ms"):
+    lat = c5_obs.get(lat_key)
+    if type(lat) not in (int, float) or not (0.0 < float(lat) <= 150.0):
+        die(f"case 5 requires numeric 0 < observations.{lat_key} <= 150.0 (got {lat!r})")
+PY
+}
+
 check_m2b() {
   echo "==> [M2b] Full core, join events, pause barrier, safe event commands, minimal Swift notifier & live verdicts"
   require_nonempty_file "adapters/swift-notifier/Package.swift"
   if [[ "$(uname -s)" == "Darwin" ]]; then
     (cd adapters/swift-notifier && swift build)
   fi
-  require_executed_tests callyard-notify "" 1 "callyard-notify"
+  require_executed_tests callyard-notify "" 2 "callyard-notify"
+  require_executed_tests callyard-cli "" 12 "callyard-cli"
   require_executed_tests callyard-daemon "m2b_join_event_" 1 "callyard-daemon::m2b_join_event_"
   require_executed_tests callyard-daemon "m2b_pause_" 1 "callyard-daemon::m2b_pause_"
-  require_executed_tests callyard-daemon "m2b_acl_" 1 "callyard-daemon::m2b_acl_"
+  require_executed_tests callyard-daemon "m2b_acl_" 3 "callyard-daemon::m2b_acl_"
   require_executed_tests callyard-daemon "m2b_tombstone_" 1 "callyard-daemon::m2b_tombstone_"
-  require_executed_tests callyard-daemon "m2b_execve_" 1 "callyard-daemon::m2b_execve_"
-  validate_live_results_json "docs/evidence/M2b/live-results.json" "docs/evidence/M2b" 3
+  require_executed_tests callyard-daemon "m2b_execve_" 3 "callyard-daemon::m2b_execve_"
+  require_executed_tests callyard-daemon "m2b_round4_" 1 "callyard-daemon::m2b_round4_"
+  validate_m2b_live_results_json "docs/evidence/M2b/live-results.json" "docs/evidence/M2b"
   check_evidence_redacted
 }
 

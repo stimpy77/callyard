@@ -1,6 +1,6 @@
 # Milestone M2b — Full Core, Fan-Out, Join Events, Pause, Reclaim, Safe Event Commands & Minimal Swift Notifier
 
-- **Status:** `NOT_STARTED`
+- **Status:** `AWAITING_REVIEW`
 - **Spec Step:** Build Order Step 2b (split from M2 per `ADR-0002` & `ADR-0004`)
 - **Predecessor Tag:** `milestone/m2a`
 - **Target Tag:** `milestone/m2b`
@@ -45,13 +45,13 @@ Complete the full core broker feature set and bring up the **minimal Swift notif
 - Full installer, `doctor`, self-check, upgrades, `purge`, OTel (`M6`)
 
 ## Task Checklist
-- [ ] `M2b-01`: Promote `M1b-03` Swift probe into minimal `adapters/swift-notifier` (`CallyardNotifier.app`) supporting OOB confirmation buttons and basic alerts + wire minimal `callyard-notify`.
-- [ ] `M2b-02`: Implement `rename`, `describe`, `find`/`whois`, agent-proposed join confirmation, atomic `/clear --reclaim` (attachment-based liveness), and two-window fence.
-- [ ] `M2b-03`: Implement multi-recipient/`@all`, rate limits/causal caps, atomic `join` events & subscriptions, and unified `short_id_registry` tombstones.
-- [ ] `M2b-04`: Implement `pause`/`resume [--drop-held]` serialized through the dispatch barrier + automated race tests (`m2b_pause_barrier_*`).
-- [ ] `M2b-05`: Implement operator-only safe non-shell `execve` event command runner + authorized operator event-stream positive/negative controls + bounded-YOLO policy tests + stalled-daemon 150 ms hook timeout & literal-shell-punctuation tests (`m2b_execve_*`, `m2b_acl_*`, `m2b_join_event_*`, `m2b_tombstone_*`).
-- [ ] `M2b-06`: Run live interactive **≥3-root + 1-subagent** Claude↔Codex qualification outside `cmux 2` and record structured verdict `docs/evidence/M2b/live-results.json`.
-- [ ] `M2b-07`: Save redacted evidence, pass `./scripts/verify-milestone.sh m2b`, update `docs/STATUS.md`, fill Review Packet, commit, tag `milestone/m2b`, and pause for operator review.
+- [x] `M2b-01`: Promote `M1b-03` Swift probe into minimal `adapters/swift-notifier` (`CallyardNotifier.app`) supporting OOB confirmation buttons and basic alerts + wire minimal `callyard-notify`.
+- [x] `M2b-02`: Implement `rename`, `describe`, `find`/`whois`, agent-proposed join confirmation, atomic `/clear --reclaim` (attachment-based liveness), and two-window fence.
+- [x] `M2b-03`: Implement multi-recipient/`@all`, rate limits/causal caps, atomic `join` events & subscriptions, and unified `short_id_registry` tombstones.
+- [x] `M2b-04`: Implement `pause`/`resume [--drop-held]` serialized through the dispatch barrier + automated race tests (`m2b_pause_barrier_*`).
+- [x] `M2b-05`: Implement operator-only safe non-shell `execve` event command runner + authorized operator event-stream positive/negative controls + bounded-YOLO policy tests + stalled-daemon 150 ms hook timeout & literal-shell-punctuation tests (`m2b_execve_*`, `m2b_acl_*`, `m2b_join_event_*`, `m2b_tombstone_*`).
+- [x] `M2b-06`: Run live interactive **≥3-root + 1-subagent** Claude↔Codex qualification outside `cmux 2` and record structured verdict `docs/evidence/M2b/live-results.json`.
+- [x] `M2b-07`: Save redacted evidence, pass `./scripts/verify-milestone.sh m2b`, update `docs/STATUS.md`, fill Review Packet, commit, tag `milestone/m2b`, and pause for operator review.
 
 ## Hard Exit Gate
 ```sh
@@ -64,10 +64,20 @@ Must pass:
 4. Valid structured `docs/evidence/M2b/live-results.json` with passing ≥3-root interactive evidence under `docs/evidence/M2b/`.
 
 ## Review Packet
-*(Populated upon completion before tagging `milestone/m2b`.)*
 
 - **Review Command:** `git diff milestone/m2a..milestone/m2b`
-- **Commit Range:** *(pending)*
-- **Verification Evidence:** *(pending)*
-- **ADRs Created / Updated:** *(pending)*
+- **Commit Range:** `milestone/m2a` (`6912ff9`)..`milestone/m2b`
+- **Verification Evidence:**
+  - [`docs/evidence/M2b/verify-m2b.log`](../evidence/M2b/verify-m2b.log) — cumulative `./scripts/verify-milestone.sh m2b` (`PASS`: `M0` + `M1a` + `M1b` + `M2a` + `M2b`, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, 75/75 executed Rust workspace tests with 0 ignored, Swift 6 `swift build`, typed `live-results.json` validator, redaction check).
+  - [`docs/evidence/M2b/live-results.json`](../evidence/M2b/live-results.json) & [`docs/evidence/M2b/live-three-roots.md`](../evidence/M2b/live-three-roots.md) — fresh live interactive ≥3-root (Claude `2.1.355` + 2× Codex `0.179.0`) + 1 native Claude subagent qualification outside `cmux 2` (`5/5` cases `all_pass: true`, `120.18 ms` internal / `124.19 ms` wall stalled-hook latency, real live `gap` packet on frozen operator subscriber across 181 monotonic events, complete live ACL denial matrix across peer C, non-descendant stale-B, and reassigned `@beta` for `show`/`reply`/`events`, real pre-submit & mid-delivery `kill -9` recovery with `1` total wire forward, verified untouched `~/.codex/*`, `~/.claude/settings.json`, and `~/.claude.json`).
+  - `/bin/bash ./scripts/test-verifier.sh` — all 6 stages passed (`M0`..`M7d` isolated/cumulative checks, 695 M1b exhaustive mutations, 430 real-evidence raw-telemetry sweeps, 9 M2b typed `live-results.json` mutations, and automated `bundle-app.sh` symlink / `..` / unrelated-`CFBundleIdentifier` refusal checks).
+- **Independent Cross-Vendor Audit Loop (6 Rounds → `VERDICT: APPROVE`):**
+  - **Rounds 1–3** (`claude-opus-5-6 --effort xhigh`, read-only; newer than `MODEL-COMPARISON.md` snapshot): resolved all High/Medium/Low findings (`H1` non-blocking stdin/stdout/stderr multiplexing & `setsid()` grandchild isolation, `M1`–`M13`, `R2-H1`, `R2-M1`–`M3`, `R2-L1`–`L10`, `R3-M1`, `R3-M2`, `R3-L1`–`L4`).
+  - **Round 4** (OpenAI `gpt-6.3-astra xhigh`, IQ 59 frontier band, read-only): identified 3 High (`R4-H1` single absolute deadline across connect/framing/reads/writes, `R4-H2` bounded inbox pagination, `R4-H3` `bundle-app.sh` safe destination & atomic staging), 8 Medium (`R4-M1` `revoked_at` deny cooldown surviving retention sweep, `R4-M2` inbox-fetched queue accounting + join-event pending cap, `R4-M3` zero-event no-ops, `R4-M4` Claude `SessionStart(source="clear")` reclaim `additionalContext`, `R4-M5` bounded non-blocking notifier polling, `R4-M6` `op_id` idempotency for guardrails/retention/confirm, `R4-M7` typed M2b live-results verifier, `R4-M8` complete live ACL matrix & refreshed evidence), and 3 Low (`R4-L1`–`L3`).
+  - **Rounds 5–6** (`claude-opus-5-6 --effort xhigh`, read-only): caught `R5-M1` inbox tier ordering/cursor visibility and `R5-L1` missing same-name `Rename` test; after remediation + `send_alert` bounded exec + `bundle-app.sh` automated tests + rollout-delta live check + fresh live probe, **Round 6 returned `VERDICT: APPROVE`**.
+- **ADRs Created / Updated:**
+  - Updated [`docs/adr/0004-broker-contracts-threat-model-and-brb-semantics.md`](../adr/0004-broker-contracts-threat-model-and-brb-semantics.md) with the single-transaction `Attempting -> Dropped` note (carried from `M2a` audit). No breaking ADR changes required; implements `ADR-0001` through `ADR-0011` (`AlertSoundPolicy` configurable, never hardcoded to `"Sosumi"`).
+- **Known Non-Blocking Follow-Ups (from Round 6 `APPROVE` notes):**
+  - **Large unfetched inbox backlog cursor repeat (Low, target before `M5`):** Following `--cursor` from a full page of >50 unfetched items can re-display newly stamped items once they transition to Tier 2 (`already-fetched`); no mail is ever lost and paging terminates cleanly. Pin a snapshot cutoff in the cursor before `M5` inbox-only harnesses.
+  - **Minor polish (non-blocking):** Refine inbox footer wording (`"view more mail"` vs `"view older mail"`), add CLI/plugin `--cursor` unit tests, resolve `claude`/`codex` binaries via `resolve_bin` in `probes/m2b/live-three-roots.py` (parity with `M1` probes), and note native macOS GUI notification button clicks were verified via dry-run binding + terminal `confirm` in `M2b` (full interactive GUI alert/Focus matrix lands in `M4`).
 - **Operator Sign-Off:** `PENDING`

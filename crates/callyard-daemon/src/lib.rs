@@ -7,6 +7,7 @@
 
 pub mod auth;
 pub mod broker;
+pub mod event_runner;
 pub mod plugin_http;
 pub mod server;
 pub mod sys;
@@ -18,6 +19,11 @@ pub use auth::{
     ActionClass, AuthDecision, GuardrailState, OperatorSurface, Principal, authorize_control_action,
 };
 pub use broker::{Broker, BrokerConfig, Clock, SocketChannel, SystemClock};
+pub use event_runner::{
+    DEFAULT_EVENT_STREAM_CAPACITY, EVENT_RUNNER_DEPTH_ENV, EventCommandRunner, EventStreamHub,
+    EventStreamSubscriber, MAX_CONCURRENT_EVENT_CMDS, MAX_EVENT_CMD_QUEUE, MAX_EVENT_CMD_RETRIES,
+    validate_event_command_spec,
+};
 pub use plugin_http::{DEFAULT_PLUGIN_ACK_TIMEOUT, PluginHub};
 pub use server::{
     BROKER_SOCK_NAME, DB_FILE_NAME, DaemonServer, HOOK_SOCK_NAME, LOCK_FILE_NAME, PLUGIN_SOCK_NAME,
@@ -34,8 +40,8 @@ pub use sys::{
     verify_pid_harness_executable,
 };
 pub use worker::{
-    BarrierPermit, DeliveryWorker, DispatchBarrier, NoopWorkerHooks, StepOutcome, WorkerStepHooks,
-    build_dispatch,
+    BarrierPermit, DeliveryWorker, DispatchBarrier, GlobalPausePermit, NoopWorkerHooks,
+    PeerDispatchPermit, StepOutcome, WorkerStepHooks, build_dispatch,
 };
 
 /// Returns the wire protocol version served by this daemon build.

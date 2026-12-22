@@ -203,6 +203,9 @@ pub enum ErrorCode {
     IdempotencyConflict,
     GuardrailsDenied,
     DeliveryUnavailable,
+    PredecessorStillActive,
+    RateLimited,
+    CausalDepthExceeded,
     Internal,
 }
 
@@ -240,9 +243,20 @@ impl RpcError {
 
     /// Creates a `ConfirmationRequired` error carrying the pending OOB prompt details.
     pub fn confirmation_required(prompt: PendingConfirmationPrompt) -> Self {
+        let safe_summary: String = crate::sanitize_inline_text(&prompt.summary)
+            .chars()
+            .map(|c| {
+                if c == '\n' || c == '\r' || c == '\t' {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .take(200)
+            .collect();
         let msg = format!(
-            "operator confirmation required: run `callyard confirm {}` from an outside operator terminal ({})",
-            prompt.confirmation_id, prompt.summary
+            "operator confirmation required: run `callyard confirm {}` from an outside operator terminal ({safe_summary})",
+            prompt.confirmation_id
         );
         Self {
             code: ErrorCode::ConfirmationRequired,
@@ -389,6 +403,18 @@ pub enum RpcMethod {
         endpoint_meta: serde_json::Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        derived_from_session_id: Option<String>,
+    },
+    SessionEnd {
+        harness: String,
+        native_session_id: String,
+        reason: String,
+        root_pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
     },
     AuthorizeCall {
         harness: String,
@@ -420,7 +446,24 @@ pub enum RpcMethod {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         confirmation_id: Option<String>,
     },
+    Rename {
+        new_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        for_member: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_id: Option<String>,
+    },
+    Describe {
+        description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        for_member: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_id: Option<String>,
+    },
     List,
+    Find {
+        term: String,
+    },
     Send {
         msg_type: MessageType,
         recipients: Vec<String>,
@@ -431,14 +474,77 @@ pub enum RpcMethod {
         body: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extra_recipients: Vec<String>,
     },
+    Subscribe {
+        event_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        for_member: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_id: Option<String>,
+    },
+    Unsubscribe {
+        event_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        for_member: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_id: Option<String>,
+    },
+    Pause {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_id: Option<String>,
+    },
+    Resume {
+        #[serde(default)]
+        drop_held: bool,
+        #[serde(default)]
+        include_dnd: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_id: Option<String>,
+    },
+    EventCmdAdd {
+        event_kind: String,
+        executable: String,
+        #[serde(default)]
+        args: Vec<String>,
+        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_output_bytes: Option<usize>,
+        #[serde(default)]
+        policy: EventCmdPolicy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_id: Option<String>,
+    },
+    EventCmdList,
+    EventCmdRemove {
+        command_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_id: Option<String>,
+    },
+    PollEvents {
+        after_seq: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    StreamEvents {
+        after_seq: i64,
+    },
+    SweepGoneMembers,
     Show {
         short_id: String,
     },
     OpLookup {
         op_id: String,
     },
-    Inbox,
+    Inbox {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+    },
     Confirm {
         confirmation_id: String,
     },
@@ -493,7 +599,76 @@ pub enum RpcMethod {
     RunRetentionSweep,
 }
 
-/// Summary of a member in the yard (`callyard list`).
+/// Failure/timeout policy for operator-configured `execve` event commands (`M2b-05`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventCmdPolicy {
+    /// Drop failed/timed-out event invocation after recording an audit entry.
+    #[default]
+    Skip,
+    /// Retry up to a bounded cap with backoff before dropping and recording an audit entry.
+    Retry,
+}
+
+impl EventCmdPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::Retry => "retry",
+        }
+    }
+}
+
+/// Operator-configured non-shell `execve` event command (`M2b-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventCommandSpec {
+    pub command_id: String,
+    pub event_kind: String,
+    pub executable: String,
+    #[serde(default)]
+    pub executable_sha256: String,
+    pub args: Vec<String>,
+    pub cwd: String,
+    pub timeout_ms: u64,
+    pub max_output_bytes: usize,
+    pub policy: EventCmdPolicy,
+    pub enabled: bool,
+    pub created_at: i64,
+}
+
+/// Verified `/clear` predecessor offered to the operator for one-step `--reclaim` (`ADR-0010`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReclaimCandidate {
+    pub old_conversation_id: String,
+    pub old_name: String,
+    pub old_description: String,
+}
+
+/// Single persisted monotonic event entry from `event_log` (`M2b-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventLogEntry {
+    pub seq: i64,
+    pub event_kind: String,
+    pub payload: serde_json::Value,
+    pub created_at: i64,
+}
+
+/// Packet pushed on an authorized live operator event stream (`StreamEvents`, `M2b-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "packet", content = "data", rename_all = "snake_case")]
+pub enum EventStreamPacket {
+    Event(EventLogEntry),
+    Gap {
+        dropped_count: usize,
+        first_missed_seq: i64,
+        last_missed_seq: i64,
+    },
+    Keepalive {
+        latest_seq: i64,
+    },
+}
+
+/// Summary of a member in the yard (`callyard list` / `callyard find`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberSummary {
     pub name: String,
@@ -509,6 +684,18 @@ pub struct MemberSummary {
     pub membership_epoch: i64,
     pub attachment_gen: i64,
     pub cwd: String,
+    #[serde(default)]
+    pub machine_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+    #[serde(default)]
+    pub attachment_state: String,
+    #[serde(default)]
+    pub joined_at: i64,
+    #[serde(default)]
+    pub last_seen_at: i64,
 }
 
 /// Per-recipient delivery status shown to the message sender or operator in `callyard show <id>`.
@@ -593,6 +780,13 @@ pub enum RpcResult {
         attachment_gen: i64,
         hook_token: String,
         already_joined_as: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reclaim_candidate: Option<ReclaimCandidate>,
+    },
+    SessionEnded {
+        conversation_id: String,
+        detached_attachments: usize,
+        clear_lineage_recorded: bool,
     },
     CallTicket {
         ticket: String,
@@ -606,15 +800,72 @@ pub enum RpcResult {
         description: String,
         guardrails_mode: GuardrailMode,
         isolation: IsolationBoundary,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        join_event_short_id: Option<String>,
+        #[serde(default)]
+        join_event_notified: usize,
+        #[serde(default)]
+        reclaimed: bool,
     },
     Left {
         name: String,
         conversation_id: String,
         membership_epoch: i64,
     },
+    Renamed {
+        old_name: String,
+        new_name: String,
+        conversation_id: String,
+        membership_epoch: i64,
+    },
+    Described {
+        name: String,
+        description: String,
+        conversation_id: String,
+        membership_epoch: i64,
+    },
     MemberList {
         guardrails_mode: GuardrailMode,
         members: Vec<MemberSummary>,
+    },
+    Subscribed {
+        member_name: String,
+        event_kind: String,
+        already_subscribed: bool,
+    },
+    Unsubscribed {
+        member_name: String,
+        event_kind: String,
+        removed: bool,
+    },
+    Paused {
+        paused: bool,
+        reason: Option<String>,
+        held_count: usize,
+        in_flight_delivery_ids: Vec<String>,
+    },
+    Resumed {
+        paused: bool,
+        released_count: usize,
+        dropped_count: usize,
+        expired_count: usize,
+        dnd_preserved_count: usize,
+    },
+    EventCommandAdded(EventCommandSpec),
+    EventCommandList {
+        commands: Vec<EventCommandSpec>,
+    },
+    EventCommandRemoved {
+        command_id: String,
+        removed: bool,
+    },
+    EventPollResult {
+        events: Vec<EventLogEntry>,
+        latest_seq: i64,
+        gap_dropped: usize,
+    },
+    GoneSweepSummary {
+        marked_gone: usize,
     },
     MessageSent {
         msg_id: String,
@@ -656,6 +907,12 @@ pub enum RpcResult {
     Inbox {
         member_name: String,
         items: Vec<InboxItem>,
+        #[serde(default)]
+        has_more: bool,
+        #[serde(default)]
+        remaining_count: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
     },
     Confirmed {
         confirmation_id: String,

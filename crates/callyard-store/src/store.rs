@@ -7,10 +7,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use callyard_protocol::{
-    DEFAULT_INLINE_BODY_LIMIT, DeliveryStatus, GuardrailMode, HoldFlags, InboxItem,
-    IsolationBoundary, MAX_JOIN_DESC_BYTES, MemberSummary, MessageType, PendingConfirmationPrompt,
-    RecipientDeliveryView, RetentionSweepSummary, classify_isolation, format_incoming_message,
-    format_operator_notice, sanitize_inline_text, sha256_hex,
+    DEFAULT_INLINE_BODY_LIMIT, DeliveryStatus, EventCmdPolicy, EventCommandSpec, EventLogEntry,
+    GuardrailMode, HoldFlags, InboxItem, IsolationBoundary, MAX_JOIN_DESC_BYTES, MemberSummary,
+    MessageType, PendingConfirmationPrompt, RecipientDeliveryView, ReclaimCandidate,
+    RetentionSweepSummary, classify_isolation, format_incoming_message, format_join_event,
+    format_operator_notice, sanitize_inline_text, sha256_hex, wildcard_matches,
 };
 use rand::Rng;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -31,6 +32,96 @@ pub const DEFAULT_CONFIRMATION_TTL_SECS: i64 = 10 * 60;
 
 /// Default TTL for single-use `PreToolUse` call tickets (60 seconds).
 pub const DEFAULT_CALL_TICKET_TTL_SECS: i64 = 60;
+
+/// Default TTL for `@all` broadcast messages (`SPEC.md` L36: broadcasts expire sooner — 1 hour).
+pub const DEFAULT_BROADCAST_TTL_SECS: i64 = 60 * 60;
+
+/// Default TTL for registry `join` events (`SPEC.md` L45: events expire quickly — 10 minutes).
+pub const DEFAULT_EVENT_TTL_SECS: i64 = 10 * 60;
+
+/// Days an offline member remains reserved before housekeeping marks it `'gone'` (`SPEC.md` L117).
+pub const DEFAULT_GONE_AFTER_DAYS: i64 = 30;
+
+/// Configurable rate-limit, fan-out, queue-depth, and causal-depth limits (`SPEC.md` L36/L57, `M2b-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimitPolicy {
+    pub max_causal_depth: i64,
+    pub pair_window_secs: i64,
+    pub pair_max_messages: usize,
+    pub broadcast_window_secs: i64,
+    pub broadcast_max_messages: usize,
+    pub max_recipients_per_msg: usize,
+    pub max_pending_per_recipient: usize,
+}
+
+impl Default for RateLimitPolicy {
+    fn default() -> Self {
+        Self {
+            max_causal_depth: 8,
+            pair_window_secs: 60,
+            pair_max_messages: 20,
+            broadcast_window_secs: 300,
+            broadcast_max_messages: 3,
+            max_recipients_per_msg: 64,
+            max_pending_per_recipient: 200,
+        }
+    }
+}
+
+/// Default cooldown window (seconds) after an operator denies a pending OOB confirmation
+/// (`R3-L1`, `R4-M1`).
+pub const CONFIRMATION_DENY_COOLDOWN_SECS: i64 = 30;
+
+/// Maximum number of items returned by a single bounded `fetch_inbox` call (`R4-H2`).
+pub const MAX_INBOX_PAGE_ITEMS: usize = 50;
+
+/// Maximum serialized JSON payload size of an `InboxItem` array returned by `fetch_inbox` (`R4-H2`).
+/// Kept well below the 1 MiB UDS RPC frame limit so framing can never fail after stamping `inbox_fetched_at`.
+pub const MAX_INBOX_PAGE_BYTES: usize = 512 * 1024;
+
+/// Bounded page returned by [`Store::fetch_inbox`] (`R4-H2`, `R5-M1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxPage {
+    pub items: Vec<InboxItem>,
+    pub has_more: bool,
+    pub remaining_count: usize,
+    pub next_cursor: Option<String>,
+}
+
+/// Outcome of an atomic join (or `/clear --reclaim`) transaction including any emitted `join` event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinedOutcome {
+    pub membership: MembershipRecord,
+    pub join_event_short_id: Option<String>,
+    pub join_event_notified: usize,
+    pub reclaimed: bool,
+    pub already_joined: bool,
+    pub description_changed: bool,
+}
+
+/// Outcome of handling a harness `SessionEnd` event (`ADR-0010`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionEndOutcome {
+    pub conversation_id: String,
+    pub detached_attachments: usize,
+    pub clear_lineage_recorded: bool,
+}
+
+/// Outcome of an atomic `pause` transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseOutcome {
+    pub held_count: usize,
+    pub in_flight_delivery_ids: Vec<String>,
+}
+
+/// Outcome of an atomic `resume` transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeOutcome {
+    pub released_count: usize,
+    pub dropped_count: usize,
+    pub expired_count: usize,
+    pub dnd_preserved_count: usize,
+}
 
 /// Default delivery lane for peer messages (`type 1..=3`, `6`) vs operator notices (`type 5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +170,8 @@ pub struct RegisterSessionParams {
     pub git_branch: Option<String>,
     pub model: Option<String>,
     pub endpoint_meta: serde_json::Value,
+    pub start_source: Option<String>,
+    pub derived_from_session_id: Option<String>,
     pub now: i64,
 }
 
@@ -90,6 +183,7 @@ pub struct RegisteredAttachment {
     pub attachment_gen: i64,
     pub hook_token: String,
     pub already_joined_as: Option<String>,
+    pub reclaim_candidate: Option<ReclaimCandidate>,
 }
 
 /// Stored active or historical attachment record.
@@ -135,7 +229,9 @@ pub struct CreateMessageParams {
     pub causal_depth: i64,
     pub body: String,
     pub recipients: Vec<(String, i64, String)>, // (conv_id, epoch, name)
+    pub is_broadcast: bool,
     pub brb_run_id: Option<String>,
+    pub ttl_secs: Option<i64>,
     pub now: i64,
 }
 
@@ -255,6 +351,10 @@ pub enum IdempotentOutcome<T> {
 }
 
 impl<T> IdempotentOutcome<T> {
+    pub const fn is_executed(&self) -> bool {
+        matches!(self, Self::Executed(_))
+    }
+
     pub fn into_inner(self) -> T {
         match self {
             Self::Executed(v) | Self::Replayed(v) => v,
@@ -412,6 +512,92 @@ impl Store {
             )));
         }
         self.set_meta("retention_days", &days.to_string())
+    }
+
+    /// Atomically consumes any pending OOB confirmation and applies a guardrails mode change
+    /// (revoking non-standard grants when returning to `Standard`) inside an existing SQLite transaction
+    /// so idempotent `op_id` execution commits atomically (`R4-M6`).
+    pub fn apply_guardrails_mode_in_tx(
+        tx: &Transaction<'_>,
+        new_mode: GuardrailMode,
+        consume_confirm: Option<(&str, &str, &str)>,
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        if let Some((cid, ak, sha)) = consume_confirm {
+            Self::consume_confirmation_tx(tx, cid, ak, sha, now)?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('guardrails_mode', ?1)",
+            [new_mode.as_str()],
+        )?;
+        let revoked = if new_mode == GuardrailMode::Standard {
+            let p = tx.execute(
+                "UPDATE operator_passes SET revoked_at = ?1 WHERE revoked_at IS NULL",
+                [now],
+            )?;
+            let c = tx.execute(
+                "UPDATE pending_confirmations
+                 SET status = 'revoked'
+                 WHERE status IN ('pending', 'confirmed')",
+                [],
+            )?;
+            p + c
+        } else {
+            0
+        };
+        Ok(revoked)
+    }
+
+    /// Atomically consumes any pending OOB confirmation and applies a guardrails mode change
+    /// (revoking non-standard grants when returning to `Standard`) in ONE SQLite transaction (`Low #1`).
+    pub fn apply_guardrails_mode_tx(
+        &self,
+        new_mode: GuardrailMode,
+        consume_confirm: Option<(&str, &str, &str)>,
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let revoked = Self::apply_guardrails_mode_in_tx(&tx, new_mode, consume_confirm, now)?;
+        tx.commit()?;
+        Ok(revoked)
+    }
+
+    /// Atomically consumes any pending OOB confirmation and updates `retention_days` inside an
+    /// existing SQLite transaction (`R4-M6`).
+    pub fn set_retention_days_in_tx(
+        tx: &Transaction<'_>,
+        days: u32,
+        consume_confirm: Option<(&str, &str, &str)>,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        if days == 0 || days > 3650 {
+            return Err(StoreError::InvalidState(format!(
+                "retention_days `{days}` out of valid range 1..=3650"
+            )));
+        }
+        if let Some((cid, ak, sha)) = consume_confirm {
+            Self::consume_confirmation_tx(tx, cid, ak, sha, now)?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('retention_days', ?1)",
+            [days.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically consumes any pending OOB confirmation and updates `retention_days` in ONE SQLite tx (`Low #1`).
+    pub fn set_retention_days_with_confirm(
+        &self,
+        days: u32,
+        consume_confirm: Option<(&str, &str, &str)>,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        Self::set_retention_days_in_tx(&tx, days, consume_confirm, now)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn is_paused(&self) -> Result<bool, StoreError> {
@@ -807,6 +993,94 @@ impl Store {
             )?;
         }
 
+        // Same-process `/clear` predecessor pairing (`ADR-0010`): when `SessionStart(source="clear")`
+        // arrives from a verified PID that just emitted `SessionEnd(reason="clear")`, pair
+        // `new_conv_id -> old_conv_id` (cross-checked against `derived_from_session_id` when
+        // supplied) and offer one-step `--reclaim`. Never pairs forks or already-joined sessions!
+        let mut reclaim_candidate: Option<ReclaimCandidate> = None;
+        if already_joined_as.is_none()
+            && p.start_source.as_deref() == Some("clear")
+            && p.root_pid > 0
+        {
+            let pending: Option<(String, String, String, String, i64)> = tx
+                .query_row(
+                    "SELECT old_conversation_id, old_native_id, old_name, old_description, ended_at
+                     FROM pending_clear_lineage
+                     WHERE harness = ?1 AND root_pid = ?2",
+                    params![p.harness, i64::from(p.root_pid)],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+
+            if let Some((old_conv_id, old_native_id, old_name, old_description, ended_at)) = pending
+            {
+                let fresh = p.now.saturating_sub(ended_at) <= 120;
+                let derived_ok = p
+                    .derived_from_session_id
+                    .as_deref()
+                    .is_none_or(|d| d == old_native_id);
+                if fresh && derived_ok && old_conv_id != conversation_id {
+                    tx.execute(
+                        "UPDATE conversations SET cleared_from_conv_id = ?1, updated_at = ?2
+                         WHERE conversation_id = ?3",
+                        params![old_conv_id, p.now, conversation_id],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM pending_clear_lineage WHERE harness = ?1 AND root_pid = ?2",
+                        params![p.harness, i64::from(p.root_pid)],
+                    )?;
+                    reclaim_candidate = Some(ReclaimCandidate {
+                        old_conversation_id: old_conv_id,
+                        old_name,
+                        old_description,
+                    });
+                }
+            } else if let Some(derived_sid) = p.derived_from_session_id.as_deref()
+                && let Some(old_conv_id) = tx
+                    .query_row(
+                        "SELECT conversation_id FROM conversations
+                         WHERE harness = ?1 AND profile_ns = ?2 AND native_id = ?3",
+                        params![p.harness, p.profile_ns, derived_sid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                && old_conv_id != conversation_id
+            {
+                // Record verified `derived-from` (`via: "clear"`) predecessor even if `SessionEnd`
+                // has not fired or predecessor is still attached, so `--reclaim` enforces
+                // attachment-based liveness (`PredecessorStillActive` per `ADR-0010`)!
+                tx.execute(
+                    "UPDATE conversations SET cleared_from_conv_id = ?1, updated_at = ?2
+                     WHERE conversation_id = ?3",
+                    params![old_conv_id, p.now, conversation_id],
+                )?;
+                // If the verified predecessor is already detached with an offline membership,
+                // surface the reclaim offer here too (`R4-M4`, `ADR-0010`).
+                let old_has_active_att: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM attachments WHERE conversation_id = ?1 AND active = 1)",
+                    [&old_conv_id],
+                    |r| r.get(0),
+                )?;
+                if !old_has_active_att
+                    && let Some((old_name, old_description)) = tx
+                        .query_row(
+                            "SELECT name, description FROM memberships
+                             WHERE conversation_id = ?1 AND status = 'offline'
+                             ORDER BY epoch DESC LIMIT 1",
+                            [&old_conv_id],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                        )
+                        .optional()?
+                {
+                    reclaim_candidate = Some(ReclaimCandidate {
+                        old_conversation_id: old_conv_id,
+                        old_name,
+                        old_description,
+                    });
+                }
+            }
+        }
+
         tx.commit()?;
         Ok(RegisteredAttachment {
             conversation_id,
@@ -814,7 +1088,111 @@ impl Store {
             attachment_gen,
             hook_token,
             already_joined_as,
+            reclaim_candidate,
         })
+    }
+
+    /// Handles a harness `SessionEnd` lifecycle hook (`ADR-0010`): immediately detaches active
+    /// attachments on `native_session_id`, transitions membership to `offline` when zero active
+    /// attachments remain, and records same-PID clear lineage when `reason == "clear"`.
+    pub fn record_session_end(
+        &self,
+        harness: &str,
+        native_session_id: &str,
+        reason: &str,
+        root_pid: u32,
+        now: i64,
+    ) -> Result<SessionEndOutcome, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        let conv_id: Option<String> = tx
+            .query_row(
+                "SELECT conversation_id FROM conversations
+                 WHERE harness = ?1 AND native_id = ?2
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![harness, native_session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(conv_id) = conv_id else {
+            return Err(StoreError::NotFound(format!(
+                "conversation `{native_session_id}` for harness `{harness}` not found"
+            )));
+        };
+
+        let detached = if root_pid > 0 {
+            tx.execute(
+                "UPDATE attachments SET active = 0, state = 'detached', updated_at = ?1
+                 WHERE conversation_id = ?2 AND active = 1 AND root_pid = ?3",
+                params![now, conv_id, i64::from(root_pid)],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE attachments SET active = 0, state = 'detached', updated_at = ?1
+                 WHERE conversation_id = ?2 AND active = 1",
+                params![now, conv_id],
+            )?
+        };
+
+        let still_active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attachments WHERE conversation_id = ?1 AND active = 1)",
+            [&conv_id],
+            |r| r.get(0),
+        )?;
+        if !still_active {
+            tx.execute(
+                "UPDATE memberships SET status = 'offline'
+                 WHERE conversation_id = ?1 AND status = 'active'",
+                [&conv_id],
+            )?;
+        }
+
+        let mut clear_lineage_recorded = false;
+        if detached > 0
+            && reason.eq_ignore_ascii_case("clear")
+            && root_pid > 0
+            && let Some(live) = get_live_membership_conn(&tx, &conv_id)?
+        {
+            tx.execute(
+                "INSERT OR REPLACE INTO pending_clear_lineage
+                    (harness, root_pid, old_conversation_id, old_native_id, old_name, old_description, ended_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    harness,
+                    i64::from(root_pid),
+                    conv_id,
+                    native_session_id,
+                    live.name,
+                    live.description,
+                    now
+                ],
+            )?;
+            clear_lineage_recorded = true;
+        }
+
+        tx.commit()?;
+        Ok(SessionEndOutcome {
+            conversation_id: conv_id,
+            detached_attachments: detached,
+            clear_lineage_recorded,
+        })
+    }
+
+    /// Returns the verified `/clear` predecessor conversation ID recorded on `conversation_id`, if any.
+    pub fn get_clear_predecessor(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT cleared_from_conv_id FROM conversations WHERE conversation_id = ?1",
+            [conversation_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(Option::flatten)
+        .map_err(StoreError::from)
     }
 
     /// Looks up an attachment by `attachment_id` (active or superseded).
@@ -1166,6 +1544,27 @@ impl Store {
         Ok(rec)
     }
 
+    /// Transactional join helper returning full join/reclaim/event metadata (`M2b-02`, `M2b-03`).
+    pub fn join_conversation_with_events_tx(
+        tx: &Transaction<'_>,
+        conversation_id: &str,
+        name: Option<&str>,
+        description: &str,
+        reclaim: bool,
+        max_pending_per_recipient: usize,
+        now: i64,
+    ) -> Result<JoinedOutcome, StoreError> {
+        join_conversation_with_events_tx(
+            tx,
+            conversation_id,
+            name,
+            description,
+            reclaim,
+            max_pending_per_recipient,
+            now,
+        )
+    }
+
     /// Transactional join helper for idempotent broker calls.
     pub fn join_conversation_tx(
         tx: &Transaction<'_>,
@@ -1175,7 +1574,387 @@ impl Store {
         reclaim: bool,
         now: i64,
     ) -> Result<MembershipRecord, StoreError> {
-        join_conversation_tx(tx, conversation_id, name, description, reclaim, now)
+        join_conversation_with_events_tx(
+            tx,
+            conversation_id,
+            Some(name),
+            description,
+            reclaim,
+            RateLimitPolicy::default().max_pending_per_recipient,
+            now,
+        )
+        .map(|o| o.membership)
+    }
+
+    /// Atomically renames a live membership while preserving `(conversation_id, epoch)`.
+    pub fn rename_membership_tx(
+        tx: &Transaction<'_>,
+        conversation_id: &str,
+        new_name: &str,
+        now: i64,
+    ) -> Result<(String, MembershipRecord), StoreError> {
+        let rec = get_live_membership_conn(tx, conversation_id)?.ok_or_else(|| {
+            StoreError::NotFound(format!(
+                "conversation `{conversation_id}` is not currently joined"
+            ))
+        })?;
+        let old_name = rec.name.clone();
+        if old_name == new_name {
+            return Ok((old_name, rec));
+        }
+        let clash: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM memberships
+                WHERE name = ?1 AND status IN ('active', 'offline')
+                  AND NOT (conversation_id = ?2 AND epoch = ?3)
+            )",
+            params![new_name, conversation_id, rec.epoch],
+            |r| r.get(0),
+        )?;
+        if clash {
+            return Err(StoreError::NameConflict {
+                name: new_name.to_string(),
+            });
+        }
+        tx.execute(
+            "UPDATE memberships SET name = ?1 WHERE conversation_id = ?2 AND epoch = ?3",
+            params![new_name, conversation_id, rec.epoch],
+        )?;
+        let _ = tx.execute(
+            "UPDATE conversations SET updated_at = ?1 WHERE conversation_id = ?2",
+            params![now, conversation_id],
+        );
+        Ok((
+            old_name,
+            MembershipRecord {
+                name: new_name.to_string(),
+                ..rec
+            },
+        ))
+    }
+
+    /// Atomically updates a live membership's description while preserving `(conversation_id, epoch)`.
+    pub fn describe_membership_tx(
+        tx: &Transaction<'_>,
+        conversation_id: &str,
+        description: &str,
+        now: i64,
+    ) -> Result<MembershipRecord, StoreError> {
+        let rec = get_live_membership_conn(tx, conversation_id)?.ok_or_else(|| {
+            StoreError::NotFound(format!(
+                "conversation `{conversation_id}` is not currently joined"
+            ))
+        })?;
+        let clean = sanitize_join_description(description);
+        tx.execute(
+            "UPDATE memberships SET description = ?1 WHERE conversation_id = ?2 AND epoch = ?3",
+            params![clean, conversation_id, rec.epoch],
+        )?;
+        let _ = tx.execute(
+            "UPDATE conversations SET updated_at = ?1 WHERE conversation_id = ?2",
+            params![now, conversation_id],
+        );
+        Ok(MembershipRecord {
+            description: clean,
+            ..rec
+        })
+    }
+
+    /// Subscribes a live membership `(conversation_id, epoch)` to `event_kind` (`"join"` in `M2b`).
+    pub fn subscribe_tx(
+        tx: &Transaction<'_>,
+        conversation_id: &str,
+        event_kind: &str,
+        now: i64,
+    ) -> Result<(MembershipRecord, bool), StoreError> {
+        if event_kind != "join" {
+            return Err(StoreError::InvalidState(format!(
+                "unsupported registry event kind `{event_kind}` (supported: `join`)"
+            )));
+        }
+        let rec = get_live_membership_conn(tx, conversation_id)?.ok_or_else(|| {
+            StoreError::NotFound(format!(
+                "conversation `{conversation_id}` is not currently joined"
+            ))
+        })?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO subscriptions
+                (conversation_id, membership_epoch, event_kind, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![conversation_id, rec.epoch, event_kind, now],
+        )?;
+        Ok((rec, inserted == 0))
+    }
+
+    /// Unsubscribes a live membership from `event_kind`.
+    pub fn unsubscribe_tx(
+        tx: &Transaction<'_>,
+        conversation_id: &str,
+        event_kind: &str,
+    ) -> Result<(MembershipRecord, bool), StoreError> {
+        if event_kind != "join" {
+            return Err(StoreError::InvalidState(format!(
+                "unsupported registry event kind `{event_kind}` (supported: `join`)"
+            )));
+        }
+        let rec = get_live_membership_conn(tx, conversation_id)?.ok_or_else(|| {
+            StoreError::NotFound(format!(
+                "conversation `{conversation_id}` is not currently joined"
+            ))
+        })?;
+        let deleted = tx.execute(
+            "DELETE FROM subscriptions
+             WHERE conversation_id = ?1 AND membership_epoch = ?2 AND event_kind = ?3",
+            params![conversation_id, rec.epoch, event_kind],
+        )?;
+        Ok((rec, deleted > 0))
+    }
+
+    /// Lists active subscription event kinds for a conversation epoch.
+    pub fn list_subscriptions(
+        &self,
+        conversation_id: &str,
+        epoch: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT event_kind FROM subscriptions
+             WHERE conversation_id = ?1 AND membership_epoch = ?2
+             ORDER BY event_kind ASC",
+        )?;
+        let kinds = stmt
+            .query_map(params![conversation_id, epoch], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(kinds)
+    }
+
+    /// Atomically pauses yard peer/event delivery (`M2b-04`, called strictly under global pause barrier).
+    pub fn pause_yard_tx(
+        tx: &Transaction<'_>,
+        reason: Option<&str>,
+        now: i64,
+    ) -> Result<PauseOutcome, StoreError> {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('paused', '1')",
+            [],
+        )?;
+        let clean_reason = reason.map(sanitize_inline_text).unwrap_or_default();
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('paused_reason', ?1)",
+            [&clean_reason],
+        )?;
+        let next_epoch: i64 = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'pause_epoch'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+            + 1;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('pause_epoch', ?1)",
+            [next_epoch.to_string()],
+        )?;
+
+        // Hold all pre-attempting peer deliveries orthogonally (including `claimed` rows not yet
+        // past the dispatch barrier) without touching `held_dnd` or `operator_priority` (Type-5) notices!
+        let held_count = tx.execute(
+            "UPDATE deliveries
+             SET held_paused = 1, updated_at = ?1
+             WHERE lane = 'peer'
+               AND status IN ('stored', 'claimed', 'failed_retryable')
+               AND held_paused = 0",
+            [now],
+        )?;
+
+        let mut stmt = tx.prepare(
+            "SELECT delivery_id FROM deliveries
+             WHERE lane = 'peer' AND status = 'attempting'
+             ORDER BY created_at ASC, recipient_seq ASC",
+        )?;
+        let in_flight_delivery_ids = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        drop(stmt);
+
+        Ok(PauseOutcome {
+            held_count,
+            in_flight_delivery_ids,
+        })
+    }
+
+    /// Atomically resumes paused yard delivery, rechecking TTL & membership and honoring
+    /// orthogonal `HoldFlags` (`paused` vs `dnd`, `ADR-0004`, `M2b-04`).
+    #[allow(clippy::too_many_lines)]
+    pub fn resume_yard_tx(
+        tx: &Transaction<'_>,
+        drop_held: bool,
+        include_dnd: bool,
+        now: i64,
+    ) -> Result<ResumeOutcome, StoreError> {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('paused', '0')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('paused_reason', '')",
+            [],
+        )?;
+
+        // 1. Expire any held deliveries (including `claimed` rows marked held during pause, `M9`)
+        //    whose parent message TTL has elapsed.
+        let expired_count = tx.execute(
+            "UPDATE deliveries
+             SET status = 'expired', held_paused = 0, claim_owner = NULL, daemon_gen = NULL,
+                 expected_attachment_gen = NULL, updated_at = ?1
+             WHERE lane = 'peer'
+               AND status IN ('stored', 'claimed', 'failed_retryable')
+               AND (held_paused = 1 OR (?2 = 1 AND held_dnd = 1))
+               AND EXISTS (
+                   SELECT 1 FROM messages m
+                   WHERE m.msg_id = deliveries.msg_id AND m.expires_at <= ?1
+               )",
+            params![now, i64::from(drop_held && include_dnd)],
+        )?;
+
+        // 2. Drop any held deliveries whose recipient membership is no longer live.
+        let departed_dropped = tx.execute(
+            "UPDATE deliveries
+             SET status = 'dropped', held_paused = 0, claim_owner = NULL, daemon_gen = NULL,
+                 expected_attachment_gen = NULL, updated_at = ?1
+             WHERE lane = 'peer'
+               AND status IN ('stored', 'claimed', 'failed_retryable')
+               AND (held_paused = 1 OR (?2 = 1 AND held_dnd = 1))
+               AND NOT EXISTS (
+                   SELECT 1 FROM memberships mem
+                   WHERE mem.conversation_id = deliveries.recipient_conv_id
+                     AND mem.epoch = deliveries.recipient_epoch
+                     AND mem.status IN ('active', 'offline')
+               )",
+            params![now, i64::from(drop_held && include_dnd)],
+        )?;
+
+        let (released_count, dropped_count, dnd_preserved_count) = if drop_held {
+            let dropped = if include_dnd {
+                tx.execute(
+                    "UPDATE deliveries
+                     SET status = 'dropped', held_paused = 0, held_dnd = 0, claim_owner = NULL,
+                         daemon_gen = NULL, expected_attachment_gen = NULL, updated_at = ?1
+                     WHERE lane = 'peer'
+                       AND status IN ('stored', 'claimed', 'failed_retryable')
+                       AND (held_paused = 1 OR held_dnd = 1)",
+                    [now],
+                )?
+            } else {
+                // Drop ONLY `paused && !dnd`; clear `held_paused` on `paused && dnd` while preserving `held_dnd = 1`!
+                let d = tx.execute(
+                    "UPDATE deliveries
+                     SET status = 'dropped', held_paused = 0, claim_owner = NULL,
+                         daemon_gen = NULL, expected_attachment_gen = NULL, updated_at = ?1
+                     WHERE lane = 'peer'
+                       AND status IN ('stored', 'claimed', 'failed_retryable')
+                       AND held_paused = 1
+                       AND held_dnd = 0",
+                    [now],
+                )?;
+                let preserved = tx.execute(
+                    "UPDATE deliveries
+                     SET held_paused = 0, updated_at = ?1
+                     WHERE lane = 'peer'
+                       AND status IN ('stored', 'claimed', 'failed_retryable')
+                       AND held_paused = 1
+                       AND held_dnd = 1",
+                    [now],
+                )?;
+                return Ok(ResumeOutcome {
+                    released_count: 0,
+                    dropped_count: departed_dropped + d,
+                    expired_count,
+                    dnd_preserved_count: preserved,
+                });
+            };
+            (0usize, departed_dropped + dropped, 0usize)
+        } else {
+            let released = tx.execute(
+                "UPDATE deliveries
+                 SET held_paused = 0, updated_at = ?1
+                 WHERE lane = 'peer'
+                   AND status IN ('stored', 'claimed', 'failed_retryable')
+                   AND held_paused = 1
+                   AND held_dnd = 0",
+                [now],
+            )?;
+            let preserved = tx.execute(
+                "UPDATE deliveries
+                 SET held_paused = 0, updated_at = ?1
+                 WHERE lane = 'peer'
+                   AND status IN ('stored', 'claimed', 'failed_retryable')
+                   AND held_paused = 1
+                   AND held_dnd = 1",
+                [now],
+            )?;
+            (released, departed_dropped, preserved)
+        };
+
+        Ok(ResumeOutcome {
+            released_count,
+            dropped_count,
+            expired_count,
+            dnd_preserved_count,
+        })
+    }
+
+    /// Marks offline memberships absent for >= 30 days as `'gone'`, freeing their handle name
+    /// while preserving message history and preventing a returning session from reclaiming the name
+    /// or displacing a new owner (`SPEC.md` L117, `M2b-02`).
+    pub fn sweep_gone_members(&self, now: i64) -> Result<usize, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let cutoff = now.saturating_sub(DEFAULT_GONE_AFTER_DAYS.saturating_mul(86_400));
+
+        let mut stmt = tx.prepare(
+            "SELECT m.conversation_id, m.epoch
+             FROM memberships m
+             JOIN conversations c ON c.conversation_id = m.conversation_id
+             WHERE m.status = 'offline'
+               AND NOT EXISTS (
+                   SELECT 1 FROM attachments a
+                   WHERE a.conversation_id = m.conversation_id AND a.active = 1
+               )
+               AND COALESCE(
+                   (SELECT MAX(a2.updated_at) FROM attachments a2 WHERE a2.conversation_id = m.conversation_id),
+                   c.updated_at,
+                   m.joined_at
+               ) <= ?1",
+        )?;
+        let stale: Vec<(String, i64)> = stmt
+            .query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut count = 0usize;
+        for (cid, epoch) in &stale {
+            count += tx.execute(
+                "UPDATE memberships SET status = 'gone', left_at = COALESCE(left_at, ?1)
+                 WHERE conversation_id = ?2 AND epoch = ?3 AND status = 'offline'",
+                params![now, cid, epoch],
+            )?;
+            tx.execute(
+                "DELETE FROM subscriptions WHERE conversation_id = ?1 AND membership_epoch = ?2",
+                params![cid, epoch],
+            )?;
+            // Close open obligations for 30-day-gone recipients so old bodies aren't pinned forever (`Low #2`).
+            tx.execute(
+                "UPDATE request_obligations
+                 SET state = 'closed_unreplied', updated_at = ?1
+                 WHERE recipient_conv_id = ?2 AND recipient_epoch = ?3 AND state = 'open'",
+                params![now, cid, epoch],
+            )?;
+        }
+        tx.commit()?;
+        Ok(count)
     }
 
     /// Leaves an active/offline membership for `conversation_id`, marking status `'left'`
@@ -1210,6 +1989,19 @@ impl Store {
         get_live_membership_conn(&conn, conversation_id)
     }
 
+    /// Returns the highest membership epoch ever assigned to `conversation_id` (`0` if never joined),
+    /// so OOB confirmation bindings detect any intervening join/leave cycle even when the session
+    /// is currently unjoined (`ADR-0004`, `M2b-01`).
+    pub fn latest_membership_epoch(&self, conversation_id: &str) -> Result<i64, StoreError> {
+        let conn = self.lock()?;
+        let max_epoch: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(epoch), 0) FROM memberships WHERE conversation_id = ?1",
+            [conversation_id],
+            |r| r.get(0),
+        )?;
+        Ok(max_epoch)
+    }
+
     /// Looks up a live (`active` or `offline`) member by handle name.
     pub fn get_live_membership_by_name(
         &self,
@@ -1229,16 +2021,26 @@ impl Store {
         .map_err(StoreError::from)
     }
 
-    /// Lists all active and offline members with their latest attachment & isolation classification.
+    /// Lists all active and offline members with full `SPEC.md` directory fields & isolation classification.
     pub fn list_members(&self) -> Result<Vec<MemberSummary>, StoreError> {
         let conn = self.lock()?;
+        let machine_id: String = conn
+            .query_row("SELECT value FROM meta WHERE key = 'machine_id'", [], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .unwrap_or_default();
         let mut stmt = conn.prepare(
             "SELECT m.name, m.description, m.status, c.harness,
                     COALESCE(a.harness_version, 'unknown'),
                     COALESCE(a.sandbox_mode, 'default'),
                     COALESCE(a.permission_mode, 'default'),
                     c.conversation_id, c.native_id, m.epoch,
-                    COALESCE(a.attachment_gen, 0), c.cwd
+                    COALESCE(a.attachment_gen, 0), c.cwd,
+                    c.model, c.git_branch,
+                    COALESCE(a.state, CASE WHEN m.status = 'offline' THEN 'offline' ELSE 'idle' END),
+                    m.joined_at,
+                    COALESCE(a.updated_at, c.updated_at, m.joined_at)
              FROM memberships m
              JOIN conversations c ON c.conversation_id = m.conversation_id
              LEFT JOIN attachments a ON a.conversation_id = m.conversation_id AND a.active = 1
@@ -1266,10 +2068,50 @@ impl Store {
                     membership_epoch: r.get(9)?,
                     attachment_gen: r.get(10)?,
                     cwd: r.get(11)?,
+                    machine_id: machine_id.clone(),
+                    model: r.get(12)?,
+                    git_branch: r.get(13)?,
+                    attachment_state: r.get(14)?,
+                    joined_at: r.get(15)?,
+                    last_seen_at: r.get(16)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Searches members per `SPEC.md` L106 (`find`/`whois`):
+    /// - Exact case-insensitive name match returns ONLY that sole member.
+    /// - Otherwise wildcard/substring matches on name and description (handling literal `*`),
+    ///   with name matches ranked before description-only matches.
+    pub fn find_members(&self, term: &str) -> Result<Vec<MemberSummary>, StoreError> {
+        let trimmed = term.trim();
+        let all = self.list_members()?;
+        if trimmed.is_empty() {
+            return Ok(all);
+        }
+        let exact_target = trimmed.strip_prefix('@').unwrap_or(trimmed);
+        if !exact_target.contains('*')
+            && !exact_target.contains('?')
+            && let Some(exact) = all
+                .iter()
+                .find(|m| m.name.eq_ignore_ascii_case(exact_target))
+        {
+            return Ok(vec![exact.clone()]);
+        }
+
+        let pat = trimmed.strip_prefix('@').unwrap_or(trimmed);
+        let mut name_matches = Vec::new();
+        let mut desc_matches = Vec::new();
+        for m in all {
+            if wildcard_matches(pat, &m.name) {
+                name_matches.push(m);
+            } else if wildcard_matches(pat, &m.description) {
+                desc_matches.push(m);
+            }
+        }
+        name_matches.extend(desc_matches);
+        Ok(name_matches)
     }
 
     /// Increments `compaction_epoch` for a joined conversation (`ADR-0009`).
@@ -1416,6 +2258,94 @@ impl Store {
         Ok(resolved)
     }
 
+    /// Enforces causal-depth, fan-out, broadcast, per-pair burst, and recipient queue-depth
+    /// rate limits inside the commit transaction (`SPEC.md` L36/L57, `M2b-03`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_rate_limits_tx(
+        tx: &Transaction<'_>,
+        sender_conv_id: &str,
+        sender_epoch: i64,
+        recipients: &[(String, i64, String)],
+        is_broadcast: bool,
+        causal_depth: i64,
+        limits: RateLimitPolicy,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        if causal_depth > limits.max_causal_depth {
+            return Err(StoreError::CausalDepthExceeded {
+                depth: causal_depth,
+                max_depth: limits.max_causal_depth,
+            });
+        }
+        if recipients.len() > limits.max_recipients_per_msg {
+            return Err(StoreError::RateLimited(format!(
+                "recipient fan-out {} exceeds limit {}",
+                recipients.len(),
+                limits.max_recipients_per_msg
+            )));
+        }
+
+        if is_broadcast {
+            let since = now.saturating_sub(limits.broadcast_window_secs);
+            let recent_broadcasts = usize::try_from(tx.query_row(
+                "SELECT COUNT(*) FROM messages
+                 WHERE sender_conv_id = ?1 AND sender_epoch = ?2
+                   AND created_at >= ?3
+                   AND msg_type IN (1, 2, 3)
+                   AND is_broadcast = 1",
+                params![sender_conv_id, sender_epoch, since],
+                |r| r.get::<_, i64>(0),
+            )?)
+            .unwrap_or(0);
+            if recent_broadcasts >= limits.broadcast_max_messages {
+                return Err(StoreError::RateLimited(format!(
+                    "broadcast rate limit exceeded (max {} per {}s)",
+                    limits.broadcast_max_messages, limits.broadcast_window_secs
+                )));
+            }
+        }
+
+        let pair_since = now.saturating_sub(limits.pair_window_secs);
+        for (rcid, repoch, rname) in recipients {
+            let pair_count = usize::try_from(tx.query_row(
+                "SELECT COUNT(*)
+                 FROM deliveries d
+                 JOIN messages m ON m.msg_id = d.msg_id
+                 WHERE m.sender_conv_id = ?1 AND m.sender_epoch = ?2
+                   AND d.recipient_conv_id = ?3 AND d.recipient_epoch = ?4
+                   AND m.created_at >= ?5",
+                params![sender_conv_id, sender_epoch, rcid, repoch, pair_since],
+                |r| r.get::<_, i64>(0),
+            )?)
+            .unwrap_or(0);
+            if pair_count >= limits.pair_max_messages {
+                return Err(StoreError::RateLimited(format!(
+                    "pair burst budget exceeded for `@{rname}` (max {} per {}s)",
+                    limits.pair_max_messages, limits.pair_window_secs
+                )));
+            }
+
+            // Exclude deliveries already fetched via `callyard inbox` (`inbox_fetched_at IS NOT NULL`)
+            // because delivery workers permanently skip them (`R4-M2`).
+            let pending_count = usize::try_from(tx.query_row(
+                "SELECT COUNT(*) FROM deliveries
+                 WHERE recipient_conv_id = ?1 AND recipient_epoch = ?2
+                   AND status IN ('stored', 'claimed', 'attempting', 'failed_retryable')
+                   AND inbox_fetched_at IS NULL",
+                params![rcid, repoch],
+                |r| r.get::<_, i64>(0),
+            )?)
+            .unwrap_or(0);
+            if pending_count >= limits.max_pending_per_recipient {
+                return Err(StoreError::RateLimited(format!(
+                    "recipient `@{rname}` pending queue limit reached ({})",
+                    limits.max_pending_per_recipient
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Creates a message, registers a unique short ID, enqueues frozen recipient deliveries,
     /// and creates `request_obligations` rows for Type-2 requests (all inside `tx`).
     #[allow(clippy::too_many_lines)]
@@ -1471,13 +2401,19 @@ impl Store {
         let msg_id = Uuid::now_v7().to_string();
         let short_id = allocate_short_id_tx(tx, "message", &msg_id, p.now)?;
         let body_sha256 = sha256_hex(p.body.as_bytes());
-        let expires_at = p.now.saturating_add(retention_days.saturating_mul(86_400));
+        let ttl = p
+            .ttl_secs
+            .unwrap_or_else(|| retention_days.saturating_mul(86_400));
+        let expires_at = p.now.saturating_add(ttl.max(1));
+        let frozen_names: Vec<&str> = p.recipients.iter().map(|(_, _, n)| n.as_str()).collect();
+        let recipient_names_json = serde_json::to_string(&frozen_names)?;
 
         tx.execute(
             "INSERT INTO messages
                 (msg_id, short_id, origin_machine_id, sender_conv_id, sender_epoch, sender_name,
-                 msg_type, reply_to_msg_id, causal_depth, body, body_sha256, created_at, expires_at, brb_run_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 msg_type, reply_to_msg_id, causal_depth, body, body_sha256, created_at, expires_at,
+                 brb_run_id, recipient_names_json, is_broadcast)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 msg_id,
                 short_id,
@@ -1492,7 +2428,9 @@ impl Store {
                 body_sha256,
                 p.now,
                 expires_at,
-                p.brb_run_id
+                p.brb_run_id,
+                recipient_names_json,
+                i64::from(p.is_broadcast)
             ],
         )?;
 
@@ -1567,10 +2505,11 @@ impl Store {
         })
     }
 
-    /// Creates an authenticated Type-3 reply linked to `target_short_id`, marks the caller's
-    /// parent delivery as `Replied` (preserving any prior `uncertain_attempt_id`), and closes
-    /// any matching Type-2 `request_obligations` row for this recipient (`ADR-0004`).
-    #[allow(clippy::too_many_lines)]
+    /// Creates an authenticated Type-3 reply linked to `target_short_id` (supporting both peer
+    /// messages AND Type-6 `join` registry events per `SPEC.md` L44), marks the caller's parent
+    /// delivery as `Replied` (preserving any prior `uncertain_attempt_id`), closes any matching
+    /// Type-2 `request_obligations` row for this recipient, and enforces rate/causal limits (`ADR-0004`).
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub fn record_reply_tx(
         tx: &Transaction<'_>,
         caller_conv_id: &str,
@@ -1578,6 +2517,8 @@ impl Store {
         caller_name: &str,
         target_short_id: &str,
         body: &str,
+        extra_recipients: &[callyard_protocol::RecipientTarget],
+        limits: RateLimitPolicy,
         now: i64,
     ) -> Result<RecordedReply, StoreError> {
         let (parent_msg_id, parent_short_id, parent_sender_conv, parent_sender_epoch, parent_sender_name, parent_type_raw, parent_depth): (
@@ -1616,7 +2557,13 @@ impl Store {
                 }
             })?;
 
-        // Verify caller is either a frozen recipient of the parent message OR its original sender.
+        if is_tombstoned_short_id_tx(tx, target_short_id)? {
+            return Err(StoreError::TombstonedId {
+                short_id: target_short_id.to_string(),
+            });
+        }
+
+        // Verify caller is either a frozen recipient of the parent message/event OR its original sender.
         let parent_delivery: Option<(String, String)> = tx
             .query_row(
                 "SELECT delivery_id, status
@@ -1627,7 +2574,8 @@ impl Store {
             )
             .optional()?;
 
-        let caller_is_parent_sender = parent_sender_conv.as_deref() == Some(caller_conv_id)
+        let caller_is_parent_sender = parent_type_raw != MessageType::Event.as_u8()
+            && parent_sender_conv.as_deref() == Some(caller_conv_id)
             && parent_sender_epoch == Some(caller_epoch);
         if parent_delivery.is_none() && !caller_is_parent_sender {
             return Err(StoreError::Forbidden(format!(
@@ -1635,13 +2583,46 @@ impl Store {
             )));
         }
 
-        // Route the reply to the original sender (when replying as recipient) or back to the
-        // original recipients (when replying as sender as a follow-up).
         let mut reply_recipients: Vec<(String, i64, String)> = Vec::new();
-        if let (Some(scid), Some(sepoch)) = (parent_sender_conv, parent_sender_epoch)
+        if parent_type_raw == MessageType::Event.as_u8() {
+            // Reply to a registry `join` event routes strictly to the exact newcomer
+            // `(subject_conv_id, subject_epoch)` recorded in `registry_events` (`SPEC.md` L44).
+            let subj: Option<(String, i64, String)> = tx
+                .query_row(
+                    "SELECT subject_conv_id, subject_epoch, subject_name
+                     FROM registry_events WHERE envelope_msg_id = ?1",
+                    [&parent_msg_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((scid, sepoch, sname)) = subj else {
+                return Err(StoreError::NotFound(format!(
+                    "registry event `#{parent_short_id}` subject missing"
+                )));
+            };
+            let live_name: Option<String> = tx
+                .query_row(
+                    "SELECT name FROM memberships
+                     WHERE conversation_id = ?1 AND epoch = ?2 AND status IN ('active', 'offline')",
+                    params![scid, sepoch],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(current_name) = live_name else {
+                return Err(StoreError::NotFound(format!(
+                    "event subject `@{sname}` has left or been reclaimed"
+                )));
+            };
+            if scid == caller_conv_id && sepoch == caller_epoch {
+                return Err(StoreError::InvalidState(
+                    "cannot reply to your own join event".to_string(),
+                ));
+            }
+            reply_recipients.push((scid, sepoch, current_name));
+        } else if let (Some(scid), Some(sepoch)) = (parent_sender_conv, parent_sender_epoch)
             && !(scid == caller_conv_id && sepoch == caller_epoch)
         {
-            // Verify original sender epoch is still live (active/offline)
+            // Verify original sender epoch is still live (active/offline), even after rename!
             let live_name: Option<String> = tx
                 .query_row(
                     "SELECT name FROM memberships
@@ -1675,11 +2656,39 @@ impl Store {
             }
         }
 
+        // Optional additional `@recipients` named explicitly on `callyard reply` (`SPEC.md` L35).
+        if !extra_recipients.is_empty() {
+            let extras =
+                Self::resolve_recipients_tx(tx, caller_conv_id, caller_epoch, extra_recipients)?;
+            for row in extras {
+                if !reply_recipients
+                    .iter()
+                    .any(|r| r.0 == row.0 && r.1 == row.1)
+                {
+                    reply_recipients.push(row);
+                }
+            }
+        }
+
         if reply_recipients.is_empty() {
             return Err(StoreError::NotFound(
                 "no live recipients available for reply".to_string(),
             ));
         }
+
+        let is_broadcast = extra_recipients
+            .iter()
+            .any(|t| matches!(t, callyard_protocol::RecipientTarget::All));
+        Self::check_rate_limits_tx(
+            tx,
+            caller_conv_id,
+            caller_epoch,
+            &reply_recipients,
+            is_broadcast,
+            parent_depth + 1,
+            limits,
+            now,
+        )?;
 
         let created = Self::create_message_tx(
             tx,
@@ -1692,7 +2701,9 @@ impl Store {
                 causal_depth: parent_depth + 1,
                 body: body.to_string(),
                 recipients: reply_recipients,
+                is_broadcast,
                 brb_run_id: None,
+                ttl_secs: is_broadcast.then_some(DEFAULT_BROADCAST_TTL_SECS),
                 now,
             },
         )?;
@@ -1904,67 +2915,183 @@ impl Store {
         }
     }
 
-    /// Fetches a member's inbox (unheld `stored`, `failed_retryable`, `unknown`, `accepted`,
-    /// or `claimed` deliveries; excludes `held` mail identically to `show` so held mail cannot
-    /// be leaked early via either `inbox` or `show`!) and stamps `inbox_fetched_at` on `stored` items.
-    #[allow(clippy::too_many_lines)]
+    /// Fetches a bounded, cursor-paginated page of a member's inbox (unheld `stored`,
+    /// `failed_retryable`, `unknown`, `accepted`, or `claimed`/`attempting` deliveries; excludes
+    /// held mail identically to `show`), ordered by strict unique 4-tuple priority:
+    /// - Tier 0: unfetched `stored`/`failed_retryable` (`operator_priority` first, oldest first)
+    /// - Tier 1: `unknown` and in-flight `claimed`/`attempting` (`operator_priority` first, newest first)
+    /// - Tier 2: already-fetched `stored`/`failed_retryable` (most recently fetched first, newest seq first)
+    /// - Tier 3: `accepted` history (`operator_priority` first, newest first)
+    ///
+    /// Caps both item count (`MAX_INBOX_PAGE_ITEMS = 50`) and serialized JSON size
+    /// (`MAX_INBOX_PAGE_BYTES = 512 KiB`) strictly below the 1 MiB RPC frame limit (`R4-H2`, `R5-M1`),
+    /// stamps `inbox_fetched_at` ONLY on Tier-0 rows actually included in the returned page, and
+    /// returns `has_more`, `remaining_count`, and an opaque deterministic `next_cursor`.
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
     pub fn fetch_inbox(
         &self,
         conv_id: &str,
         epoch: i64,
+        cursor: Option<&str>,
         now: i64,
-    ) -> Result<Vec<InboxItem>, StoreError> {
+    ) -> Result<InboxPage, StoreError> {
+        const MAX_SINGLE_PREVIEW_BYTES: usize = 64 * 1024;
+        let parsed_cursor = match cursor.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(parse_inbox_cursor(raw)?),
+            None => None,
+        };
+        let (has_cursor, c_tier, c_primary, c_lane, c_seq) = match parsed_cursor {
+            Some((t, p, l, s)) => (1i64, t, p, l, s),
+            None => (0i64, 0i64, 0i64, 0i64, 0i64),
+        };
+
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
 
+        // Expire any stale undelivered rows for this recipient before listing inbox (`M10`).
+        tx.execute(
+            "UPDATE deliveries
+             SET status = 'expired', updated_at = ?1
+             WHERE recipient_conv_id = ?2
+               AND recipient_epoch = ?3
+               AND status IN ('stored', 'failed_retryable')
+               AND EXISTS (
+                   SELECT 1 FROM messages m
+                   WHERE m.msg_id = deliveries.msg_id AND m.expires_at <= ?1
+               )",
+            params![now, conv_id, epoch],
+        )?;
+
+        let total_matching = usize::try_from(tx.query_row(
+            "WITH ranked AS (
+                 SELECT
+                     CASE
+                       WHEN d.status IN ('stored', 'failed_retryable') AND d.inbox_fetched_at IS NULL THEN 0
+                       WHEN d.status IN ('unknown', 'claimed', 'attempting') THEN 1
+                       WHEN d.status IN ('stored', 'failed_retryable') AND d.inbox_fetched_at IS NOT NULL THEN 2
+                       ELSE 3
+                     END AS tier,
+                     CASE
+                       WHEN d.status IN ('stored', 'failed_retryable') AND d.inbox_fetched_at IS NOT NULL
+                         THEN -COALESCE(d.inbox_fetched_at, d.updated_at)
+                       ELSE 0
+                     END AS primary_ord,
+                     CASE d.lane WHEN 'operator_priority' THEN 0 ELSE 1 END AS lane_rank,
+                     CASE
+                       WHEN d.status IN ('stored', 'failed_retryable') AND d.inbox_fetched_at IS NULL
+                         THEN d.recipient_seq
+                       ELSE -d.recipient_seq
+                     END AS seq_ord
+                 FROM deliveries d
+                 JOIN messages m ON m.msg_id = d.msg_id
+                 WHERE d.recipient_conv_id = ?1
+                   AND d.recipient_epoch = ?2
+                   AND d.status IN ('stored', 'claimed', 'attempting', 'failed_retryable', 'unknown', 'accepted')
+                   AND d.held_paused = 0
+                   AND d.held_dnd = 0
+                   AND (d.status NOT IN ('stored', 'failed_retryable') OR m.expires_at > ?3)
+             )
+             SELECT COUNT(*)
+             FROM ranked
+             WHERE ?4 = 0 OR (tier, primary_ord, lane_rank, seq_ord) > (?5, ?6, ?7, ?8)",
+            params![conv_id, epoch, now, has_cursor, c_tier, c_primary, c_lane, c_seq],
+            |r| r.get::<_, i64>(0),
+        )?)
+        .unwrap_or(0);
+
+        let limit_i64 = i64::try_from(MAX_INBOX_PAGE_ITEMS).unwrap_or(50);
         let mut stmt = tx.prepare(
-            "SELECT d.delivery_id, m.msg_id, m.short_id, m.sender_name, m.msg_type,
-                    p.short_id, d.status, d.held_paused, d.held_dnd, COALESCE(m.body, ''),
-                    m.created_at
-             FROM deliveries d
-             JOIN messages m ON m.msg_id = d.msg_id
-             LEFT JOIN messages p ON p.msg_id = m.reply_to_msg_id
-             WHERE d.recipient_conv_id = ?1
-               AND d.recipient_epoch = ?2
-               AND d.status IN ('stored', 'claimed', 'attempting', 'failed_retryable', 'unknown', 'accepted')
-               AND d.held_paused = 0
-               AND d.held_dnd = 0
-             ORDER BY CASE d.lane WHEN 'operator_priority' THEN 0 ELSE 1 END, d.recipient_seq ASC",
+            "WITH ranked AS (
+                 SELECT
+                     d.delivery_id, m.msg_id, m.short_id, m.sender_name, m.msg_type,
+                     p.short_id AS reply_to_short_id, d.status, d.held_paused, d.held_dnd,
+                     COALESCE(m.body, '') AS body, m.created_at, d.inbox_fetched_at,
+                     CASE
+                       WHEN d.status IN ('stored', 'failed_retryable') AND d.inbox_fetched_at IS NULL THEN 0
+                       WHEN d.status IN ('unknown', 'claimed', 'attempting') THEN 1
+                       WHEN d.status IN ('stored', 'failed_retryable') AND d.inbox_fetched_at IS NOT NULL THEN 2
+                       ELSE 3
+                     END AS tier,
+                     CASE
+                       WHEN d.status IN ('stored', 'failed_retryable') AND d.inbox_fetched_at IS NOT NULL
+                         THEN -COALESCE(d.inbox_fetched_at, d.updated_at)
+                       ELSE 0
+                     END AS primary_ord,
+                     CASE d.lane WHEN 'operator_priority' THEN 0 ELSE 1 END AS lane_rank,
+                     CASE
+                       WHEN d.status IN ('stored', 'failed_retryable') AND d.inbox_fetched_at IS NULL
+                         THEN d.recipient_seq
+                       ELSE -d.recipient_seq
+                     END AS seq_ord
+                 FROM deliveries d
+                 JOIN messages m ON m.msg_id = d.msg_id
+                 LEFT JOIN messages p ON p.msg_id = m.reply_to_msg_id
+                 WHERE d.recipient_conv_id = ?1
+                   AND d.recipient_epoch = ?2
+                   AND d.status IN ('stored', 'claimed', 'attempting', 'failed_retryable', 'unknown', 'accepted')
+                   AND d.held_paused = 0
+                   AND d.held_dnd = 0
+                   AND (d.status NOT IN ('stored', 'failed_retryable') OR m.expires_at > ?3)
+             )
+             SELECT delivery_id, msg_id, short_id, sender_name, msg_type, reply_to_short_id,
+                    status, held_paused, held_dnd, body, created_at, inbox_fetched_at,
+                    tier, primary_ord, lane_rank, seq_ord
+             FROM ranked
+             WHERE ?4 = 0 OR (tier, primary_ord, lane_rank, seq_ord) > (?5, ?6, ?7, ?8)
+             ORDER BY tier ASC, primary_ord ASC, lane_rank ASC, seq_ord ASC
+             LIMIT ?9",
         )?;
 
         let mut items = Vec::new();
         let mut fetched_ids = Vec::new();
+        let mut last_key: Option<(i64, i64, i64, i64)> = None;
+        let mut total_bytes = 2usize; // JSON array `[]`
         let rows = stmt
-            .query_map(params![conv_id, epoch], |r| {
-                let status_str: String = r.get(6)?;
-                let status = parse_delivery_status(&status_str).unwrap_or(DeliveryStatus::Unknown);
-                let holds = HoldFlags {
-                    paused: r.get::<_, i64>(7)? != 0,
-                    dnd: r.get::<_, i64>(8)? != 0,
-                };
-                let msg_type =
-                    MessageType::try_from(u8::try_from(r.get::<_, i64>(4)?).unwrap_or(1))
-                        .unwrap_or(MessageType::Fyi);
-                let delivery_id: String = r.get(0)?;
-                let msg_id: String = r.get(1)?;
-                let short_id: String = r.get(2)?;
-                let sender_name: String = r.get(3)?;
-                let reply_to_short_id: Option<String> = r.get(5)?;
-                let body: String = r.get(9)?;
-                let created_at: i64 = r.get(10)?;
-                Ok((
-                    delivery_id,
-                    msg_id,
-                    short_id,
-                    sender_name,
-                    msg_type,
-                    reply_to_short_id,
-                    status,
-                    holds,
-                    body,
-                    created_at,
-                ))
-            })?
+            .query_map(
+                params![
+                    conv_id, epoch, now, has_cursor, c_tier, c_primary, c_lane, c_seq, limit_i64
+                ],
+                |r| {
+                    let status_str: String = r.get(6)?;
+                    let status =
+                        parse_delivery_status(&status_str).unwrap_or(DeliveryStatus::Unknown);
+                    let holds = HoldFlags {
+                        paused: r.get::<_, i64>(7)? != 0,
+                        dnd: r.get::<_, i64>(8)? != 0,
+                    };
+                    let msg_type =
+                        MessageType::try_from(u8::try_from(r.get::<_, i64>(4)?).unwrap_or(1))
+                            .unwrap_or(MessageType::Fyi);
+                    let delivery_id: String = r.get(0)?;
+                    let msg_id: String = r.get(1)?;
+                    let short_id: String = r.get(2)?;
+                    let sender_name: String = r.get(3)?;
+                    let reply_to_short_id: Option<String> = r.get(5)?;
+                    let body: String = r.get(9)?;
+                    let created_at: i64 = r.get(10)?;
+                    let already_fetched: bool = r.get::<_, Option<i64>>(11)?.is_some();
+                    let key = (
+                        r.get::<_, i64>(12)?,
+                        r.get::<_, i64>(13)?,
+                        r.get::<_, i64>(14)?,
+                        r.get::<_, i64>(15)?,
+                    );
+                    Ok((
+                        delivery_id,
+                        msg_id,
+                        short_id,
+                        sender_name,
+                        msg_type,
+                        reply_to_short_id,
+                        status,
+                        holds,
+                        body,
+                        created_at,
+                        already_fetched,
+                        key,
+                    ))
+                },
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
@@ -1979,16 +3106,14 @@ impl Store {
             holds,
             body,
             created_at,
+            already_fetched,
+            key,
         ) in rows
         {
-            if matches!(
-                status,
-                DeliveryStatus::Stored | DeliveryStatus::FailedRetryable
-            ) {
-                fetched_ids.push(delivery_id.clone());
-            }
-            let rendered_preview = if msg_type == MessageType::Operator {
+            let mut rendered_preview = if msg_type == MessageType::Operator {
                 format_operator_notice(&short_id, &body)
+            } else if msg_type == MessageType::Event {
+                format_join_event(&sender_name, &short_id, &body)
             } else {
                 format_incoming_message(
                     &sender_name,
@@ -2000,8 +3125,19 @@ impl Store {
                     DEFAULT_INLINE_BODY_LIMIT,
                 )
             };
-            items.push(InboxItem {
-                delivery_id,
+            if rendered_preview.len() > MAX_SINGLE_PREVIEW_BYTES {
+                let mut end = MAX_SINGLE_PREVIEW_BYTES;
+                while end > 0 && !rendered_preview.is_char_boundary(end) {
+                    end -= 1;
+                }
+                rendered_preview.truncate(end);
+                let _ = std::fmt::Write::write_fmt(
+                    &mut rendered_preview,
+                    format_args!("\n  | ... (run `callyard show {short_id}`)"),
+                );
+            }
+            let item = InboxItem {
+                delivery_id: delivery_id.clone(),
                 msg_id,
                 short_id,
                 sender_name,
@@ -2012,7 +3148,31 @@ impl Store {
                 display_status: status.display_label(holds).to_string(),
                 rendered_preview,
                 created_at,
-            });
+            };
+            let comma_bytes = usize::from(!items.is_empty());
+            let item_bytes =
+                serde_json::to_vec(&item).map_or(item.rendered_preview.len() + 256, |v| v.len());
+            if !items.is_empty()
+                && total_bytes
+                    .saturating_add(comma_bytes)
+                    .saturating_add(item_bytes)
+                    > MAX_INBOX_PAGE_BYTES
+            {
+                break;
+            }
+            total_bytes = total_bytes
+                .saturating_add(comma_bytes)
+                .saturating_add(item_bytes);
+            if !already_fetched
+                && matches!(
+                    status,
+                    DeliveryStatus::Stored | DeliveryStatus::FailedRetryable
+                )
+            {
+                fetched_ids.push(delivery_id);
+            }
+            last_key = Some(key);
+            items.push(item);
         }
 
         for id in &fetched_ids {
@@ -2025,7 +3185,19 @@ impl Store {
         }
 
         tx.commit()?;
-        Ok(items)
+        let remaining_count = total_matching.saturating_sub(items.len());
+        let has_more = remaining_count > 0;
+        let next_cursor = if has_more {
+            last_key.map(|(t, p, l, s)| format!("{t}:{p}:{l}:{s}"))
+        } else {
+            None
+        };
+        Ok(InboxPage {
+            items,
+            has_more,
+            remaining_count,
+            next_cursor,
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -2095,8 +3267,33 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let lane_param = lane_filter.map(DeliveryLane::as_str);
 
+        // Expire any stale un-claimed deliveries whose message TTL has elapsed (`SPEC.md` L36/L45, `M10`).
+        let expired_now = tx.execute(
+            "UPDATE deliveries
+             SET status = 'expired', updated_at = ?1
+             WHERE status IN ('stored', 'failed_retryable')
+               AND EXISTS (
+                   SELECT 1 FROM messages m
+                   WHERE m.msg_id = deliveries.msg_id AND m.expires_at <= ?1
+               )",
+            [now],
+        )?;
+
+        let yard_paused: bool = tx
+            .query_row("SELECT value FROM meta WHERE key = 'paused'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .as_deref()
+            == Some("1");
+        if yard_paused && lane_filter == Some(DeliveryLane::Peer) {
+            tx.commit()?;
+            return Ok(None);
+        }
+
         // Find the first eligible unheld, non-inbox-fetched delivery for an active membership with
         // an active attachment, prioritizing `operator_priority` and fresh/least-recently-tried mail.
+        // Peer deliveries are blocked whenever `yard_paused == true`, while `operator_priority` bypasses pause!
         let candidate: Option<(String, String, i64, String, i64, i64, String, i64, i64)> = tx
             .query_row(
                 "SELECT d.delivery_id, d.recipient_conv_id, d.recipient_epoch, d.lane,
@@ -2110,6 +3307,7 @@ impl Store {
                    AND d.held_paused = 0
                    AND d.held_dnd = 0
                    AND d.inbox_fetched_at IS NULL
+                   AND (d.lane = 'operator_priority' OR ?3 = 0)
                    AND (?2 IS NULL OR d.lane = ?2)
                    AND (
                        d.status = 'stored'
@@ -2131,7 +3329,7 @@ impl Store {
                           d.created_at ASC,
                           d.recipient_seq ASC
                  LIMIT 1",
-                params![now, lane_param],
+                params![now, lane_param, i64::from(yard_paused)],
                 |r| {
                     Ok((
                         r.get(0)?,
@@ -2160,6 +3358,9 @@ impl Store {
             attempt_count,
         )) = candidate
         else {
+            if expired_now > 0 {
+                tx.commit()?;
+            }
             return Ok(None);
         };
 
@@ -2307,7 +3508,7 @@ impl Store {
     ///
     /// Returns `Ok(true)` if `attempting` was durably committed, `Ok(false)` if fenced out
     /// (e.g. `leave`, reattach, `pause`, `dnd`, or concurrent `replied` won the race).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn commit_attempting(
         &self,
         delivery_id: &str,
@@ -2318,16 +3519,18 @@ impl Store {
         rendered_envelope_sha256: &str,
         now: i64,
     ) -> Result<bool, StoreError> {
+        type AttemptingRow = (String, i64, String, String, String, i64, i64, Option<i64>);
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
 
-        let row: Option<(String, i64, String, i64, i64, Option<i64>)> = tx
+        let row: Option<AttemptingRow> = tx
             .query_row(
-                "SELECT recipient_conv_id, recipient_epoch, status, held_paused, held_dnd, inbox_fetched_at
-                 FROM deliveries
-                 WHERE delivery_id = ?1
-                   AND claim_owner = ?2
-                   AND daemon_gen = ?3",
+                "SELECT d.recipient_conv_id, d.recipient_epoch, d.lane, d.status, d.msg_id,
+                        d.held_paused, d.held_dnd, d.inbox_fetched_at
+                 FROM deliveries d
+                 WHERE d.delivery_id = ?1
+                   AND d.claim_owner = ?2
+                   AND d.daemon_gen = ?3",
                 params![delivery_id, claim_owner, daemon_gen],
                 |r| {
                     Ok((
@@ -2337,29 +3540,79 @@ impl Store {
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
                     ))
                 },
             )
             .optional()?;
 
-        let Some((conv_id, epoch, status_str, held_paused, held_dnd, inbox_fetched_at)) = row
+        let Some((
+            conv_id,
+            epoch,
+            lane_str,
+            status_str,
+            msg_id,
+            held_paused,
+            held_dnd,
+            inbox_fetched_at,
+        )) = row
         else {
             return Ok(false);
         };
         if status_str != "claimed" {
             return Ok(false);
         }
-        // If held or fetched via inbox after claim, cleanly revert `claimed -> stored` (`M1`, `M2`).
-        if held_paused != 0 || held_dnd != 0 || inbox_fetched_at.is_some() {
+
+        // Fence out expired deliveries before native submission (`M2b`).
+        let expired: bool = tx
+            .query_row(
+                "SELECT expires_at <= ?1 FROM messages WHERE msg_id = ?2",
+                params![now, msg_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if expired {
             tx.execute(
                 "UPDATE deliveries
-                 SET status = 'stored', claim_owner = NULL, daemon_gen = NULL,
+                 SET status = 'expired', claim_owner = NULL, daemon_gen = NULL,
                      expected_attachment_gen = NULL, updated_at = ?1
                  WHERE delivery_id = ?2 AND status = 'claimed'",
                 params![now, delivery_id],
             )?;
             tx.commit()?;
             return Ok(false);
+        }
+
+        let yard_paused = lane_str == "peer"
+            && tx
+                .query_row("SELECT value FROM meta WHERE key = 'paused'", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+                .as_deref()
+                == Some("1");
+
+        // If paused, held, or fetched via inbox after claim, cleanly revert `claimed -> stored` (`M1`, `M2`, `M2b-04`, `M9`).
+        // If `yard_paused` is FALSE while `held_paused` was left stale on a `claimed` row, clear `held_paused` (`M9`)!
+        let effective_held_paused = i64::from(yard_paused);
+        if yard_paused || held_dnd != 0 || inbox_fetched_at.is_some() {
+            tx.execute(
+                "UPDATE deliveries
+                 SET status = 'stored', held_paused = ?1, claim_owner = NULL, daemon_gen = NULL,
+                     expected_attachment_gen = NULL, updated_at = ?2
+                 WHERE delivery_id = ?3 AND status = 'claimed'",
+                params![effective_held_paused, now, delivery_id],
+            )?;
+            tx.commit()?;
+            return Ok(false);
+        }
+        if held_paused != 0 {
+            tx.execute(
+                "UPDATE deliveries SET held_paused = 0, updated_at = ?1
+                 WHERE delivery_id = ?2 AND status = 'claimed'",
+                params![now, delivery_id],
+            )?;
         }
 
         // Verify membership is still active AND active attachment_gen matches expected_attachment_gen.
@@ -2580,9 +3833,26 @@ impl Store {
             (DeliveryStatus::FailedRetryable, "failed_retryable")
         };
 
+        // If the yard is currently paused and this is a peer delivery, mark `held_paused = 1`
+        // so `resume --drop-held` catches failed in-flight retries (`Low #4`).
+        let mark_held_paused: i64 = if recipient_left {
+            0
+        } else {
+            let is_peer_and_paused: bool = tx
+                .query_row(
+                    "SELECT d.lane = 'peer' AND COALESCE((SELECT value FROM meta WHERE key = 'paused'), '0') = '1'
+                     FROM deliveries d WHERE d.delivery_id = ?1",
+                    [delivery_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            i64::from(is_peer_and_paused)
+        };
+
         let updated = tx.execute(
             "UPDATE deliveries
              SET status = ?1,
+                 held_paused = CASE WHEN ?7 = 1 THEN 1 ELSE held_paused END,
                  claim_owner = NULL,
                  next_retry_at = ?2,
                  last_error = ?3,
@@ -2600,7 +3870,8 @@ impl Store {
                 reason,
                 now,
                 delivery_id,
-                attempt_id
+                attempt_id,
+                mark_held_paused
             ],
         )?;
         if updated != 1 {
@@ -2876,8 +4147,14 @@ impl Store {
     // Out-of-Band Confirmations, Operator Passes & External Intents
     // -----------------------------------------------------------------------
 
-    /// Creates an atomically bound pending OOB confirmation (`ADR-0004`, `ADR-0007`).
-    pub fn create_pending_confirmation(
+    /// Creates or reuses an atomically bound pending OOB confirmation (`ADR-0004`, `ADR-0007`, `M7`).
+    ///
+    /// Returns `(prompt, is_new)`:
+    /// - Reuses any existing unexpired `pending` confirmation matching `(action_kind, binding_sha256)`
+    ///   (`is_new = false`) so repeated retries never flood the operator or spawn duplicate notifiers!
+    /// - Enforces strict global (`32`) and per-action-kind (`8`) caps on active `pending` prompts.
+    #[allow(clippy::too_many_lines)]
+    pub fn create_or_reuse_pending_confirmation(
         &self,
         action_kind: &str,
         binding_sha256: &str,
@@ -2885,12 +4162,106 @@ impl Store {
         payload_json: &str,
         now: i64,
         ttl_secs: i64,
-    ) -> Result<PendingConfirmationPrompt, StoreError> {
-        let conn = self.lock()?;
+    ) -> Result<(PendingConfirmationPrompt, bool), StoreError> {
+        const MAX_PENDING_GLOBAL: usize = 32;
+        const MAX_PENDING_PER_KIND: usize = 8;
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        tx.execute(
+            "UPDATE pending_confirmations SET status = 'expired'
+             WHERE status = 'pending' AND expires_at <= ?1",
+            [now],
+        )?;
+
+        // Enforce a short per-binding cooldown measured from `revoked_at` after an operator
+        // Deny (`status = 'revoked'`) so retrying agents cannot immediately spam fresh GUI prompts
+        // (`R3-L1`, `R4-M1`).
+        let recently_denied: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM pending_confirmations
+                WHERE action_kind = ?1
+                  AND binding_sha256 = ?2
+                  AND status = 'revoked'
+                  AND revoked_at IS NOT NULL
+                  AND revoked_at >= ?3
+            )",
+            params![
+                action_kind,
+                binding_sha256,
+                now.saturating_sub(CONFIRMATION_DENY_COOLDOWN_SECS)
+            ],
+            |r| r.get(0),
+        )?;
+        if recently_denied {
+            return Err(StoreError::Forbidden(
+                "operator recently denied this confirmation request; wait before retrying"
+                    .to_string(),
+            ));
+        }
+
+        if let Some((existing_id, existing_summary, existing_exp)) = tx
+            .query_row(
+                "SELECT confirmation_id, summary, expires_at
+                 FROM pending_confirmations
+                 WHERE action_kind = ?1
+                   AND binding_sha256 = ?2
+                   AND status = 'pending'
+                   AND expires_at > ?3
+                 ORDER BY created_at DESC LIMIT 1",
+                params![action_kind, binding_sha256, now],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        {
+            tx.commit()?;
+            return Ok((
+                PendingConfirmationPrompt {
+                    confirmation_id: existing_id,
+                    action_kind: action_kind.to_string(),
+                    binding_sha256: binding_sha256.to_string(),
+                    summary: existing_summary,
+                    expires_at: existing_exp,
+                },
+                false,
+            ));
+        }
+
+        let global_cnt = usize::try_from(tx.query_row(
+            "SELECT COUNT(*) FROM pending_confirmations WHERE status = 'pending' AND expires_at > ?1",
+            [now],
+            |r| r.get::<_, i64>(0),
+        )?)
+        .unwrap_or(0);
+        if global_cnt >= MAX_PENDING_GLOBAL {
+            return Err(StoreError::RateLimited(format!(
+                "too many pending operator confirmations ({global_cnt}/{MAX_PENDING_GLOBAL})"
+            )));
+        }
+        let kind_cnt = usize::try_from(tx.query_row(
+            "SELECT COUNT(*) FROM pending_confirmations
+             WHERE action_kind = ?1 AND status = 'pending' AND expires_at > ?2",
+            params![action_kind, now],
+            |r| r.get::<_, i64>(0),
+        )?)
+        .unwrap_or(0);
+        if kind_cnt >= MAX_PENDING_PER_KIND {
+            return Err(StoreError::RateLimited(format!(
+                "too many pending `{action_kind}` confirmations ({kind_cnt}/{MAX_PENDING_PER_KIND})"
+            )));
+        }
+
         let confirmation_id = format!("cfm-{}", random_short_code(6));
         let expires_at = now.saturating_add(ttl_secs.max(30));
 
-        conn.execute(
+        tx.execute(
             "INSERT INTO pending_confirmations
                 (confirmation_id, action_kind, binding_sha256, summary, payload_json,
                  status, created_at, expires_at)
@@ -2905,26 +4276,48 @@ impl Store {
                 expires_at
             ],
         )?;
+        tx.commit()?;
 
-        Ok(PendingConfirmationPrompt {
-            confirmation_id,
-            action_kind: action_kind.to_string(),
-            binding_sha256: binding_sha256.to_string(),
-            summary: summary.to_string(),
-            expires_at,
-        })
+        Ok((
+            PendingConfirmationPrompt {
+                confirmation_id,
+                action_kind: action_kind.to_string(),
+                binding_sha256: binding_sha256.to_string(),
+                summary: summary.to_string(),
+                expires_at,
+            },
+            true,
+        ))
     }
 
-    /// Confirms a pending OOB confirmation from a verified outside operator terminal (`callyard confirm <id>`).
-    pub fn confirm_pending(
+    /// Creates or reuses an atomically bound pending OOB confirmation (`ADR-0004`, `ADR-0007`).
+    pub fn create_pending_confirmation(
         &self,
+        action_kind: &str,
+        binding_sha256: &str,
+        summary: &str,
+        payload_json: &str,
+        now: i64,
+        ttl_secs: i64,
+    ) -> Result<PendingConfirmationPrompt, StoreError> {
+        self.create_or_reuse_pending_confirmation(
+            action_kind,
+            binding_sha256,
+            summary,
+            payload_json,
+            now,
+            ttl_secs,
+        )
+        .map(|(p, _)| p)
+    }
+
+    /// Confirms a pending OOB confirmation inside an existing transaction (`R4-M6`).
+    pub fn confirm_pending_tx(
+        tx: &Transaction<'_>,
         confirmation_id: &str,
         operator_pid: u32,
         now: i64,
     ) -> Result<(String, String), StoreError> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
-
         let updated = tx.execute(
             "UPDATE pending_confirmations
              SET status = 'confirmed', confirmed_at = ?1, confirmed_by_pid = ?2
@@ -2944,20 +4337,59 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
 
-        tx.commit()?;
         Ok((action_kind, summary))
     }
 
-    /// Atomically consumes a confirmed OOB confirmation bound strictly to `(action_kind, binding_sha256)`.
-    pub fn consume_confirmation(
+    /// Confirms a pending OOB confirmation from a verified outside operator terminal (`callyard confirm <id>`).
+    pub fn confirm_pending(
         &self,
+        confirmation_id: &str,
+        operator_pid: u32,
+        now: i64,
+    ) -> Result<(String, String), StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let res = Self::confirm_pending_tx(&tx, confirmation_id, operator_pid, now)?;
+        tx.commit()?;
+        Ok(res)
+    }
+
+    /// Finds the newest unexpired, operator-confirmed (`status = 'confirmed'`) confirmation matching
+    /// `(action_kind, binding_sha256)` so an agent retrying an operator-confirmed proposal (like
+    /// `join_proposal`) consumes the exact bound approval atomically without needing `--confirmation-id`.
+    pub fn find_confirmed_confirmation(
+        &self,
+        action_kind: &str,
+        binding_sha256: &str,
+        now: i64,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT confirmation_id
+             FROM pending_confirmations
+             WHERE action_kind = ?1
+               AND binding_sha256 = ?2
+               AND status = 'confirmed'
+               AND expires_at > ?3
+             ORDER BY confirmed_at DESC
+             LIMIT 1",
+            params![action_kind, binding_sha256, now],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Atomically consumes a confirmed OOB confirmation inside an existing SQLite transaction
+    /// so confirmation consumption and the guarded mutation commit or roll back together (`ADR-0004`).
+    pub fn consume_confirmation_tx(
+        tx: &Transaction<'_>,
         confirmation_id: &str,
         action_kind: &str,
         binding_sha256: &str,
         now: i64,
     ) -> Result<(), StoreError> {
-        let conn = self.lock()?;
-        let rows = conn.execute(
+        let rows = tx.execute(
             "UPDATE pending_confirmations
              SET status = 'consumed', consumed_at = ?1
              WHERE confirmation_id = ?2
@@ -2973,6 +4405,54 @@ impl Store {
             });
         }
         Ok(())
+    }
+
+    /// Atomically consumes a confirmed OOB confirmation bound strictly to `(action_kind, binding_sha256)`.
+    pub fn consume_confirmation(
+        &self,
+        confirmation_id: &str,
+        action_kind: &str,
+        binding_sha256: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        Self::consume_confirmation_tx(&tx, confirmation_id, action_kind, binding_sha256, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Immediately revokes a pending OOB confirmation (e.g. when the operator clicks Deny
+    /// in the local GUI notifier, `R2-L3`) and stamps `revoked_at = now` for the deny cooldown (`R4-M1`).
+    pub fn revoke_pending_confirmation(
+        &self,
+        confirmation_id: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let updated = conn.execute(
+            "UPDATE pending_confirmations
+             SET status = 'revoked', revoked_at = ?1
+             WHERE confirmation_id = ?2 AND status = 'pending'",
+            params![now, confirmation_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Reads the current lifecycle status (`pending` | `confirmed` | `consumed` | `expired` |
+    /// `revoked`) of a confirmation row (`R3-M2`).
+    pub fn pending_confirmation_status(
+        &self,
+        confirmation_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT status FROM pending_confirmations WHERE confirmation_id = ?1",
+            [confirmation_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from)
     }
 
     /// Creates an operator pass (used to verify revocation when switching back to `standard`).
@@ -3080,6 +4560,21 @@ impl Store {
         Ok(())
     }
 
+    /// Appends an entry to the local monotonic `event_log` inside an existing transaction.
+    pub fn append_event_log_tx(
+        tx: &Transaction<'_>,
+        event_kind: &str,
+        payload: &serde_json::Value,
+        now: i64,
+    ) -> Result<i64, StoreError> {
+        let payload_json = serde_json::to_string(payload)?;
+        tx.execute(
+            "INSERT INTO event_log (event_kind, payload_json, created_at) VALUES (?1, ?2, ?3)",
+            params![event_kind, payload_json, now],
+        )?;
+        Ok(tx.last_insert_rowid())
+    }
+
     /// Appends an entry to the local monotonic `event_log`.
     pub fn append_event_log(
         &self,
@@ -3096,6 +4591,207 @@ impl Store {
         Ok(conn.last_insert_rowid())
     }
 
+    /// Polls persisted monotonic `event_log` entries strictly after `after_seq`, reporting
+    /// any retention gap when earlier sequences `> after_seq` have been trimmed (`M2b-05`,
+    /// `R2-L8`) and enforcing a strict serialized byte ceiling (`MAX_EVENT_POLL_PAGE_BYTES`,
+    /// `R2-M1`) so `PollEvents` frames can NEVER exceed the 1 MiB UDS wire limit.
+    pub fn poll_event_log(
+        &self,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<(Vec<EventLogEntry>, i64, usize), StoreError> {
+        const MAX_EVENT_POLL_PAGE_BYTES: usize = 512 * 1024;
+        const MAX_SINGLE_EVENT_PAYLOAD_BYTES: usize = 64 * 1024;
+
+        let conn = self.lock()?;
+        let capped_limit = i64::try_from(limit.clamp(1, 500)).unwrap_or(500);
+        let max_row_seq: i64 = conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM event_log", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+        let sqlite_seq_ever: i64 = conn
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'event_log'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        let latest_seq = max_row_seq.max(sqlite_seq_ever);
+        let min_seq: Option<i64> = conn
+            .query_row("SELECT MIN(seq) FROM event_log", [], |r| r.get(0))
+            .optional()?
+            .flatten();
+
+        let gap_dropped = match min_seq {
+            Some(min_s) if after_seq > 0 && min_s > after_seq + 1 => {
+                usize::try_from(min_s - (after_seq + 1)).unwrap_or(usize::MAX)
+            }
+            None if after_seq > 0 && latest_seq > after_seq => {
+                usize::try_from(latest_seq - after_seq).unwrap_or(usize::MAX)
+            }
+            _ => 0,
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT seq, event_kind, payload_json, created_at
+             FROM event_log
+             WHERE seq > ?1
+             ORDER BY seq ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![after_seq, capped_limit], |r| {
+                let raw: String = r.get(2)?;
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    raw,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut entries = Vec::with_capacity(rows.len());
+        let mut total_bytes = 2usize; // JSON array `[]` delimiters (`R4-L2`)
+        for (seq, event_kind, raw, created_at) in rows {
+            let payload = if raw.len() > MAX_SINGLE_EVENT_PAYLOAD_BYTES {
+                serde_json::json!({
+                    "truncated": true,
+                    "original_bytes": raw.len(),
+                })
+            } else {
+                serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null)
+            };
+            let entry = EventLogEntry {
+                seq,
+                event_kind,
+                payload,
+                created_at,
+            };
+            let comma_bytes = usize::from(!entries.is_empty());
+            let entry_bytes = serde_json::to_vec(&entry).map_or(raw.len() + 64, |v| v.len());
+            if !entries.is_empty()
+                && total_bytes
+                    .saturating_add(comma_bytes)
+                    .saturating_add(entry_bytes)
+                    > MAX_EVENT_POLL_PAGE_BYTES
+            {
+                break;
+            }
+            total_bytes = total_bytes
+                .saturating_add(comma_bytes)
+                .saturating_add(entry_bytes);
+            entries.push(entry);
+        }
+        Ok((entries, latest_seq, gap_dropped))
+    }
+
+    // -----------------------------------------------------------------------
+    // Operator-Only Non-Shell `execve` Event Commands (`M2b-05`)
+    // -----------------------------------------------------------------------
+
+    /// Adds a new operator-configured `execve` event command inside an active transaction,
+    /// pinning the executable's canonical path and SHA-256 digest (`M8`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_event_command_tx(
+        tx: &Transaction<'_>,
+        event_kind: &str,
+        executable: &str,
+        executable_sha256: &str,
+        args: &[String],
+        cwd: &str,
+        timeout_ms: u64,
+        max_output_bytes: usize,
+        policy: EventCmdPolicy,
+        now: i64,
+    ) -> Result<EventCommandSpec, StoreError> {
+        let command_id = format!("ecmd-{}", random_token(6));
+        let args_json = serde_json::to_string(args)?;
+        let timeout_i64 = i64::try_from(timeout_ms.clamp(100, 30_000)).unwrap_or(5_000);
+        let max_out_i64 = i64::try_from(max_output_bytes.clamp(256, 262_144)).unwrap_or(16_384);
+        tx.execute(
+            "INSERT INTO event_commands
+                (command_id, event_kind, executable, executable_sha256, args_json, cwd, timeout_ms,
+                 max_output_bytes, policy, enabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?10)",
+            params![
+                command_id,
+                event_kind,
+                executable,
+                executable_sha256,
+                args_json,
+                cwd,
+                timeout_i64,
+                max_out_i64,
+                policy.as_str(),
+                now
+            ],
+        )?;
+        Ok(EventCommandSpec {
+            command_id,
+            event_kind: event_kind.to_string(),
+            executable: executable.to_string(),
+            executable_sha256: executable_sha256.to_string(),
+            args: args.to_vec(),
+            cwd: cwd.to_string(),
+            timeout_ms: u64::try_from(timeout_i64).unwrap_or(5_000),
+            max_output_bytes: usize::try_from(max_out_i64).unwrap_or(16_384),
+            policy,
+            enabled: true,
+            created_at: now,
+        })
+    }
+
+    /// Lists all configured event commands.
+    pub fn list_event_commands(&self) -> Result<Vec<EventCommandSpec>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT command_id, event_kind, executable, executable_sha256, args_json, cwd,
+                    timeout_ms, max_output_bytes, policy, enabled, created_at
+             FROM event_commands
+             ORDER BY created_at ASC, command_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_event_command)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Lists enabled event commands matching `event_kind` (exact match or wildcard `"*"`).
+    pub fn list_enabled_event_commands_for_kind(
+        &self,
+        event_kind: &str,
+    ) -> Result<Vec<EventCommandSpec>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT command_id, event_kind, executable, executable_sha256, args_json, cwd,
+                    timeout_ms, max_output_bytes, policy, enabled, created_at
+             FROM event_commands
+             WHERE enabled = 1 AND (event_kind = ?1 OR event_kind = '*')
+             ORDER BY created_at ASC, command_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([event_kind], row_to_event_command)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Removes an operator-configured event command inside an active transaction.
+    pub fn remove_event_command_tx(
+        tx: &Transaction<'_>,
+        command_id: &str,
+    ) -> Result<bool, StoreError> {
+        let deleted = tx.execute(
+            "DELETE FROM event_commands WHERE command_id = ?1",
+            [command_id],
+        )?;
+        Ok(deleted > 0)
+    }
+
     // -----------------------------------------------------------------------
     // 30-Day Default Retention Sweep (`ADR-0004`, `M2a-02`)
     // -----------------------------------------------------------------------
@@ -3108,6 +4804,7 @@ impl Store {
     ///   row intact so retired short IDs can NEVER be silently reused.
     /// - Deletes expired `idempotency_ops`, expired/old `call_tickets`, expired/old
     ///   `pending_confirmations`, expired `operator_passes`, and old `event_log` entries.
+    #[allow(clippy::too_many_lines)]
     pub fn sweep_retention(
         &self,
         now_epoch_secs: i64,
@@ -3140,8 +4837,8 @@ impl Store {
                    SELECT 1 FROM deliveries d
                    WHERE d.msg_id = m.msg_id
                      AND (
-                         d.status IN ('claimed', 'attempting', 'failed_retryable')
-                         OR (d.status = 'stored' AND d.inbox_fetched_at IS NULL)
+                         d.status IN ('claimed', 'attempting')
+                         OR (d.status IN ('stored', 'failed_retryable') AND d.inbox_fetched_at IS NULL)
                      )
                )
                AND NOT EXISTS (
@@ -3182,18 +4879,37 @@ impl Store {
             "DELETE FROM relayed_tool_calls WHERE created_at <= ?1",
             [now_epoch_secs.saturating_sub(86_400)],
         )?;
+        // Preserve recently operator-denied (`revoked`) confirmations through the full deny cooldown
+        // window so retention sweeps cannot immediately erase the cooldown (`R4-M1`).
+        let cooldown_floor = now_epoch_secs.saturating_sub(CONFIRMATION_DENY_COOLDOWN_SECS);
         let confirmations_deleted = tx.execute(
             "DELETE FROM pending_confirmations
-             WHERE expires_at <= ?1 OR status IN ('consumed', 'expired', 'revoked')",
-            [now_epoch_secs],
+             WHERE (expires_at <= ?1 OR status IN ('consumed', 'expired', 'revoked'))
+               AND NOT (
+                   status = 'revoked'
+                   AND revoked_at IS NOT NULL
+                   AND revoked_at >= ?2
+               )",
+            params![now_epoch_secs, cooldown_floor],
         )?;
         let passes_deleted = tx.execute(
             "DELETE FROM operator_passes
              WHERE expires_at <= ?1 OR revoked_at IS NOT NULL",
             [now_epoch_secs],
         )?;
+        let _ = tx.execute(
+            "DELETE FROM pending_clear_lineage WHERE ended_at <= ?1",
+            [now_epoch_secs.saturating_sub(3600)],
+        )?;
         let event_log_deleted =
             tx.execute("DELETE FROM event_log WHERE created_at < ?1", [cutoff])?;
+        // Purge old `registry_events.payload_json` under the 30-day retention window while
+        // preserving immutable ID/tombstone metadata (`ADR-0004`, `M12`).
+        let _ = tx.execute(
+            "UPDATE registry_events SET payload_json = '{}'
+             WHERE created_at < ?1 AND payload_json != '{}'",
+            [cutoff],
+        )?;
 
         tx.commit()?;
 
@@ -3218,6 +4934,18 @@ impl Store {
         let conn = self.lock()?;
         conn.query_row(
             "SELECT tombstoned_at FROM short_id_registry WHERE short_id = ?1",
+            [short_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// Reads the persisted `registry_events.payload_json` for a registry event short ID.
+    pub fn registry_event_payload(&self, short_id: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT payload_json FROM registry_events WHERE short_id = ?1",
             [short_id],
             |r| r.get(0),
         )
@@ -3271,15 +4999,17 @@ fn sanitize_join_description(raw: &str) -> String {
     trimmed[..end].trim_end().to_string()
 }
 
-fn join_conversation_tx(
+#[allow(clippy::too_many_lines)]
+fn join_conversation_with_events_tx(
     tx: &Transaction<'_>,
     conversation_id: &str,
-    name: &str,
+    requested_name: Option<&str>,
     description: &str,
     reclaim: bool,
+    max_pending_per_recipient: usize,
     now: i64,
-) -> Result<MembershipRecord, StoreError> {
-    let description = sanitize_join_description(description);
+) -> Result<JoinedOutcome, StoreError> {
+    let mut description = sanitize_join_description(description);
     let conv_exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM conversations WHERE conversation_id = ?1)",
         [conversation_id],
@@ -3291,62 +5021,140 @@ fn join_conversation_tx(
         )));
     }
 
-    // If this conversation is already live under the exact same name, return idempotently.
-    if let Some(existing) = get_live_membership_conn(tx, conversation_id)? {
-        if existing.name == name {
-            if !description.is_empty() && existing.description != description {
-                tx.execute(
-                    "UPDATE memberships SET description = ?1 WHERE conversation_id = ?2 AND epoch = ?3",
-                    params![description, conversation_id, existing.epoch],
-                )?;
+    // Resolve name + predecessor when `--reclaim` is requested (`ADR-0010`):
+    // - If `requested_name` is omitted, resolve via `conversations.cleared_from_conv_id`.
+    // - Judge predecessor liveness strictly by ACTIVE ATTACHMENTS, NEVER by PID (`kill(pid, 0)`),
+    //   because Claude `/clear` keeps the exact same OS PID while emitting `SessionEnd`!
+    let mut reclaimed = false;
+    let resolved_name: String;
+
+    if reclaim {
+        let predecessor: Option<(String, i64, String, String)> = if let Some(n) = requested_name {
+            tx.query_row(
+                "SELECT conversation_id, epoch, name, description FROM memberships
+                 WHERE name = ?1 AND status IN ('active', 'offline')
+                 ORDER BY epoch DESC LIMIT 1",
+                [n],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+        } else {
+            let cleared_from: Option<String> = tx
+                .query_row(
+                    "SELECT cleared_from_conv_id FROM conversations WHERE conversation_id = ?1",
+                    [conversation_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(old_cid) = cleared_from {
+                tx.query_row(
+                    "SELECT conversation_id, epoch, name, description FROM memberships
+                     WHERE conversation_id = ?1 AND status IN ('active', 'offline')
+                     ORDER BY epoch DESC LIMIT 1",
+                    [&old_cid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?
+            } else {
+                None
             }
-            return Ok(MembershipRecord {
-                description: if description.is_empty() {
-                    existing.description
-                } else {
-                    description
-                },
-                ..existing
-            });
-        }
-        return Err(StoreError::InvalidState(format!(
-            "conversation is already joined as `@{}`; leave first before joining as `@{name}`",
-            existing.name
-        )));
-    }
+        };
 
-    // Check whether another conversation currently owns `name`.
-    let holder: Option<(String, i64, String)> = tx
-        .query_row(
-            "SELECT conversation_id, epoch, status FROM memberships
-             WHERE name = ?1 AND status IN ('active', 'offline')",
-            [name],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-
-    if let Some((holder_conv, holder_epoch, holder_status)) = holder {
-        if !reclaim {
-            return Err(StoreError::NameConflict {
-                name: name.to_string(),
-            });
+        let Some((holder_conv, _holder_epoch, holder_name, holder_desc)) = predecessor else {
+            return Err(StoreError::NotFound(
+                "no reclaimable predecessor membership found for `--reclaim`".to_string(),
+            ));
+        };
+        if holder_conv == conversation_id {
+            return Err(StoreError::InvalidState(
+                "cannot `--reclaim` from the same conversation".to_string(),
+            ));
         }
-        // Only allow reclaim if the predecessor has no live active attachment (`ADR-0010` preview).
+
+        // Strict attachment-based liveness check (`ADR-0010`): refuse if ANY window/process
+        // still holds an active attachment on the predecessor conversation!
         let holder_has_active_att: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM attachments WHERE conversation_id = ?1 AND active = 1)",
             [&holder_conv],
             |r| r.get(0),
         )?;
-        if holder_status == "active" && holder_has_active_att {
-            return Err(StoreError::NameConflict {
-                name: name.to_string(),
+        if holder_has_active_att {
+            return Err(StoreError::PredecessorStillActive {
+                conversation_id: holder_conv,
             });
         }
+
+        // Atomically end predecessor membership, drop its pending mail, close obligations,
+        // and delete its subscriptions (`SPEC.md` L27, `ADR-0010`)!
+        leave_conversation_tx(tx, &holder_conv, now)?;
         tx.execute(
-            "UPDATE memberships SET status = 'gone', left_at = ?1
-             WHERE conversation_id = ?2 AND epoch = ?3",
-            params![now, holder_conv, holder_epoch],
+            "UPDATE conversations SET cleared_from_conv_id = NULL, updated_at = ?1
+             WHERE conversation_id = ?2",
+            params![now, conversation_id],
         )?;
+
+        resolved_name = holder_name;
+        if description.is_empty() {
+            description = holder_desc;
+        }
+        reclaimed = true;
+    } else {
+        let Some(n) = requested_name.filter(|s| !s.trim().is_empty()) else {
+            return Err(StoreError::InvalidState(
+                "joinas requires a member name unless using `--reclaim` with verified `/clear` lineage"
+                    .to_string(),
+            ));
+        };
+        resolved_name = n.to_string();
+    }
+
+    // If this conversation is already live under the exact same name, return idempotently (no duplicate join event!).
+    if let Some(existing) = get_live_membership_conn(tx, conversation_id)? {
+        if existing.name == resolved_name {
+            let description_changed =
+                !description.is_empty() && existing.description != description;
+            if description_changed {
+                tx.execute(
+                    "UPDATE memberships SET description = ?1 WHERE conversation_id = ?2 AND epoch = ?3",
+                    params![description, conversation_id, existing.epoch],
+                )?;
+            }
+            return Ok(JoinedOutcome {
+                membership: MembershipRecord {
+                    description: if description.is_empty() {
+                        existing.description
+                    } else {
+                        description
+                    },
+                    ..existing
+                },
+                join_event_short_id: None,
+                join_event_notified: 0,
+                reclaimed: false,
+                already_joined: true,
+                description_changed,
+            });
+        }
+        return Err(StoreError::InvalidState(format!(
+            "conversation is already joined as `@{}`; leave first before joining as `@{resolved_name}`",
+            existing.name
+        )));
+    }
+
+    // Check whether another conversation currently owns `resolved_name`.
+    let holder_exists: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM memberships
+            WHERE name = ?1 AND status IN ('active', 'offline')
+        )",
+        [&resolved_name],
+        |r| r.get(0),
+    )?;
+    if holder_exists {
+        return Err(StoreError::NameConflict {
+            name: resolved_name,
+        });
     }
 
     let next_epoch: i64 = tx.query_row(
@@ -3355,23 +5163,242 @@ fn join_conversation_tx(
         |r| r.get(0),
     )?;
 
+    let has_active_att: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attachments WHERE conversation_id = ?1 AND active = 1)",
+        [conversation_id],
+        |r| r.get(0),
+    )?;
+    let initial_status = if has_active_att { "active" } else { "offline" };
+
     tx.execute(
         "INSERT INTO memberships
             (conversation_id, epoch, name, description, status, joined_at)
-         VALUES (?1, ?2, ?3, ?4, 'active', ?5)",
-        params![conversation_id, next_epoch, name, description, now],
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            conversation_id,
+            next_epoch,
+            resolved_name,
+            description,
+            initial_status,
+            now
+        ],
     )?;
 
-    Ok(MembershipRecord {
+    let membership = MembershipRecord {
         conversation_id: conversation_id.to_string(),
         epoch: next_epoch,
-        name: name.to_string(),
-        description,
-        status: "active".to_string(),
+        name: resolved_name.clone(),
+        description: description.clone(),
+        status: initial_status.to_string(),
         dnd_until: None,
         compaction_epoch: 0,
         guidance_delivered_epoch: 0,
+    };
+
+    // Atomic `join` registry event + numbered `event_seq` + unified `short_id_registry` entry
+    // + per-subscriber deliveries (`SPEC.md` L39-46, `Codex #6`). NEVER emitted on `--reclaim`!
+    let mut join_event_short_id = None;
+    let mut join_event_notified = 0usize;
+    if !reclaimed {
+        let mut sub_stmt = tx.prepare(
+            "SELECT s.conversation_id, s.membership_epoch, m.name
+             FROM subscriptions s
+             JOIN memberships m
+               ON m.conversation_id = s.conversation_id AND m.epoch = s.membership_epoch
+             WHERE s.event_kind = 'join'
+               AND m.status IN ('active', 'offline')
+               AND NOT (s.conversation_id = ?1 AND s.membership_epoch = ?2)
+             ORDER BY m.name ASC",
+        )?;
+        let subscribers: Vec<(String, i64, String)> = sub_stmt
+            .query_map(params![conversation_id, next_epoch], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(sub_stmt);
+
+        // Enforce per-recipient pending queue limit on join-event fan-out too (`R4-M2`),
+        // skipping subscribers already at or above `max_pending_per_recipient` (excluding
+        // inbox-fetched deliveries that workers skip).
+        let mut eligible_subscribers = Vec::with_capacity(subscribers.len());
+        for (sub_conv, sub_epoch, sub_name) in subscribers {
+            let pending_count = usize::try_from(tx.query_row(
+                "SELECT COUNT(*) FROM deliveries
+                 WHERE recipient_conv_id = ?1 AND recipient_epoch = ?2
+                   AND status IN ('stored', 'claimed', 'attempting', 'failed_retryable')
+                   AND inbox_fetched_at IS NULL",
+                params![sub_conv, sub_epoch],
+                |r| r.get::<_, i64>(0),
+            )?)
+            .unwrap_or(0);
+            if pending_count < max_pending_per_recipient {
+                eligible_subscribers.push((sub_conv, sub_epoch, sub_name));
+            }
+        }
+
+        let machine_id: String =
+            tx.query_row("SELECT value FROM meta WHERE key = 'machine_id'", [], |r| {
+                r.get(0)
+            })?;
+        let yard_paused: bool = tx
+            .query_row("SELECT value FROM meta WHERE key = 'paused'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .as_deref()
+            == Some("1");
+
+        let env_msg_id = Uuid::now_v7().to_string();
+        let event_short_id = allocate_short_id_tx(tx, "event", &env_msg_id, now)?;
+        let body_sha256 = sha256_hex(description.as_bytes());
+        let expires_at = now.saturating_add(DEFAULT_EVENT_TTL_SECS);
+        let sub_names: Vec<&str> = eligible_subscribers
+            .iter()
+            .map(|(_, _, n)| n.as_str())
+            .collect();
+        let recip_json = serde_json::to_string(&sub_names)?;
+
+        tx.execute(
+            "INSERT INTO messages
+                (msg_id, short_id, origin_machine_id, sender_conv_id, sender_epoch, sender_name,
+                 msg_type, reply_to_msg_id, causal_depth, body, body_sha256, created_at, expires_at,
+                 brb_run_id, recipient_names_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 6, NULL, 0, ?7, ?8, ?9, ?10, NULL, ?11)",
+            params![
+                env_msg_id,
+                event_short_id,
+                machine_id,
+                conversation_id,
+                next_epoch,
+                resolved_name,
+                description,
+                body_sha256,
+                now,
+                expires_at,
+                recip_json
+            ],
+        )?;
+
+        let event_payload = serde_json::json!({
+            "event_kind": "join",
+            "short_id": event_short_id,
+            "subject_conv_id": conversation_id,
+            "subject_epoch": next_epoch,
+            "subject_name": resolved_name,
+            "description": description,
+            "subscribers": sub_names,
+        });
+        tx.execute(
+            "INSERT INTO registry_events
+                (short_id, envelope_msg_id, event_kind, subject_conv_id, subject_epoch,
+                 subject_name, payload_json, created_at)
+             VALUES (?1, ?2, 'join', ?3, ?4, ?5, ?6, ?7)",
+            params![
+                event_short_id,
+                env_msg_id,
+                conversation_id,
+                next_epoch,
+                resolved_name,
+                serde_json::to_string(&event_payload)?,
+                now
+            ],
+        )?;
+
+        for (sub_conv, sub_epoch, _sub_name) in &eligible_subscribers {
+            let next_seq: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(recipient_seq), 0) + 1
+                 FROM deliveries
+                 WHERE recipient_conv_id = ?1 AND recipient_epoch = ?2 AND lane = 'peer'",
+                params![sub_conv, sub_epoch],
+                |r| r.get(0),
+            )?;
+            let dnd_active: bool = tx
+                .query_row(
+                    "SELECT dnd_until FROM memberships WHERE conversation_id = ?1 AND epoch = ?2",
+                    params![sub_conv, sub_epoch],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten()
+                .is_some_and(|until| until > now);
+            let dlv_id = format!("dlv-{}", Uuid::now_v7().simple());
+            tx.execute(
+                "INSERT INTO deliveries
+                    (delivery_id, msg_id, recipient_conv_id, recipient_epoch, recipient_seq,
+                     lane, status, held_paused, held_dnd, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'peer', 'stored', ?6, ?7, ?8, ?8)",
+                params![
+                    dlv_id,
+                    env_msg_id,
+                    sub_conv,
+                    sub_epoch,
+                    next_seq,
+                    i64::from(yard_paused),
+                    i64::from(dnd_active),
+                    now
+                ],
+            )?;
+        }
+
+        join_event_short_id = Some(event_short_id);
+        join_event_notified = eligible_subscribers.len();
+    }
+
+    Ok(JoinedOutcome {
+        membership,
+        join_event_short_id,
+        join_event_notified,
+        reclaimed,
+        already_joined: false,
+        description_changed: false,
     })
+}
+
+fn parse_inbox_cursor(raw: &str) -> Result<(i64, i64, i64, i64), StoreError> {
+    let mut parts = raw.split(':');
+    let (Some(a), Some(b), Some(c), Some(d), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err(StoreError::InvalidState(format!(
+            "invalid inbox pagination cursor `{raw}`"
+        )));
+    };
+    let parse_i64 = |s: &str| {
+        s.parse::<i64>().map_err(|_| {
+            StoreError::InvalidState(format!("invalid inbox pagination cursor `{raw}`"))
+        })
+    };
+    let tier = parse_i64(a)?;
+    if !(0..=3).contains(&tier) {
+        return Err(StoreError::InvalidState(format!(
+            "invalid inbox pagination cursor tier in `{raw}`"
+        )));
+    }
+    Ok((tier, parse_i64(b)?, parse_i64(c)?, parse_i64(d)?))
+}
+
+fn join_conversation_tx(
+    tx: &Transaction<'_>,
+    conversation_id: &str,
+    name: &str,
+    description: &str,
+    reclaim: bool,
+    now: i64,
+) -> Result<MembershipRecord, StoreError> {
+    join_conversation_with_events_tx(
+        tx,
+        conversation_id,
+        Some(name),
+        description,
+        reclaim,
+        RateLimitPolicy::default().max_pending_per_recipient,
+        now,
+    )
+    .map(|o| o.membership)
 }
 
 fn leave_conversation_tx(
@@ -3409,9 +5436,39 @@ fn leave_conversation_tx(
         params![now, conversation_id, rec.epoch],
     )?;
 
+    // End all registry event subscriptions bound to the departed epoch (`SPEC.md` L45).
+    tx.execute(
+        "DELETE FROM subscriptions
+         WHERE conversation_id = ?1 AND membership_epoch = ?2",
+        params![conversation_id, rec.epoch],
+    )?;
+
     Ok(MembershipRecord {
         status: "left".to_string(),
         ..rec
+    })
+}
+
+fn row_to_event_command(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventCommandSpec> {
+    let args_json: String = r.get(4)?;
+    let args: Vec<String> = serde_json::from_str(&args_json).unwrap_or_default();
+    let policy_str: String = r.get(8)?;
+    let policy = match policy_str.as_str() {
+        "retry" => EventCmdPolicy::Retry,
+        _ => EventCmdPolicy::Skip,
+    };
+    Ok(EventCommandSpec {
+        command_id: r.get(0)?,
+        event_kind: r.get(1)?,
+        executable: r.get(2)?,
+        executable_sha256: r.get(3)?,
+        args,
+        cwd: r.get(5)?,
+        timeout_ms: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(5_000),
+        max_output_bytes: usize::try_from(r.get::<_, i64>(7)?).unwrap_or(16_384),
+        policy,
+        enabled: r.get::<_, i64>(9)? != 0,
+        created_at: r.get(10)?,
     })
 }
 
@@ -3624,6 +5681,8 @@ mod tests {
             git_branch: Some("main".to_string()),
             model: Some("test-model".to_string()),
             endpoint_meta: serde_json::json!({}),
+            start_source: None,
+            derived_from_session_id: None,
             now,
         }
     }
@@ -3738,7 +5797,9 @@ mod tests {
                         causal_depth: 0,
                         body: "sensitive old body".to_string(),
                         recipients: vec![(mb.conversation_id.clone(), mb.epoch, mb.name.clone())],
+                        is_broadcast: false,
                         brb_run_id: None,
+                        ttl_secs: None,
                         now: t0,
                     },
                 )
@@ -3781,7 +5842,9 @@ mod tests {
                         causal_depth: 0,
                         body: "open obligation must survive".to_string(),
                         recipients: vec![(mb.conversation_id.clone(), mb.epoch, mb.name.clone())],
+                        is_broadcast: false,
                         brb_run_id: None,
+                        ttl_secs: None,
                         now: t0,
                     },
                 )
@@ -3817,11 +5880,11 @@ mod tests {
             .append_event_log("test_old", &serde_json::json!({"ok": true}), t0)
             .expect("ev");
 
-        // Advance clock by 31 days.
+        // Advance clock by 31 days (purges `old_fyi` + 2 old `join` event envelopes = 3 bodies/tombstones).
         let t_31d = t0 + 31 * 86_400;
         let report = store.sweep_retention(t_31d).expect("sweep");
-        assert_eq!(report.bodies_purged, 1);
-        assert_eq!(report.tombstones_marked, 1);
+        assert_eq!(report.bodies_purged, 3);
+        assert_eq!(report.tombstones_marked, 3);
         assert_eq!(report.idempotency_ops_deleted, 2);
         assert_eq!(report.confirmations_deleted, 1);
         assert_eq!(report.event_log_deleted, 1);
@@ -3882,7 +5945,9 @@ mod tests {
                         causal_depth: 0,
                         body: "peer 1".to_string(),
                         recipients: vec![(mb.conversation_id.clone(), mb.epoch, mb.name.clone())],
+                        is_broadcast: false,
                         brb_run_id: None,
+                        ttl_secs: None,
                         now,
                     },
                 )
@@ -3902,7 +5967,9 @@ mod tests {
                         causal_depth: 0,
                         body: "peer 2".to_string(),
                         recipients: vec![(mb.conversation_id.clone(), mb.epoch, mb.name.clone())],
+                        is_broadcast: false,
                         brb_run_id: None,
+                        ttl_secs: None,
                         now: now + 1,
                     },
                 )
@@ -3955,7 +6022,9 @@ mod tests {
                         causal_depth: 0,
                         body: "rebooting soon".to_string(),
                         recipients: vec![(mb.conversation_id.clone(), mb.epoch, mb.name.clone())],
+                        is_broadcast: false,
                         brb_run_id: Some("r2m".to_string()),
+                        ttl_secs: None,
                         now: now + 3,
                     },
                 )

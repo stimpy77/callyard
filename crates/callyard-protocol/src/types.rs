@@ -327,10 +327,15 @@ impl DeliveryStatus {
                 next,
                 Self::Attempting | Self::Stored | Self::Expired | Self::Dropped
             ),
-            // Correlated reply can arrive before the worker finishes committing its callback.
+            // Correlated reply can arrive before the worker finishes committing its callback;
+            // explicit pre-queue failure after recipient left drops atomically in one transaction.
             Self::Attempting => matches!(
                 next,
-                Self::Accepted | Self::FailedRetryable | Self::Unknown | Self::Replied
+                Self::Accepted
+                    | Self::FailedRetryable
+                    | Self::Unknown
+                    | Self::Replied
+                    | Self::Dropped
             ),
             Self::FailedRetryable => matches!(next, Self::Stored | Self::Expired | Self::Dropped),
             Self::Accepted => matches!(next, Self::Replied),

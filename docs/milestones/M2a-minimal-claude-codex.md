@@ -1,6 +1,6 @@
 # Milestone M2a — Minimal Core, Fake-Adapter Failure Suite, Retention Sweep, `confirm`, Dev Installer & First Claude↔Codex Conversation
 
-- **Status:** `AWAITING_REVIEW`
+- **Status:** `APPROVED`
 - **Spec Step:** Build Order Step 2a (split from M2 per `ADR-0002` & `ADR-0004`)
 - **Predecessor Tag:** `milestone/m1b`
 - **Target Tag:** `milestone/m2a`
@@ -91,4 +91,4 @@ Must pass:
   3. Account for project trust & parent-directory `.codex/config.toml` precedence (taking the weaker isolation label when untrusted) in `hook.rs`.
   4. Add dedicated unit tests for `PluginHub` `record_ack`/timeout & `EVENT_SENT` races, attached `-p<val>`, and unreadable project `.codex/config.toml`.
 - **ADRs Created / Updated:** No new ADRs required; implements `ADR-0001` through `ADR-0011` (with the `attempting -> dropped` single-tx shortcut noted above for `M2b` doc/state-table sync).
-- **Operator Sign-Off:** `PENDING`
+- **Operator Sign-Off:** `APPROVED` (2026-12-21, `milestone/m2a` @ `6912ff9`)

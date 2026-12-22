@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 callyard-harnesses.workspace = true
+callyard-notify.workspace = true
 callyard-protocol.workspace = true
 callyard-store.workspace = true
 libc.workspace = true

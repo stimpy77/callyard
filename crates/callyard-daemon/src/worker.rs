@@ -9,7 +9,7 @@ use callyard_harnesses::{
 };
 use callyard_protocol::{
     DEFAULT_INLINE_BODY_LIMIT, DeliveryStatus, MessageType, format_incoming_message,
-    format_operator_notice, sha256_hex,
+    format_join_event, format_operator_notice, sha256_hex,
 };
 use callyard_store::{ClaimedDelivery, DeliveryLane, Store, StoreError};
 use uuid::Uuid;
@@ -23,6 +23,15 @@ struct GateState {
 }
 
 type ConversationGate = Arc<(Mutex<GateState>, Condvar)>;
+
+#[derive(Default)]
+struct GlobalPauseState {
+    active_peer_dispatches: usize,
+    pause_waiting: usize,
+    pause_exclusive: bool,
+}
+
+type GlobalPauseGate = Arc<(Mutex<GlobalPauseState>, Condvar)>;
 
 /// `Send + Sync` RAII permit for a per-conversation [`DispatchBarrier`] slot.
 ///
@@ -45,11 +54,54 @@ impl Drop for BarrierPermit {
     }
 }
 
-/// Per-conversation dispatch barrier serializing `leave`, attachment replacement, `pause`,
-/// and `dnd` against the worker's `claim -> commit_attempting -> native handoff initiation`
-/// decision without ever holding a SQLite transaction across native harness I/O (`ADR-0004`, `H11`).
+/// `Send + Sync` RAII permit held by a `peer` delivery worker across `commit_attempting`
+/// and native handoff initiation so `pause` waits for all in-flight peer handoff starts to
+/// finish and blocks any new peer submission once `pause` completes (`Codex #5`, `M2b-04`).
+pub struct PeerDispatchPermit {
+    _conv: BarrierPermit,
+    global: GlobalPauseGate,
+}
+
+impl Drop for PeerDispatchPermit {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.global;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.active_peer_dispatches = st.active_peer_dispatches.saturating_sub(1);
+        if st.active_peer_dispatches == 0 && st.pause_waiting > 0 {
+            cv.notify_all();
+        }
+    }
+}
+
+/// Exclusive global pause permit acquired by `callyard pause` (`Codex #5`, `M2b-04`).
+pub struct GlobalPausePermit {
+    global: GlobalPauseGate,
+}
+
+impl Drop for GlobalPausePermit {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.global;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.pause_exclusive = false;
+        cv.notify_all();
+    }
+}
+
+/// Per-conversation & global-pause dispatch barrier serializing `leave`, attachment replacement,
+/// `/clear --reclaim`, `pause`, and `dnd` against the worker's
+/// `claim -> commit_attempting -> native handoff initiation` decision without ever holding a
+/// SQLite transaction across native harness I/O (`ADR-0004`, `H11`, `M2b-04`).
+///
+/// Lock ordering invariant (`H-C`, `M2b-04`):
+/// `global_pause` (when applicable) -> `per-conversation gate(s)` (lexicographical order for pairs)
+/// -> `GuardrailState` -> `Store`.
 #[derive(Default)]
 pub struct DispatchBarrier {
+    global_pause: GlobalPauseGate,
     gates: Mutex<HashMap<String, ConversationGate>>,
 }
 
@@ -59,10 +111,6 @@ impl DispatchBarrier {
     }
 
     /// Acquires exclusive ownership of `conversation_id`'s dispatch barrier.
-    ///
-    /// Lock ordering invariant (`H-C`): ALWAYS acquire this barrier BEFORE
-    /// [`crate::auth::GuardrailState`] and BEFORE calling into [`Store`] so deadlock is
-    /// impossible and a stalled conversation can never block unrelated global RPCs.
     pub fn acquire(&self, conversation_id: &str) -> BarrierPermit {
         let gate = {
             let mut map = self
@@ -86,6 +134,69 @@ impl DispatchBarrier {
         drop(st);
         BarrierPermit { gate }
     }
+
+    /// Acquires exclusive barriers for two conversations in deterministic lexicographical order
+    /// (used by atomic `/clear --reclaim` to fence both predecessor & new conversation without deadlock).
+    pub fn acquire_ordered_pair(&self, conv_a: &str, conv_b: &str) -> Vec<BarrierPermit> {
+        match conv_a.cmp(conv_b) {
+            std::cmp::Ordering::Equal => vec![self.acquire(conv_a)],
+            std::cmp::Ordering::Less => vec![self.acquire(conv_a), self.acquire(conv_b)],
+            std::cmp::Ordering::Greater => vec![self.acquire(conv_b), self.acquire(conv_a)],
+        }
+    }
+
+    /// Acquires a shared peer-dispatch slot + per-conversation exclusive permit (`M2b-04`).
+    /// Blocks while `callyard pause` holds the global pause barrier.
+    pub fn acquire_peer_dispatch(&self, conversation_id: &str) -> PeerDispatchPermit {
+        let global = Arc::clone(&self.global_pause);
+        {
+            let (lock, cv) = &*global;
+            let mut st = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while st.pause_exclusive || st.pause_waiting > 0 {
+                st = cv
+                    .wait(st)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            st.active_peer_dispatches += 1;
+        }
+        let conv = self.acquire(conversation_id);
+        PeerDispatchPermit {
+            _conv: conv,
+            global,
+        }
+    }
+
+    /// Acquires an exclusive global pause permit, waiting until all currently active peer
+    /// `commit_attempting -> native handoff initiation` critical sections finish while blocking
+    /// any new peer workers from starting (`Codex #5`, `M2b-04`).
+    ///
+    /// Type-5 (`OperatorPriority`) dispatches do NOT take the global pause gate and bypass pause!
+    pub fn acquire_global_pause(&self) -> GlobalPausePermit {
+        let global = Arc::clone(&self.global_pause);
+        let (lock, cv) = &*global;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.pause_waiting += 1;
+        while st.pause_exclusive || st.active_peer_dispatches > 0 {
+            st = cv
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        st.pause_waiting -= 1;
+        st.pause_exclusive = true;
+        drop(st);
+        GlobalPausePermit { global }
+    }
+}
+
+/// Unified `Send` barrier permit held by [`DeliveryWorker`] (peer-gated vs priority-only).
+#[allow(dead_code)]
+enum WorkerDispatchPermit {
+    Peer(PeerDispatchPermit),
+    Priority(BarrierPermit),
 }
 
 /// Optional deterministic hooks injected by `M2a-05` failure-mode tests to pause, crash,
@@ -218,10 +329,19 @@ impl DeliveryWorker {
 
         let dispatch = build_dispatch(&claimed);
 
-        // Acquire per-conversation dispatch barrier around dead-PID check, `commit_attempting`,
-        // AND hold it continuously into native handoff initiation (`H11`), releasing via
-        // `on_handoff_initiated` as soon as handoff begins (never holding any SQLite transaction during I/O!).
-        let permit = self.barrier.acquire(&claimed.recipient_conv_id);
+        // Acquire dispatch barrier around dead-PID check, `commit_attempting`, AND hold it
+        // continuously into native handoff initiation (`H11`, `M2b-04`). Peer/event deliveries
+        // take the shared global-pause permit so `callyard pause` strictly fences out new peer
+        // submissions, while Type-5 (`OperatorPriority`) bypasses `pause`!
+        let permit = match claimed.lane {
+            DeliveryLane::Peer => WorkerDispatchPermit::Peer(
+                self.barrier
+                    .acquire_peer_dispatch(&claimed.recipient_conv_id),
+            ),
+            DeliveryLane::OperatorPriority => {
+                WorkerDispatchPermit::Priority(self.barrier.acquire(&claimed.recipient_conv_id))
+            }
+        };
 
         // Pre-attempting dead-PID check (`Medium 6`): if the registered root PID has already
         // exited (e.g., dead Codex session using CLI fallback), transition it offline and revert
@@ -371,6 +491,8 @@ impl DeliveryWorker {
 pub fn build_dispatch(claimed: &ClaimedDelivery) -> DeliveryDispatch {
     let rendered_text = if claimed.msg_type == MessageType::Operator {
         format_operator_notice(&claimed.short_id, &claimed.body)
+    } else if claimed.msg_type == MessageType::Event {
+        format_join_event(&claimed.sender_name, &claimed.short_id, &claimed.body)
     } else {
         format_incoming_message(
             &claimed.sender_name,

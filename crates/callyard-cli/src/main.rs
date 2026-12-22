@@ -16,8 +16,9 @@ use callyard_daemon::{
     DaemonServer, ServerConfig, default_runtime_dir, default_state_dir, served_protocol_version,
 };
 use callyard_protocol::{
-    CONTINUATION_PREFIX, GuardrailMode, MessageType, RpcMethod, RpcResult,
-    indent_continuation_lines, list_doc_topics, parse_short_id, render_doc, sanitize_inline_text,
+    CONTINUATION_PREFIX, EventCmdPolicy, EventStreamPacket, GuardrailMode, MessageType, RpcMethod,
+    RpcResult, indent_continuation_lines, list_doc_topics, parse_short_id, render_doc,
+    sanitize_inline_text,
 };
 use clap::{Parser, Subcommand};
 
@@ -148,12 +149,18 @@ pub(crate) enum Command {
         /// Target a specific member (e.g. `@name`) from an outside operator terminal.
         #[arg(long = "for")]
         for_member: Option<String>,
+        /// Confirmed out-of-band confirmation ID when required.
+        #[arg(long = "confirmation-id")]
+        confirmation_id: Option<String>,
     },
     /// Update a member's description (Milestone M2b).
     Describe {
         /// Target a specific member (e.g. `@name`) from an outside operator terminal.
         #[arg(long = "for")]
         for_member: Option<String>,
+        /// Confirmed out-of-band confirmation ID when required.
+        #[arg(long = "confirmation-id")]
+        confirmation_id: Option<String>,
         #[arg(required = true)]
         description: Vec<String>,
     },
@@ -192,14 +199,20 @@ pub(crate) enum Command {
     },
     /// Inspect the durable result of a previous client `op_id` without resubmitting (Milestone M2a).
     Op { op_id: String },
-    /// Show waiting inbox messages for the current session (Milestone M2a).
-    Inbox,
+    /// Show waiting inbox messages for the current session (Milestone M2a; cursor-paginated in M2b).
+    Inbox {
+        /// Pagination cursor returned by a previous `callyard inbox` call.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
     /// Subscribe a member to registry events (e.g. `join`) (Milestone M2b).
     #[command(visible_alias = "on")]
     Subscribe {
         event: String,
         #[arg(long = "for")]
         for_member: Option<String>,
+        #[arg(long = "confirmation-id")]
+        confirmation_id: Option<String>,
     },
     /// Unsubscribe a member from registry events (Milestone M2b).
     #[command(visible_alias = "off")]
@@ -207,11 +220,15 @@ pub(crate) enum Command {
         event: String,
         #[arg(long = "for")]
         for_member: Option<String>,
+        #[arg(long = "confirmation-id")]
+        confirmation_id: Option<String>,
     },
     /// Emergency stop: pause agent-to-agent mail, events, and reminders (Milestone M2b).
     Pause {
         #[arg(allow_hyphen_values = true)]
         reason: Option<String>,
+        #[arg(long = "confirmation-id")]
+        confirmation_id: Option<String>,
     },
     /// Resume paused delivery (Milestone M2b).
     Resume {
@@ -221,6 +238,26 @@ pub(crate) enum Command {
         /// Also drop DND-held mail when combined with `--drop-held` (Milestone M4).
         #[arg(long, requires = "drop_held")]
         include_dnd: bool,
+        #[arg(long = "confirmation-id")]
+        confirmation_id: Option<String>,
+    },
+    /// Poll or stream broker events (verified outside operator terminal only, Milestone M2b).
+    Events {
+        /// Return events strictly after this sequence number.
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+        /// Maximum entries to return in one poll (ignored when `--follow` is set).
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Keep connection open and stream live events as JSON lines.
+        #[arg(long)]
+        follow: bool,
+    },
+    /// Manage operator-only non-shell `execve` event commands (Milestone M2b).
+    #[command(name = "event-cmd")]
+    EventCmd {
+        #[command(subcommand)]
+        action: EventCmdAction,
     },
     /// Confirm a pending out-of-band operator action from an outside terminal (Milestone M2a).
     Confirm { id: String },
@@ -308,15 +345,46 @@ pub(crate) enum Command {
     Purge,
 }
 
+#[derive(Debug, Subcommand)]
+pub(crate) enum EventCmdAction {
+    /// Register an operator-only non-shell `execve` event command.
+    Add {
+        /// Event kind to trigger on (`member_joined`, `member_left`, `member_renamed`,
+        /// `member_described`, `member_reclaimed`, `message_sent`, `message_replied`,
+        /// `yard_paused`, `yard_resumed`, `session_ended`, `subscription_added`,
+        /// `subscription_removed`, `guardrails_changed`, `retention_days_changed`;
+        /// shorthand aliases `join`, `leave`, `paused`, `resumed`, `rename`, `describe` accepted).
+        event_kind: String,
+        /// Absolute path to the executable (never invoked via a shell).
+        executable: String,
+        /// Working directory (absolute path). Defaults to current directory.
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Timeout in milliseconds (100..=30000).
+        #[arg(long = "timeout-ms")]
+        timeout_ms: Option<u64>,
+        /// Failure policy (`skip` or `retry`).
+        #[arg(long, value_parser = ["skip", "retry"], default_value = "skip")]
+        policy: String,
+        /// Confirmed out-of-band confirmation ID.
+        #[arg(long = "confirmation-id")]
+        confirmation_id: Option<String>,
+        /// Fixed positional arguments passed directly via `execve` (after `--`).
+        #[arg(last = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// List registered event commands.
+    List,
+    /// Remove a registered event command by ID.
+    Remove {
+        command_id: String,
+        #[arg(long = "confirmation-id")]
+        confirmation_id: Option<String>,
+    },
+}
+
 fn deferred_milestone_for(cmd: &Command) -> Option<&'static str> {
     match cmd {
-        Command::Rename { .. }
-        | Command::Describe { .. }
-        | Command::Find { .. }
-        | Command::Subscribe { .. }
-        | Command::Unsubscribe { .. }
-        | Command::Pause { .. }
-        | Command::Resume { .. } => Some("M2b"),
         Command::PrepareRestart { .. } => Some("M3"),
         Command::Alert { .. }
         | Command::Mute { .. }
@@ -397,11 +465,21 @@ pub(crate) fn format_rpc_result(res: &RpcResult) -> String {
             membership_epoch,
             guardrails_mode,
             isolation,
+            join_event_short_id,
+            reclaimed,
             ..
         } => {
+            let verb = if *reclaimed {
+                "reclaimed as"
+            } else {
+                "joined as"
+            };
             let badge = guardrails_mode.status_badge().unwrap_or("");
+            let ev = join_event_short_id
+                .as_deref()
+                .map_or(String::new(), |id| format!("; join event #{id}"));
             format!(
-                "joined as @{name} (epoch {membership_epoch}; {}){}",
+                "{verb} @{name} (epoch {membership_epoch}; {}{ev}){}",
                 isolation.display_label(),
                 if badge.is_empty() {
                     String::new()
@@ -415,6 +493,137 @@ pub(crate) fn format_rpc_result(res: &RpcResult) -> String {
             membership_epoch,
             ..
         } => format!("left yard (@{name}, epoch {membership_epoch})"),
+        RpcResult::Renamed {
+            old_name,
+            new_name,
+            membership_epoch,
+            ..
+        } => format!("renamed @{old_name} -> @{new_name} (epoch {membership_epoch})"),
+        RpcResult::Described {
+            name, description, ..
+        } => format!(
+            "updated @{name} description: {}",
+            sanitize_inline_text(description)
+        ),
+        RpcResult::Subscribed {
+            member_name,
+            event_kind,
+            already_subscribed,
+        } => {
+            if *already_subscribed {
+                format!("@{member_name} already subscribed to `{event_kind}`")
+            } else {
+                format!("subscribed @{member_name} to `{event_kind}`")
+            }
+        }
+        RpcResult::Unsubscribed {
+            member_name,
+            event_kind,
+            removed,
+        } => {
+            if *removed {
+                format!("unsubscribed @{member_name} from `{event_kind}`")
+            } else {
+                format!("@{member_name} was not subscribed to `{event_kind}`")
+            }
+        }
+        RpcResult::Paused {
+            reason,
+            held_count,
+            in_flight_delivery_ids,
+            ..
+        } => format!(
+            "yard paused{} (held={held_count}, in_flight={})",
+            reason
+                .as_deref()
+                .map_or(String::new(), |r| format!(": {}", sanitize_inline_text(r))),
+            in_flight_delivery_ids.len()
+        ),
+        RpcResult::Resumed {
+            released_count,
+            dropped_count,
+            expired_count,
+            dnd_preserved_count,
+            ..
+        } => format!(
+            "yard resumed (released={released_count}, dropped={dropped_count}, expired={expired_count}, dnd_preserved={dnd_preserved_count})"
+        ),
+        RpcResult::EventCommandAdded(spec) => format!(
+            "added event command {} (event={}, exe={}, policy={}, timeout_ms={})",
+            spec.command_id,
+            spec.event_kind,
+            spec.executable,
+            spec.policy.as_str(),
+            spec.timeout_ms
+        ),
+        RpcResult::EventCommandList { commands } => {
+            if commands.is_empty() {
+                "No event commands configured.".to_string()
+            } else {
+                commands
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{} event={} exe={} args={:?} cwd={} policy={} timeout_ms={}",
+                            c.command_id,
+                            c.event_kind,
+                            c.executable,
+                            c.args,
+                            c.cwd,
+                            c.policy.as_str(),
+                            c.timeout_ms
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        RpcResult::EventCommandRemoved {
+            command_id,
+            removed,
+        } => {
+            if *removed {
+                format!("removed event command {command_id}")
+            } else {
+                format!("event command {command_id} not found")
+            }
+        }
+        RpcResult::EventPollResult {
+            events,
+            latest_seq,
+            gap_dropped,
+        } => {
+            let mut lines = Vec::new();
+            if *gap_dropped > 0 {
+                lines.push(
+                    serde_json::json!({
+                        "packet": "gap",
+                        "data": { "dropped_count": gap_dropped, "latest_seq": latest_seq }
+                    })
+                    .to_string(),
+                );
+            }
+            if events.is_empty() && lines.is_empty() {
+                format!("no events (latest_seq={latest_seq})")
+            } else {
+                for e in events {
+                    if let Ok(s) = serde_json::to_string(e) {
+                        lines.push(s);
+                    }
+                }
+                lines.join("\n")
+            }
+        }
+        RpcResult::GoneSweepSummary { marked_gone } => {
+            format!("gone sweep: marked_gone={marked_gone}")
+        }
+        RpcResult::SessionEnded {
+            conversation_id,
+            detached_attachments,
+            clear_lineage_recorded,
+        } => format!(
+            "session ended ({conversation_id}, detached={detached_attachments}, clear_lineage={clear_lineage_recorded})"
+        ),
         RpcResult::MemberList {
             guardrails_mode,
             members,
@@ -542,7 +751,13 @@ pub(crate) fn format_rpc_result(res: &RpcResult) -> String {
                 format!("op {op_id}: committed")
             }
         }
-        RpcResult::Inbox { member_name, items } => {
+        RpcResult::Inbox {
+            member_name,
+            items,
+            has_more,
+            remaining_count,
+            next_cursor,
+        } => {
             if items.is_empty() {
                 format!("inbox (@{member_name}): empty")
             } else {
@@ -552,6 +767,15 @@ pub(crate) fn format_rpc_result(res: &RpcResult) -> String {
                         "[{}] {}",
                         item.display_status, item.rendered_preview
                     ));
+                }
+                if *has_more {
+                    if let Some(cur) = next_cursor.as_deref() {
+                        lines.push(format!(
+                            "... {remaining_count} more item(s); run `callyard inbox --cursor {cur}` to view older mail"
+                        ));
+                    } else {
+                        lines.push(format!("... {remaining_count} more item(s)"));
+                    }
                 }
                 lines.join("\n")
             }
@@ -712,7 +936,168 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
             },
             stdout,
         ),
+        Command::Rename {
+            new_name,
+            for_member,
+            confirmation_id,
+        } => execute_rpc(
+            true,
+            RpcMethod::Rename {
+                new_name: new_name.clone(),
+                for_member: for_member.clone(),
+                confirmation_id: confirmation_id.clone(),
+            },
+            stdout,
+        ),
+        Command::Describe {
+            for_member,
+            confirmation_id,
+            description,
+        } => execute_rpc(
+            true,
+            RpcMethod::Describe {
+                description: description.join(" "),
+                for_member: for_member.clone(),
+                confirmation_id: confirmation_id.clone(),
+            },
+            stdout,
+        ),
         Command::List => execute_rpc(false, RpcMethod::List, stdout),
+        Command::Find { term } => {
+            execute_rpc(false, RpcMethod::Find { term: term.clone() }, stdout)
+        }
+        Command::Subscribe {
+            event,
+            for_member,
+            confirmation_id,
+        } => execute_rpc(
+            true,
+            RpcMethod::Subscribe {
+                event_kind: event.clone(),
+                for_member: for_member.clone(),
+                confirmation_id: confirmation_id.clone(),
+            },
+            stdout,
+        ),
+        Command::Unsubscribe {
+            event,
+            for_member,
+            confirmation_id,
+        } => execute_rpc(
+            true,
+            RpcMethod::Unsubscribe {
+                event_kind: event.clone(),
+                for_member: for_member.clone(),
+                confirmation_id: confirmation_id.clone(),
+            },
+            stdout,
+        ),
+        Command::Pause {
+            reason,
+            confirmation_id,
+        } => execute_rpc(
+            true,
+            RpcMethod::Pause {
+                reason: reason.clone(),
+                confirmation_id: confirmation_id.clone(),
+            },
+            stdout,
+        ),
+        Command::Resume {
+            drop_held,
+            include_dnd,
+            confirmation_id,
+        } => execute_rpc(
+            true,
+            RpcMethod::Resume {
+                drop_held: *drop_held,
+                include_dnd: *include_dnd,
+                confirmation_id: confirmation_id.clone(),
+            },
+            stdout,
+        ),
+        Command::Events {
+            after,
+            limit,
+            follow,
+        } => {
+            if *follow {
+                let client = BrokerClient::from_env();
+                match client.stream_events(BrokerClient::caller_claim_from_env(), *after, |pkt| {
+                    if matches!(pkt, EventStreamPacket::Keepalive { .. }) {
+                        return true;
+                    }
+                    if let Ok(line) = serde_json::to_string(&pkt)
+                        && (writeln!(stdout, "{line}").is_err() || stdout.flush().is_err())
+                    {
+                        return false;
+                    }
+                    true
+                }) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        let _ = writeln!(io::stderr(), "{err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            } else {
+                execute_rpc(
+                    false,
+                    RpcMethod::PollEvents {
+                        after_seq: *after,
+                        limit: Some(*limit),
+                    },
+                    stdout,
+                )
+            }
+        }
+        Command::EventCmd { action } => match action {
+            EventCmdAction::Add {
+                event_kind,
+                executable,
+                cwd,
+                timeout_ms,
+                policy,
+                confirmation_id,
+                args,
+            } => {
+                let resolved_cwd = cwd.clone().unwrap_or_else(|| {
+                    std::env::current_dir()
+                        .map_or_else(|_| "/".to_string(), |p| p.to_string_lossy().into_owned())
+                });
+                let pol = if policy == "retry" {
+                    EventCmdPolicy::Retry
+                } else {
+                    EventCmdPolicy::Skip
+                };
+                execute_rpc(
+                    true,
+                    RpcMethod::EventCmdAdd {
+                        event_kind: event_kind.clone(),
+                        executable: executable.clone(),
+                        args: args.clone(),
+                        cwd: resolved_cwd,
+                        timeout_ms: *timeout_ms,
+                        max_output_bytes: None,
+                        policy: pol,
+                        confirmation_id: confirmation_id.clone(),
+                    },
+                    stdout,
+                )
+            }
+            EventCmdAction::List => execute_rpc(false, RpcMethod::EventCmdList, stdout),
+            EventCmdAction::Remove {
+                command_id,
+                confirmation_id,
+            } => execute_rpc(
+                true,
+                RpcMethod::EventCmdRemove {
+                    command_id: command_id.clone(),
+                    confirmation_id: confirmation_id.clone(),
+                },
+                stdout,
+            ),
+        },
         Command::Send { msg_type, args } => {
             let ty = match MessageType::try_sendable(*msg_type) {
                 Ok(t) => t,
@@ -739,13 +1124,20 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
             )
         }
         Command::Reply { id, note, args } => {
-            let body = args.join(" ");
+            let (extra_recipients, body) = match split_reply_extra_recipients_and_body(args) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "callyard: {err}");
+                    return ExitCode::from(2);
+                }
+            };
             execute_rpc(
                 true,
                 RpcMethod::Reply {
                     target_short_id: id.clone(),
                     body,
                     note: note.clone(),
+                    extra_recipients,
                 },
                 stdout,
             )
@@ -764,7 +1156,13 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
             },
             stdout,
         ),
-        Command::Inbox => execute_rpc(false, RpcMethod::Inbox, stdout),
+        Command::Inbox { cursor } => execute_rpc(
+            false,
+            RpcMethod::Inbox {
+                cursor: cursor.clone(),
+            },
+            stdout,
+        ),
         Command::Confirm { id } => execute_rpc(
             true,
             RpcMethod::Confirm {
@@ -835,7 +1233,8 @@ fn preprocess_freeform_args(raw: Vec<OsString>) -> Vec<OsString> {
     let (value_flags, bool_flags): (&[&str], &[&str]) = match subcmd {
         "send" => (&["--type"], &[]),
         "reply" => (&["--note"], &[]),
-        "describe" => (&["--for"], &[]),
+        "describe" => (&["--for", "--confirmation-id"], &[]),
+        "pause" => (&["--confirmation-id"], &[]),
         "alert" => (&[], &["--urgent"]),
         _ => return raw,
     };
@@ -913,10 +1312,31 @@ where
     Cli::try_parse_from(normalized)
 }
 
+/// Splits optional leading `@recipient` add-ons from a `callyard reply <id> [@extra...] <body...>`
+/// argument list while preserving plain replies like `reply k7q ready`.
+fn split_reply_extra_recipients_and_body(args: &[String]) -> Result<(Vec<String>, String), String> {
+    let mut extras = Vec::new();
+    let mut body_start = 0usize;
+    for (idx, tok) in args.iter().enumerate() {
+        if tok.starts_with('@') && body_start == idx {
+            extras.push(tok.clone());
+            body_start = idx + 1;
+        } else {
+            break;
+        }
+    }
+    let body = args[body_start..].join(" ");
+    if body.trim().is_empty() {
+        return Err("reply requires a non-empty message body".to_string());
+    }
+    Ok((extras, body))
+}
+
 /// Converts a parsed [`Cli`] command into an agent-callable `(is_mutating, RpcMethod)` using
 /// the EXACT same CLI parser (`parse_cli` + `preprocess_freeform_args`) so documented flag orders
 /// like `callyard send @codex --type 2 "msg"` and `callyard reply k7q ready --note "x"` produce
 /// byte-identical `RpcMethod` digests in both CLI and `PreToolUse` hooks (`H-A`)!
+#[allow(clippy::too_many_lines)]
 pub(crate) fn parse_agent_cli_to_rpc(argv: &[String]) -> Result<(bool, RpcMethod), String> {
     if argv.is_empty() {
         return Err("missing callyard subcommand".to_string());
@@ -930,7 +1350,8 @@ pub(crate) fn parse_agent_cli_to_rpc(argv: &[String]) -> Result<(bool, RpcMethod
     };
     match cmd {
         Command::List => Ok((false, RpcMethod::List)),
-        Command::Inbox => Ok((false, RpcMethod::Inbox)),
+        Command::Find { term } => Ok((false, RpcMethod::Find { term })),
+        Command::Inbox { cursor } => Ok((false, RpcMethod::Inbox { cursor })),
         Command::Show { id } => Ok((false, RpcMethod::Show { short_id: id })),
         Command::Op { op_id } => Ok((false, RpcMethod::OpLookup { op_id })),
         Command::Send { msg_type, args } => {
@@ -946,16 +1367,14 @@ pub(crate) fn parse_agent_cli_to_rpc(argv: &[String]) -> Result<(bool, RpcMethod
             ))
         }
         Command::Reply { id, note, args } => {
-            let body = args.join(" ");
-            if body.trim().is_empty() {
-                return Err("reply requires a non-empty message body".to_string());
-            }
+            let (extra_recipients, body) = split_reply_extra_recipients_and_body(&args)?;
             Ok((
                 true,
                 RpcMethod::Reply {
                     target_short_id: id,
                     body,
                     note,
+                    extra_recipients,
                 },
             ))
         }
@@ -997,6 +1416,118 @@ pub(crate) fn parse_agent_cli_to_rpc(argv: &[String]) -> Result<(bool, RpcMethod
                 true,
                 RpcMethod::Leave {
                     for_member: None,
+                    confirmation_id: None,
+                },
+            ))
+        }
+        Command::Rename {
+            new_name,
+            for_member,
+            confirmation_id,
+        } => {
+            if for_member.is_some() || confirmation_id.is_some() {
+                return Err(
+                    "flags `--for` and `--confirmation-id` are not allowed on agent `rename`"
+                        .to_string(),
+                );
+            }
+            Ok((
+                true,
+                RpcMethod::Rename {
+                    new_name,
+                    for_member: None,
+                    confirmation_id: None,
+                },
+            ))
+        }
+        Command::Describe {
+            for_member,
+            confirmation_id,
+            description,
+        } => {
+            if for_member.is_some() || confirmation_id.is_some() {
+                return Err(
+                    "flags `--for` and `--confirmation-id` are not allowed on agent `describe`"
+                        .to_string(),
+                );
+            }
+            Ok((
+                true,
+                RpcMethod::Describe {
+                    description: description.join(" "),
+                    for_member: None,
+                    confirmation_id: None,
+                },
+            ))
+        }
+        Command::Subscribe {
+            event,
+            for_member,
+            confirmation_id,
+        } => {
+            if for_member.is_some() || confirmation_id.is_some() {
+                return Err(
+                    "flags `--for` and `--confirmation-id` are not allowed on agent `subscribe`"
+                        .to_string(),
+                );
+            }
+            Ok((
+                true,
+                RpcMethod::Subscribe {
+                    event_kind: event,
+                    for_member: None,
+                    confirmation_id: None,
+                },
+            ))
+        }
+        Command::Unsubscribe {
+            event,
+            for_member,
+            confirmation_id,
+        } => {
+            if for_member.is_some() || confirmation_id.is_some() {
+                return Err(
+                    "flags `--for` and `--confirmation-id` are not allowed on agent `unsubscribe`"
+                        .to_string(),
+                );
+            }
+            Ok((
+                true,
+                RpcMethod::Unsubscribe {
+                    event_kind: event,
+                    for_member: None,
+                    confirmation_id: None,
+                },
+            ))
+        }
+        Command::Pause {
+            reason,
+            confirmation_id,
+        } => {
+            if confirmation_id.is_some() {
+                return Err("flag `--confirmation-id` is not allowed on agent `pause`".to_string());
+            }
+            Ok((
+                true,
+                RpcMethod::Pause {
+                    reason,
+                    confirmation_id: None,
+                },
+            ))
+        }
+        Command::Resume {
+            drop_held,
+            include_dnd,
+            confirmation_id,
+        } => {
+            if confirmation_id.is_some() {
+                return Err("flag `--confirmation-id` is not allowed on agent `resume`".to_string());
+            }
+            Ok((
+                true,
+                RpcMethod::Resume {
+                    drop_held,
+                    include_dnd,
                     confirmation_id: None,
                 },
             ))
@@ -1175,6 +1706,7 @@ mod tests {
             Some(Command::Describe {
                 for_member,
                 description,
+                ..
             }) => {
                 assert_eq!(for_member.as_deref(), Some("@sec"));
                 assert_eq!(description, vec!["- owns auth"]);

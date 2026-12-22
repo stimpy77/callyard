@@ -339,6 +339,8 @@ fn register_and_join(
                     model: None,
                     endpoint_meta: serde_json::json!({}),
                     agent_id: None,
+                    start_source: None,
+                    derived_from_session_id: None,
                 },
             ),
         )
@@ -1178,6 +1180,7 @@ impl WorkerStepHooks for ReplyDuringNativeWriteHook {
                     target_short_id: self.req_short_id.clone(),
                     body: "handled before worker callback".to_string(),
                     note: None,
+                    extra_recipients: Vec::new(),
                 },
             )
             .expect("reply beats worker");
@@ -1325,6 +1328,7 @@ fn m2a_reply_beats_worker_and_preserves_evidence() {
             target_short_id: format!("#{req2_short}"),
             body: "replied after unknown".to_string(),
             note: None,
+            extra_recipients: Vec::new(),
         },
     )
     .expect("reply after unknown");
@@ -1414,7 +1418,9 @@ fn m2a_inbox_only_handoff_and_reply() {
         .expect("set holds");
 
     // 1. Unified held-mail visibility: `inbox` AND `show` BOTH hide `m_held` while revealing `m_open`!
-    let inbox = beta.call(&broker, None, RpcMethod::Inbox).expect("inbox");
+    let inbox = beta
+        .call(&broker, None, RpcMethod::Inbox { cursor: None })
+        .expect("inbox");
     let RpcResult::Inbox { items, .. } = inbox else {
         panic!("expected Inbox");
     };
@@ -1466,6 +1472,7 @@ fn m2a_inbox_only_handoff_and_reply() {
             target_short_id: open_short,
             body: "answered from inbox".to_string(),
             note: None,
+            extra_recipients: Vec::new(),
         },
     )
     .expect("inbox reply");
@@ -1740,6 +1747,8 @@ fn m2a_dispatch_barrier_leave_and_reattach() {
                             model: None,
                             endpoint_meta: serde_json::json!({}),
                             agent_id: None,
+                            start_source: None,
+                            derived_from_session_id: None,
                         },
                     ),
                 )
@@ -1760,7 +1769,7 @@ fn m2a_dispatch_barrier_leave_and_reattach() {
 
     // Old attachment gen 1 is now stale and refused (`ADR-0008`).
     let stale_err = gamma
-        .call(&broker, None, RpcMethod::Inbox)
+        .call(&broker, None, RpcMethod::Inbox { cursor: None })
         .expect_err("stale attachment must be refused");
     assert_eq!(stale_err.code, ErrorCode::StaleAttachment);
 
@@ -1984,6 +1993,8 @@ fn m2a_yolo_cold_start_and_mode_auth() {
                     model: None,
                     endpoint_meta: serde_json::json!({}),
                     agent_id: Some("subagent-42".to_string()),
+                    start_source: None,
+                    derived_from_session_id: None,
                 },
             ),
         )
@@ -2015,6 +2026,8 @@ fn m2a_yolo_cold_start_and_mode_auth() {
                     model: None,
                     endpoint_meta: serde_json::json!({}),
                     agent_id: None,
+                    start_source: None,
+                    derived_from_session_id: None,
                 },
             ),
         )
@@ -2303,7 +2316,9 @@ fn m2a_retention_sweep_preserves_tombstones() {
     else {
         panic!("expected MessageSent");
     };
-    let fetched = beta.call(&broker, None, RpcMethod::Inbox).expect("inbox");
+    let fetched = beta
+        .call(&broker, None, RpcMethod::Inbox { cursor: None })
+        .expect("inbox");
     assert!(
         matches!(fetched, RpcResult::Inbox { ref items, .. } if items.iter().any(|i| i.short_id == old_inbox_short))
     );
@@ -2365,8 +2380,9 @@ fn m2a_retention_sweep_preserves_tombstones() {
         panic!("expected RetentionSweep");
     };
     assert_eq!(summary.retention_days, 30);
-    assert_eq!(summary.bodies_purged, 2);
-    assert_eq!(summary.tombstones_marked, 2);
+    // 2 expired messages (`old_sent` + `old_inbox_sent`) + 3 atomic `join` events created at `t0`.
+    assert_eq!(summary.bodies_purged, 5);
+    assert_eq!(summary.tombstones_marked, 5);
 
     let shown_old = alpha
         .call(
@@ -3114,6 +3130,8 @@ fn m2a_security_channel_isolation_and_takeover_rejection() {
                     model: None,
                     endpoint_meta: serde_json::json!({}),
                     agent_id: None,
+                    start_source: None,
+                    derived_from_session_id: None,
                 },
             ),
         )
@@ -3145,6 +3163,8 @@ fn m2a_security_channel_isolation_and_takeover_rejection() {
                     model: None,
                     endpoint_meta: serde_json::json!({}),
                     agent_id: None,
+                    start_source: None,
+                    derived_from_session_id: None,
                 },
             ),
         )
@@ -3720,6 +3740,8 @@ fn m2a_dispatch_barrier_codex_resume_respects_leave() {
                             "app_server_sock": sock.to_string_lossy()
                         }),
                         agent_id: None,
+                        start_source: None,
+                        derived_from_session_id: None,
                     },
                 ),
             )

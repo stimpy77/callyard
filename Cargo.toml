@@ -22,6 +22,7 @@ rust-version = "1.85"
 callyard-protocol = { path = "crates/callyard-protocol" }
 callyard-store = { path = "crates/callyard-store" }
 callyard-harnesses = { path = "crates/callyard-harnesses" }
+callyard-notify = { path = "crates/callyard-notify" }
 callyard-daemon = { path = "crates/callyard-daemon" }
 
 base64 = "0.22"

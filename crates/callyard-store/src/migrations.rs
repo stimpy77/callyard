@@ -26,8 +26,9 @@ use uuid::Uuid;
 
 use crate::error::StoreError;
 
-/// Current Callyard SQLite schema version (`M2a` baseline).
-pub const SCHEMA_VERSION: i64 = 1;
+/// Current Callyard SQLite schema version (`M2b`: v2 adds subscriptions, registry events,
+/// `/clear` lineage, event commands, frozen recipient lists, and pause metadata).
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Default plaintext history retention window in days (`ADR-0004`).
 pub const DEFAULT_RETENTION_DAYS: u32 = 30;
@@ -145,6 +146,9 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
 
     if current < 1 {
         apply_v1(&tx)?;
+    }
+    if current < 2 {
+        apply_v2(&tx)?;
     }
 
     tx.commit()?;
@@ -390,5 +394,83 @@ fn apply_v1(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
         )?;
     }
 
+    Ok(())
+}
+
+const V2_SCHEMA_SQL: &str = "
+ALTER TABLE conversations ADD COLUMN cleared_from_conv_id TEXT;
+ALTER TABLE messages ADD COLUMN recipient_names_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE messages ADD COLUMN is_broadcast INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE pending_confirmations ADD COLUMN revoked_at INTEGER;
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+    conversation_id TEXT NOT NULL,
+    membership_epoch INTEGER NOT NULL,
+    event_kind TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (conversation_id, membership_epoch, event_kind),
+    FOREIGN KEY (conversation_id, membership_epoch)
+        REFERENCES memberships(conversation_id, epoch)
+);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_kind
+    ON subscriptions(event_kind, conversation_id, membership_epoch);
+
+CREATE TABLE IF NOT EXISTS registry_events (
+    event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    short_id TEXT NOT NULL UNIQUE,
+    envelope_msg_id TEXT NOT NULL,
+    event_kind TEXT NOT NULL,
+    subject_conv_id TEXT NOT NULL,
+    subject_epoch INTEGER NOT NULL,
+    subject_name TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (short_id) REFERENCES short_id_registry(short_id),
+    FOREIGN KEY (envelope_msg_id) REFERENCES messages(msg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_registry_events_subject
+    ON registry_events(subject_conv_id, subject_epoch);
+
+CREATE TABLE IF NOT EXISTS pending_clear_lineage (
+    harness TEXT NOT NULL,
+    root_pid INTEGER NOT NULL,
+    old_conversation_id TEXT NOT NULL,
+    old_native_id TEXT NOT NULL,
+    old_name TEXT NOT NULL,
+    old_description TEXT NOT NULL,
+    ended_at INTEGER NOT NULL,
+    PRIMARY KEY (harness, root_pid)
+);
+
+CREATE TABLE IF NOT EXISTS event_commands (
+    command_id TEXT PRIMARY KEY,
+    event_kind TEXT NOT NULL,
+    executable TEXT NOT NULL,
+    executable_sha256 TEXT NOT NULL DEFAULT '',
+    args_json TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    timeout_ms INTEGER NOT NULL,
+    max_output_bytes INTEGER NOT NULL,
+    policy TEXT NOT NULL CHECK (policy IN ('skip', 'retry')),
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_event_commands_kind ON event_commands(event_kind, enabled);
+";
+
+fn apply_v2(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute_batch(V2_SCHEMA_SQL)?;
+    let defaults: &[(&str, &str)] = &[("paused_reason", ""), ("pause_epoch", "0")];
+    for (k, v) in defaults {
+        tx.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES (?1, ?2)",
+            [k, v],
+        )?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '2')",
+        [],
+    )?;
     Ok(())
 }

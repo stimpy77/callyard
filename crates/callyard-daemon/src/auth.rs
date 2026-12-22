@@ -87,6 +87,10 @@ impl Principal {
     pub const fn is_local_root(&self) -> bool {
         matches!(self, Self::JoinedRoot { .. } | Self::UnjoinedRoot { .. })
     }
+
+    pub const fn is_joined_root(&self) -> bool {
+        matches!(self, Self::JoinedRoot { .. })
+    }
 }
 
 /// Action categories matching the locked `ADR-0004` permissions table.
@@ -121,7 +125,7 @@ pub fn authorize_control_action(
     has_valid_oob_confirmation: bool,
 ) -> AuthDecision {
     match action {
-        ActionClass::OwnSessionControl | ActionClass::YardControl => match mode {
+        ActionClass::OwnSessionControl => match mode {
             GuardrailMode::Standard | GuardrailMode::Relaxed => {
                 if principal.is_operator() {
                     AuthDecision::Allowed
@@ -141,6 +145,37 @@ pub fn authorize_control_action(
                     AuthDecision::Denied(RpcError::new(
                         ErrorCode::Forbidden,
                         "caller is neither an operator nor an authenticated local root",
+                    ))
+                }
+            }
+        },
+        ActionClass::YardControl => match mode {
+            GuardrailMode::Standard | GuardrailMode::Relaxed => {
+                if principal.is_operator() {
+                    AuthDecision::Allowed
+                } else {
+                    AuthDecision::Denied(RpcError::new(
+                        ErrorCode::GuardrailsDenied,
+                        format!(
+                            "yard control requires a verified human operator in `{mode}` mode (run from an outside operator terminal, `/callyard` in Claude, or enable local `yolo`)"
+                        ),
+                    ))
+                }
+            }
+            GuardrailMode::Yolo => {
+                // `M2` (`ADR-0004`): unjoined sessions are limited to their own join flow and
+                // MUST NOT pause/resume or control the whole yard even in `yolo`!
+                if principal.is_operator() || principal.is_joined_root() {
+                    AuthDecision::Allowed
+                } else if principal.is_local_root() {
+                    AuthDecision::Denied(RpcError::new(
+                        ErrorCode::NotJoined,
+                        "unjoined session cannot run yard-wide controls (join the yard first)",
+                    ))
+                } else {
+                    AuthDecision::Denied(RpcError::new(
+                        ErrorCode::Forbidden,
+                        "caller is neither an operator nor a joined local root",
                     ))
                 }
             }
@@ -265,21 +300,34 @@ impl GuardrailState {
 
     /// Persists a mode change, clears any process-only `--dangerously-skip-guardrails` override
     /// (`M3`), and immediately revokes non-standard grants when returning to `standard` (`ADR-0004`).
+    ///
+    /// When `consume_confirm` is `Some((cid, action_kind, binding_sha))`, consumes the OOB
+    /// confirmation atomically in the EXACT same SQLite transaction as the mode change (`Low #1`).
+    /// Updates in-memory guardrail state after a transactionally committed mode change (`R4-M6`).
+    pub const fn commit_mode_change_in_memory(&mut self, new_mode: GuardrailMode) {
+        self.persisted_mode = new_mode;
+        self.forced_standard_fallback = false;
+        self.process_yolo_override = false;
+    }
+
+    pub fn apply_mode_change_with_confirm(
+        &mut self,
+        store: &Store,
+        new_mode: GuardrailMode,
+        consume_confirm: Option<(&str, &str, &str)>,
+        now: i64,
+    ) -> Result<usize, callyard_store::StoreError> {
+        let revoked = store.apply_guardrails_mode_tx(new_mode, consume_confirm, now)?;
+        self.commit_mode_change_in_memory(new_mode);
+        Ok(revoked)
+    }
+
     pub fn apply_mode_change(
         &mut self,
         store: &Store,
         new_mode: GuardrailMode,
         now: i64,
     ) -> Result<usize, callyard_store::StoreError> {
-        store.set_persisted_guardrails_mode(new_mode)?;
-        self.persisted_mode = new_mode;
-        self.forced_standard_fallback = false;
-        self.process_yolo_override = false;
-
-        if new_mode == GuardrailMode::Standard {
-            store.revoke_non_standard_grants(now)
-        } else {
-            Ok(0)
-        }
+        self.apply_mode_change_with_confirm(store, new_mode, None, now)
     }
 }

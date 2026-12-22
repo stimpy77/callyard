@@ -14,6 +14,7 @@ callyard-harnesses.workspace = true
 callyard-protocol.workspace = true
 callyard-store.workspace = true
 clap.workspace = true
+libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

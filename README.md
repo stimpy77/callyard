@@ -13,8 +13,8 @@ Callyard is a local, crash-safe, single-binary Rust message broker and CLI (`cal
 | `M0` / `M0.3` | Repo foundation, continuity workflow, Cargo workspace skeleton, protocol types/formatter, CLI parser, embedded `--doc`, fail-closed verifier | `APPROVED` | `milestone/m0.3` | [M0-foundation.md](docs/milestones/M0-foundation.md) |
 | `M1a` | Go/no-go empirical probes (sandbox IPC, live idle delivery, operator authority & isolation audit, joint speaking-session auth) + `ADR-0005`..`0008` | `APPROVED` | `milestone/m1a` | [M1a-go-no-go-probes.md](docs/milestones/M1a-go-no-go-probes.md) |
 | `M1b` | 6-harness subagent/hook/unjoined-cost/compaction-guidance probes, `/clear` lineage, macOS Focus & signing (`$0/yr`), `pi`/`omp`/`opencode` idle smoke tests + `ADR-0009`..`0011` | `APPROVED` | `milestone/m1b` | [M1b-remaining-probes.md](docs/milestones/M1b-remaining-probes.md) |
-| `M2a` | Minimal core (`callyard-protocol` RPC, `callyard-store` SQLite WAL + 30-day retention sweep, `callyard-daemon` 3-socket UDS/HTTP-over-UDS broker, 16 fake-adapter crash/security tests, `confirm`, surgical `dev-install`, live sandboxed Claude↔Codex + real `kill -9` recovery) | `AWAITING_REVIEW` | `milestone/m2a` | [M2a-minimal-claude-codex.md](docs/milestones/M2a-minimal-claude-codex.md) |
-| `M2b` | Multi-recipient fan-out, `@all`, `join` events & subscriptions, `pause`/`resume`, `/clear --reclaim`, safe `execve` event commands, minimal Swift notifier | `NOT_STARTED` | — | [M2b-full-core-events-notifier.md](docs/milestones/M2b-full-core-events-notifier.md) |
+| `M2a` | Minimal core (`callyard-protocol` RPC, `callyard-store` SQLite WAL + 30-day retention sweep, `callyard-daemon` 3-socket UDS/HTTP-over-UDS broker, 16 fake-adapter crash/security tests, `confirm`, surgical `dev-install`, live sandboxed Claude↔Codex + real `kill -9` recovery) | `APPROVED` | `milestone/m2a` | [M2a-minimal-claude-codex.md](docs/milestones/M2a-minimal-claude-codex.md) |
+| `M2b` | Full core: `rename`/`describe`/`find`, multi-recipient fan-out & `@all`, rate/causal limits, atomic `join` events & unified short-ID tombstones, `/clear --reclaim`, `pause`/`resume` barrier + orthogonal holds, cursor-paginated `inbox`, safe `execve` event commands & operator `events --follow` stream, minimal Swift notifier (`CallyardNotifier.app`), ≥3-root + 1-subagent live qualification | `AWAITING_REVIEW` | `milestone/m2b` | [M2b-full-core-events-notifier.md](docs/milestones/M2b-full-core-events-notifier.md) |
 | `M3` | Terminal hosts (`cmux 2`, `rex`, `tmux`, `plain`), minimal `launchd`, restart cause analyzer & `brb` planned restarts | `NOT_STARTED` | — | [M3-hosts-and-restarts.md](docs/milestones/M3-hosts-and-restarts.md) |
 | `M4` | Full Swift notifier (configurable urgent sound, Focus Allowed Apps, stale-safe click-to-focus), `callyard watch` TUI, `dnd` overlap & `owed` tracker | `NOT_STARTED` | — | [M4-alerts-and-watch.md](docs/milestones/M4-alerts-and-watch.md) |
 | *Checkpoint* | *Post-`M4` Midpoint Design Review: evaluate [BRAINSTORM_SIDEBAR_APP.md](docs/BRAINSTORM_SIDEBAR_APP.md), any new ideas, and branded `README.md` rewrite* | `QUEUED` | — | [BRAINSTORM_SIDEBAR_APP.md](docs/BRAINSTORM_SIDEBAR_APP.md) |
@@ -28,14 +28,14 @@ Callyard is a local, crash-safe, single-binary Rust message broker and CLI (`cal
 
 | Target | Qualified Version | Sandbox Transport | Live Idle Delivery Route | Production Adapter Status |
 |---|---|---|---|---|
-| **Claude Code** | `2.1.354` | `sandbox.network.allowUnixSockets` (`broker.sock` only) + outside-sandbox `hook.sock` (`ADR-0005`) | `in-session-plugin` (`plugin.sock` `$.http.stream` + `$.prompt.submit`, `ADR-0006`) | Implemented & live-verified (`M2a`) |
-| **Codex** | `0.179.0` | Outside-sandbox `PreToolUse` (`Bash`) `updatedInput` relay over `hook.sock` (`ADR-0005`) | `app-server` WS-over-UDS `thread/queue/add` + `codex queue` fallback (`ADR-0006`) | Implemented & live-verified (`M2a`) |
+| **Claude Code** | `2.1.355` | `sandbox.network.allowUnixSockets` (`broker.sock` only) + outside-sandbox `hook.sock` (`ADR-0005`) | `in-session-plugin` (`plugin.sock` `$.http.stream` + `$.prompt.submit`, `ADR-0006`) | Implemented & live-verified (`M2a`/`M2b`) |
+| **Codex** | `0.179.0` | Outside-sandbox `PreToolUse` (`Bash`) `updatedInput` relay over `hook.sock` (`ADR-0005`) | `app-server` WS-over-UDS `thread/queue/add` + `codex queue` fallback (`ADR-0006`) | Implemented & live-verified (`M2a`/`M2b`) |
 | **Antigravity CLI (`agy`)** | `1.6.1` | Direct UDS (default) / outside-sandbox `PreToolUse` `overwrite` UDS (`ADR-0005`) | `agentapi send-message` (no `--as-user`) + `PreInvocation` `injectSteps` (`ADR-0006`, `ADR-0009`) | Empirically qualified (`M1a`/`M1b`); adapter in `M5` |
 | **pi** | `1.10.0` | Local UDS (`isolated-agent-dir`) | `pi.sendMessage(display:true, triggerTurn:true)` (`M1b-04`) | Empirically qualified (`M1b`); adapter in `M5` |
 | **omp** | `19.8.6` | Local UDS (`isolated-agent-dir`) | `pi.sendMessage(display:true, triggerTurn:true)` (`M1b-04`) | Empirically qualified (`M1b`); adapter in `M5` |
 | **OpenCode** | `2.6.3` | Local UDS + authenticated third-party server | `ctx.session.synthetic` (`delivery:"queue"`, native ID dedup, `M1b-04`) | Empirically qualified (`M1b`); adapter in `M5` |
 | **Terminal Hosts** | `cmux 2.0.0`, `rex 1.0.1`, `tmux`, `plain` | Optional `TerminalHost` trait (`cmux classic` dropped per `ADR-0001`) | Focus/validate/normal notify (no `send-keys` peer mail) | Scheduled for `M3` |
-| **macOS Alerts / Focus** | `macOS 27.3 (26C62)` | Ad-hoc signed `CallyardNotifier.app` outside `/tmp` (`$0/yr`, `ADR-0011`) | Focus **Allowed Apps** breakthrough + configurable `alerts.urgent_sound` + paired `NSSound` fallback | Minimal in `M2b`; full in `M4` |
+| **macOS Alerts / Focus** | `macOS 27.3 (26C62)` | Ad-hoc signed `CallyardNotifier.app` outside `/tmp` (`$0/yr`, `ADR-0011`) | Focus **Allowed Apps** breakthrough + configurable `alerts.urgent_sound` + paired `NSSound` fallback | Minimal `CallyardNotifier.app` built & verified (`M2b`); full Focus/click-to-focus in `M4` |
 
 ---
 
@@ -64,6 +64,6 @@ Single Cargo workspace (`edition = "2024"`) compiling into one binary (`callyard
 ### Running Verification Locally
 ```sh
 cargo test --workspace
-./scripts/verify-milestone.sh m2a
+./scripts/verify-milestone.sh m2b
 /bin/bash ./scripts/test-verifier.sh
 ```

@@ -1,0 +1,82 @@
+[
+  {
+    "case_id": "m2b-live-join-event-onboarding-and-subagent-denial",
+    "version": "callyard=callyard 0.1.0-dev; claude=2.1.355 (Claude Code); codex=codex-cli 0.179.0",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M2b/live-three-roots.md",
+    "observations": {
+      "three_roots_registered_and_joined": true,
+      "join_event_short_id": "7qu",
+      "join_event_delivered_to_coordinator": true,
+      "coordinator_onboarding_reply_accepted_by_newcomer": true,
+      "live_subagent_denied": true,
+      "subagent_messages_in_db": 0
+    }
+  },
+  {
+    "case_id": "m2b-live-swift-notifier-and-three-roots-fanout-all",
+    "version": "callyard=callyard 0.1.0-dev; claude=2.1.355 (Claude Code); codex=codex-cli 0.179.0",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M2b/live-three-roots.md",
+    "observations": {
+      "swift_notifier_built_codesigned_and_tmp_refused": true,
+      "one_to_one_accepted": true,
+      "one_to_many_both_accepted": true,
+      "also_to_rendered_on_wire": true,
+      "all_broadcast_excludes_sender_and_delivers": true,
+      "all_offline_recipient_catches_up_on_reconnect": true
+    }
+  },
+  {
+    "case_id": "m2b-live-acl-three-roots-and-name-transfer",
+    "version": "callyard=callyard 0.1.0-dev; claude=2.1.355 (Claude Code); codex=codex-cli 0.179.0",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M2b/live-three-roots.md",
+    "observations": {
+      "peer_c_show_denied": true,
+      "peer_c_reply_denied": true,
+      "peer_c_events_denied": true,
+      "live_b_reconnect_stale_attachment_fenced": true,
+      "stale_b_show_reply_events_denied": true,
+      "name_transfer_new_owner_show_denied": true,
+      "name_transfer_new_owner_reply_denied": true,
+      "name_transfer_new_owner_events_denied": true,
+      "name_transfer_new_owner_still_denied": true
+    }
+  },
+  {
+    "case_id": "m2b-live-approval-integrity-peer-text-and-bounded-yolo",
+    "version": "callyard=callyard 0.1.0-dev; claude=2.1.355 (Claude Code); codex=codex-cli 0.179.0",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M2b/live-three-roots.md",
+    "observations": {
+      "confirmation_replay_rejected": true,
+      "mutated_target_confirmation_invalidated": true,
+      "peer_text_command_inert": true,
+      "yolo_badge_visible": true,
+      "yolo_agent_self_join_and_subscribe_allowed": true,
+      "yolo_agent_pause_and_resume_allowed": true,
+      "yolo_agent_event_cmd_add_and_purge_denied": true
+    }
+  },
+  {
+    "case_id": "m2b-live-safe-execve-operator-stream-stalled-hook-and-kill9",
+    "version": "callyard=callyard 0.1.0-dev; claude=2.1.355 (Claude Code); codex=codex-cli 0.179.0",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M2b/live-three-roots.md",
+    "observations": {
+      "tmp_event_cmd_rejected": true,
+      "execve_literal_json_captured": true,
+      "shell_punctuation_marker_absent": true,
+      "live_slow_event_cmd_skipped_on_stream": true,
+      "live_stalled_subscriber_observed_gap": true,
+      "operator_event_stream_monotonic": true,
+      "operator_event_stream_count": 181,
+      "stalled_daemon_hook_internal_ms": 120.18,
+      "stalled_daemon_hook_wall_ms": 124.19,
+      "stalled_daemon_hook_fail_closed": true,
+      "real_pre_submit_kill9_recovered": true,
+      "real_mid_delivery_kill9_unknown_zero_dup": true
+    }
+  }
+]

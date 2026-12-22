@@ -6,6 +6,7 @@
 //! Strictly ZERO TCP listening ports in v1 (`M0`–`M6`).
 
 use std::collections::HashMap;
+use std::env;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -18,10 +19,17 @@ use std::time::{Duration, Instant};
 
 use callyard_harnesses::codex::CodexDeliverer;
 use callyard_harnesses::{DeliveryAttemptOutcome, DeliveryDispatch, HarnessDeliverer};
-use callyard_protocol::{ErrorCode, RpcError, RpcRequest, RpcResponse, read_frame, write_frame};
+use callyard_notify::{AlertSoundPolicy, MacOsSwiftNotifier, NotifierBackend};
+use callyard_protocol::{
+    ErrorCode, EventStreamPacket, RpcError, RpcMethod, RpcRequest, RpcResponse, RpcResult,
+    read_frame, write_frame,
+};
 use callyard_store::{DeliveryLane, Store};
 
 use crate::broker::{Broker, BrokerConfig, SocketChannel};
+use crate::event_runner::{
+    DEFAULT_EVENT_STREAM_CAPACITY, EventCommandRunner, EventStreamHub, MAX_CONCURRENT_EVENT_CMDS,
+};
 use crate::plugin_http::{PluginHub, handle_plugin_http_connection};
 use crate::sys::{
     DirIdentity, acquire_daemon_lock, ensure_socket_dir, peer_credentials, prepare_socket_path,
@@ -46,6 +54,8 @@ pub struct ServerConfig {
     pub state_dir: PathBuf,
     pub broker_config: BrokerConfig,
     pub deliverer: Option<Arc<dyn HarnessDeliverer>>,
+    pub notifier: Option<Arc<dyn NotifierBackend>>,
+    pub event_stream_capacity: usize,
     pub worker_poll_interval: Duration,
     pub retention_sweep_interval: Duration,
 }
@@ -57,6 +67,8 @@ impl ServerConfig {
             state_dir,
             broker_config: BrokerConfig::default(),
             deliverer: None,
+            notifier: None,
+            event_stream_capacity: DEFAULT_EVENT_STREAM_CAPACITY,
             worker_poll_interval: Duration::from_millis(50),
             retention_sweep_interval: Duration::from_secs(3600),
         }
@@ -64,7 +76,7 @@ impl ServerConfig {
 }
 
 /// Running daemon server handle; dropping or calling [`DaemonServer::shutdown`] cleanly stops
-/// all listener, worker, and housekeeping threads.
+/// all listener, worker, event-command, and housekeeping threads.
 pub struct DaemonServer {
     runtime_dir: PathBuf,
     broker_sock: PathBuf,
@@ -72,6 +84,7 @@ pub struct DaemonServer {
     plugin_sock: PathBuf,
     broker: Arc<Broker>,
     plugin_hub: Arc<PluginHub>,
+    event_runner: Arc<EventCommandRunner>,
     shutdown: Arc<AtomicBool>,
     _lock_file: File,
     threads: Vec<JoinHandle<()>>,
@@ -97,13 +110,50 @@ impl DaemonServer {
             Store::open(&db_path)
                 .map_err(|e| io::Error::other(format!("store open failed: {e}")))?,
         );
-        let broker = Arc::new(
-            Broker::new(Arc::clone(&store), cfg.broker_config)
-                .map_err(|e| io::Error::other(format!("broker init failed: {e}")))?,
+        let event_hub = Arc::new(EventStreamHub::with_capacity(cfg.event_stream_capacity));
+        let event_runner = EventCommandRunner::start(
+            Arc::clone(&store),
+            Arc::clone(&event_hub),
+            MAX_CONCURRENT_EVENT_CMDS,
         );
+        let mut broker_raw = Broker::new(Arc::clone(&store), cfg.broker_config)
+            .map_err(|e| io::Error::other(format!("broker init failed: {e}")))?
+            .with_event_hub(event_hub)
+            .with_event_runner(Arc::clone(&event_runner));
 
-        // Run retention sweep once immediately on startup (`L1`).
-        let _ = broker.store().sweep_retention(broker.now_secs());
+        if let Some(notifier) = cfg.notifier {
+            broker_raw = broker_raw.with_notifier(notifier);
+        } else if let Ok(app_path) = env::var("CALLYARD_NOTIFIER_APP")
+            && !app_path.trim().is_empty()
+        {
+            let sound_policy = env::var("CALLYARD_URGENT_SOUND")
+                .ok()
+                .map(|raw| {
+                    let s = raw.trim();
+                    if s.is_empty() || s.eq_ignore_ascii_case("default") {
+                        AlertSoundPolicy::SystemDefault
+                    } else if s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("silent") {
+                        AlertSoundPolicy::Silent
+                    } else if s.contains('/') {
+                        AlertSoundPolicy::CustomPath(PathBuf::from(s))
+                    } else {
+                        AlertSoundPolicy::Named(s.to_string())
+                    }
+                })
+                .unwrap_or_default();
+            if let Ok(swift_notifier) =
+                MacOsSwiftNotifier::new(PathBuf::from(app_path), sound_policy)
+            {
+                broker_raw = broker_raw.with_notifier(Arc::new(swift_notifier));
+            }
+        }
+
+        let broker = Arc::new(broker_raw);
+
+        // Run retention and 30-day `gone` sweeps once immediately on startup (`L1`, `M2b-02`).
+        let startup_now = broker.now_secs();
+        let _ = broker.store().sweep_retention(startup_now);
+        let _ = broker.store().sweep_gone_members(startup_now);
 
         let plugin_hub = Arc::new(PluginHub::default());
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -234,7 +284,9 @@ impl DaemonServer {
                         Ok(_) => {}
                     }
                     if last_sweep.elapsed() >= sweep_every {
-                        let _ = broker_c.store().sweep_retention(broker_c.now_secs());
+                        let sweep_now = broker_c.now_secs();
+                        let _ = broker_c.store().sweep_retention(sweep_now);
+                        let _ = broker_c.store().sweep_gone_members(sweep_now);
                         last_sweep = Instant::now();
                     }
                 }
@@ -258,6 +310,7 @@ impl DaemonServer {
             plugin_sock,
             broker,
             plugin_hub,
+            event_runner,
             shutdown,
             _lock_file: lock_file,
             threads,
@@ -292,6 +345,8 @@ impl DaemonServer {
     pub fn shutdown(mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.plugin_hub.signal_shutdown();
+        self.broker.event_hub().signal_shutdown();
+        self.event_runner.shutdown();
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
@@ -305,6 +360,8 @@ impl Drop for DaemonServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.plugin_hub.signal_shutdown();
+        self.broker.event_hub().signal_shutdown();
+        self.event_runner.shutdown();
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
@@ -502,8 +559,9 @@ fn run_rpc_accept_loop(
         match listener.accept() {
             Ok((stream, _)) => {
                 let broker_c = Arc::clone(broker);
+                let shut_c = Arc::clone(shutdown);
                 thread::spawn(move || {
-                    handle_rpc_connection(stream, channel, &broker_c);
+                    handle_rpc_connection(stream, channel, &broker_c, &shut_c);
                 });
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -557,7 +615,13 @@ fn run_plugin_accept_loop(
     }
 }
 
-fn handle_rpc_connection(mut stream: UnixStream, channel: SocketChannel, broker: &Arc<Broker>) {
+#[allow(clippy::too_many_lines)]
+fn handle_rpc_connection(
+    mut stream: UnixStream,
+    channel: SocketChannel,
+    broker: &Arc<Broker>,
+    shutdown: &Arc<AtomicBool>,
+) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -578,6 +642,175 @@ fn handle_rpc_connection(mut stream: UnixStream, channel: SocketChannel, broker:
         }
     };
 
+    // Authorized operator live event stream (`M2b-05`): strictly `broker.sock` + outside operator.
+    if matches!(req.method, RpcMethod::StreamEvents { .. }) {
+        if channel != SocketChannel::Broker {
+            let resp = RpcResponse::failure(
+                req.op_id.clone(),
+                RpcError::new(
+                    ErrorCode::Forbidden,
+                    "StreamEvents is only permitted on broker.sock from verified outside operators",
+                ),
+            );
+            let _ = write_frame(&mut stream, &resp);
+            return;
+        }
+        if let Err(err) = broker.authorize_operator_event_stream(peer, &req) {
+            let resp = RpcResponse::failure(req.op_id.clone(), err);
+            let _ = write_frame(&mut stream, &resp);
+            return;
+        }
+        let RpcMethod::StreamEvents { after_seq } = req.method else {
+            unreachable!();
+        };
+
+        // Subscribe to the live hub BEFORE reading the catch-up window so zero events are missed
+        // across the catch-up -> live tail transition (`M4`).
+        let sub = broker.event_hub().subscribe();
+        let (first_page, latest_seq, gap_dropped) =
+            match broker.store().poll_event_log(after_seq, 100) {
+                Ok(v) => v,
+                Err(err) => {
+                    let resp = RpcResponse::failure(
+                        req.op_id.clone(),
+                        RpcError::new(ErrorCode::Internal, err.to_string()),
+                    );
+                    let _ = write_frame(&mut stream, &resp);
+                    return;
+                }
+            };
+
+        // Send a lightweight initial `EventPollResult` (empty `events` array so the initial
+        // handshake can NEVER exceed `MAX_FRAME_BYTES`, `M5`), then page ALL catch-up events
+        // individually as `EventStreamPacket` frames until fully caught up (`M4`)!
+        let init_resp = RpcResponse::success(
+            req.op_id.clone(),
+            RpcResult::EventPollResult {
+                events: Vec::new(),
+                latest_seq,
+                gap_dropped: 0,
+            },
+        );
+        if write_frame(&mut stream, &init_resp).is_err() {
+            return;
+        }
+
+        // Allow a 30s write window on live event streams so transiently paused subscribers
+        // observe their bounded ring-buffer `Gap` packet instead of dropping at 5s (`R2-L8`).
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        let mut last_sent_seq = after_seq;
+
+        if gap_dropped > 0 {
+            let first_missed = after_seq.saturating_add(1);
+            let last_missed = first_page
+                .first()
+                .map_or(latest_seq, |e| e.seq.saturating_sub(1));
+            let gap_pkt = EventStreamPacket::Gap {
+                dropped_count: gap_dropped,
+                first_missed_seq: first_missed,
+                last_missed_seq: last_missed.max(first_missed),
+            };
+            if write_frame(&mut stream, &gap_pkt).is_err() {
+                return;
+            }
+            if last_missed > last_sent_seq {
+                last_sent_seq = last_missed;
+            }
+        }
+
+        // Page through the entire persisted catch-up backlog in bounded chunks of 100 (`M4`, `M5`).
+        let mut page = first_page;
+        loop {
+            if page.is_empty() || shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            for ev in page {
+                if ev.seq > last_sent_seq {
+                    last_sent_seq = ev.seq;
+                    if write_frame(&mut stream, &EventStreamPacket::Event(ev)).is_err() {
+                        return;
+                    }
+                }
+            }
+            if last_sent_seq >= latest_seq {
+                break;
+            }
+            match broker.store().poll_event_log(last_sent_seq, 100) {
+                Ok((next_page, _, _)) => page = next_page,
+                Err(_) => return,
+            }
+        }
+        let mut last_keepalive = Instant::now();
+        while !shutdown.load(Ordering::SeqCst) {
+            if let Some(pkt) = sub.recv_timeout(Duration::from_millis(250)) {
+                let to_send = match pkt {
+                    EventStreamPacket::Event(ev) => {
+                        if ev.seq <= last_sent_seq {
+                            None
+                        } else {
+                            last_sent_seq = ev.seq;
+                            Some(EventStreamPacket::Event(ev))
+                        }
+                    }
+                    EventStreamPacket::Gap {
+                        dropped_count,
+                        first_missed_seq,
+                        last_missed_seq,
+                    } => {
+                        // Trim any gap overlap already delivered during SQLite catch-up (`R3-L3`).
+                        if last_missed_seq <= last_sent_seq {
+                            None
+                        } else if first_missed_seq <= last_sent_seq {
+                            let adj_first = last_sent_seq.saturating_add(1);
+                            let adj_dropped =
+                                usize::try_from(last_missed_seq - last_sent_seq).unwrap_or(1);
+                            last_sent_seq = last_missed_seq;
+                            Some(EventStreamPacket::Gap {
+                                dropped_count: adj_dropped,
+                                first_missed_seq: adj_first,
+                                last_missed_seq,
+                            })
+                        } else {
+                            last_sent_seq = last_missed_seq;
+                            Some(EventStreamPacket::Gap {
+                                dropped_count,
+                                first_missed_seq,
+                                last_missed_seq,
+                            })
+                        }
+                    }
+                    EventStreamPacket::Keepalive { latest_seq } => {
+                        Some(EventStreamPacket::Keepalive { latest_seq })
+                    }
+                };
+                if let Some(outbound) = to_send {
+                    if write_frame(&mut stream, &outbound).is_err() {
+                        return;
+                    }
+                    last_keepalive = Instant::now();
+                }
+            } else if last_keepalive.elapsed() >= Duration::from_secs(5) {
+                let ka = EventStreamPacket::Keepalive {
+                    latest_seq: last_sent_seq,
+                };
+                if write_frame(&mut stream, &ka).is_err() {
+                    return;
+                }
+                last_keepalive = Instant::now();
+            }
+        }
+        return;
+    }
+
     let resp = broker.handle_request_on(channel, peer, &req);
-    let _ = write_frame(&mut stream, &resp);
+    if let Err(err) = write_frame(&mut stream, &resp) {
+        let fallback = RpcResponse::failure(
+            req.op_id.clone(),
+            RpcError::new(
+                ErrorCode::Internal,
+                format!("response framing failed ({err}); try a smaller page limit"),
+            ),
+        );
+        let _ = write_frame(&mut stream, &fallback);
+    }
 }

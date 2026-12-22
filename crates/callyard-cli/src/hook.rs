@@ -17,7 +17,8 @@
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -27,7 +28,7 @@ use callyard_harnesses::HOOK_BUDGET_MS;
 use callyard_harnesses::claude::{
     ClaudeHookInput, ClaudePreToolDecision, classify_claude_pre_tool_use, claude_deny_output,
     claude_fail_closed_command_output, claude_inject_ticket_output,
-    extract_incoming_envelope_sha256,
+    extract_derived_from_clear_session_id, extract_incoming_envelope_sha256,
 };
 use callyard_harnesses::codex::{
     CodexHookInput, CodexPreToolDecision, classify_codex_pre_tool_use, codex_deny_output,
@@ -41,20 +42,80 @@ use uuid::Uuid;
 use crate::client::{BrokerClient, ClientError};
 
 /// Maximum stdin payload read by a hook invocation (256 KiB cap prevents unbounded reads, `M10`).
-const MAX_HOOK_STDIN_BYTES: u64 = 256 * 1024;
+const MAX_HOOK_STDIN_BYTES: usize = 256 * 1024;
+
+/// Internal hook execution ceiling leaving ~30 ms headroom for process startup, JSON serialization,
+/// and exit so end-to-end wall-clock hook time stays strictly `<= HOOK_BUDGET_MS` (`150 ms`, `R2-M2`)!
+const HOOK_INTERNAL_DEADLINE_MS: u64 = 120;
+
+/// Reads hook stdin strictly bounded by BOTH `MAX_HOOK_STDIN_BYTES` and `deadline` using
+/// `libc::poll` + `O_NONBLOCK` so a stalled stdin writer can NEVER breach the 150 ms hook budget (`R2-M2`).
+#[allow(unsafe_code)]
+fn read_bounded_stdin_with_deadline(deadline: Instant) -> String {
+    let stdin = io::stdin();
+    let fd = stdin.as_raw_fd();
+    // SAFETY: valid stdin descriptor owned by this short-lived hook process.
+    let orig_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if orig_flags >= 0 {
+        unsafe {
+            let _ = libc::fcntl(fd, libc::F_SETFL, orig_flags | libc::O_NONBLOCK);
+        }
+    }
+
+    let mut collected = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    let mut handle = stdin.lock();
+    loop {
+        if collected.len() >= MAX_HOOK_STDIN_BYTES {
+            break;
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let timeout_ms = i32::try_from(rem.as_millis()).unwrap_or(0).clamp(0, 120);
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: polling valid stdin fd for `POLLIN`.
+        let ready = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+        if ready <= 0 {
+            break;
+        }
+        let max_read = (MAX_HOOK_STDIN_BYTES - collected.len()).min(chunk.len());
+        match handle.read(&mut chunk[..max_read]) {
+            Ok(0) => break,
+            Ok(n) => collected.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+
+    if orig_flags >= 0 {
+        // SAFETY: restore original flags before exit.
+        unsafe {
+            let _ = libc::fcntl(fd, libc::F_SETFL, orig_flags);
+        }
+    }
+    String::from_utf8_lossy(&collected).into_owned()
+}
 
 /// Entrypoint for `callyard hook <harness> <event>`.
 ///
-/// Strictly bounded to [`HOOK_BUDGET_MS`] (150 ms) wall-clock duration. On timeout or stalled
-/// daemon, returns cleanly so the harness is never hung while protected operations fail closed.
+/// Strictly bounded inside [`HOOK_BUDGET_MS`] (150 ms) total wall-clock duration (enforcing a
+/// 120 ms internal deadline over both stdin read and broker UDS I/O so total process wall time
+/// stays <= 150 ms even against a stalled daemon or stalled stdin, `R2-M2`).
 pub fn run_hook(harness: &str, event: &str, stdout: &mut impl Write) -> ExitCode {
     let started = Instant::now();
-    let deadline = started + Duration::from_millis(HOOK_BUDGET_MS);
+    let deadline = started + Duration::from_millis(HOOK_INTERNAL_DEADLINE_MS.min(HOOK_BUDGET_MS));
 
-    let mut raw_stdin = String::new();
-    let _ = io::stdin()
-        .take(MAX_HOOK_STDIN_BYTES)
-        .read_to_string(&mut raw_stdin);
+    let raw_stdin = read_bounded_stdin_with_deadline(deadline);
 
     let (outcome_tag, out_json) = match harness.to_ascii_lowercase().as_str() {
         "claude" => handle_claude_hook(event, &raw_stdin, deadline),
@@ -97,6 +158,21 @@ fn handle_claude_hook(
     raw_stdin: &str,
     deadline: Instant,
 ) -> (&'static str, serde_json::Value) {
+    handle_claude_hook_with_client(
+        event,
+        raw_stdin,
+        deadline,
+        &BrokerClient::for_hook_from_env(),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_claude_hook_with_client(
+    event: &str,
+    raw_stdin: &str,
+    deadline: Instant,
+    hook_client: &BrokerClient,
+) -> (&'static str, serde_json::Value) {
     let input: ClaudeHookInput = serde_json::from_str(raw_stdin).unwrap_or_default();
     let Some(sid) = input.session_id.as_deref().filter(|s| !s.trim().is_empty()) else {
         return ("no_sid", serde_json::json!({}));
@@ -107,16 +183,71 @@ fn handle_claude_hook(
             if input.is_subagent() {
                 return ("subagent_ignored", serde_json::json!({}));
             }
-            let _ = register_on_hook_sock(
+            // Only scan the transcript header when `source == "clear"` (`M11`) to stay well
+            // inside the 150 ms hook budget on normal starts and large resumes.
+            let derived_from = if input.source.as_deref() == Some("clear") {
+                input
+                    .transcript_path
+                    .as_deref()
+                    .and_then(|p| extract_derived_from_clear_session_id(Path::new(p)))
+            } else {
+                None
+            };
+            let reg = register_on_hook_client(
+                hook_client,
                 "claude",
                 sid,
                 input.cwd.as_deref().unwrap_or("."),
                 input.permission_mode.as_deref().unwrap_or("default"),
                 None,
-                serde_json::json!({}),
+                serde_json::json!({
+                    "transcript_path": input.transcript_path,
+                }),
+                input.source.as_deref(),
+                derived_from.as_deref(),
                 deadline,
             );
+            if let Ok(Some(cand)) = reg {
+                // Surface `/clear` reclaim offer via Claude `SessionStart` `additionalContext` (`R4-M4`, `ADR-0010`).
+                let desc_suffix = if cand.old_description.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", cand.old_description)
+                };
+                return (
+                    "session_start_reclaim_offer",
+                    serde_json::json!({
+                        "hookSpecificOutput": {
+                            "hookEventName": "SessionStart",
+                            "additionalContext": format!(
+                                "Callyard: prior membership `@{}`{} ended via /clear. To reclaim it with zero carried-over mail, operator may run `/callyard joinas --reclaim` or `callyard joinas --reclaim --session {}`.",
+                                cand.old_name, desc_suffix, sid
+                            )
+                        }
+                    }),
+                );
+            }
             ("session_start", serde_json::json!({}))
+        }
+        "session-end" => {
+            if input.is_subagent() {
+                return ("subagent_ignored", serde_json::json!({}));
+            }
+            let root_pid =
+                find_harness_ancestor_pid(current_ppid(), "claude").unwrap_or_else(current_ppid);
+            let req = RpcRequest::new(
+                None,
+                CallerClaim::default(),
+                RpcMethod::SessionEnd {
+                    harness: "claude".to_string(),
+                    native_session_id: sid.to_string(),
+                    reason: input.reason.unwrap_or_else(|| "other".to_string()),
+                    root_pid,
+                    agent_id: input.agent_id.clone(),
+                },
+            );
+            let _ = hook_client.call_within_deadline(&req, deadline);
+            ("session_end", serde_json::json!({}))
         }
         "pre-tool-use" => {
             let self_bin = env::current_exe().ok();
@@ -188,6 +319,8 @@ fn handle_claude_hook(
                             input.permission_mode.as_deref().unwrap_or("default"),
                             None,
                             serde_json::json!({}),
+                            None,
+                            None,
                             deadline,
                         ) {
                             return (
@@ -304,6 +437,8 @@ fn handle_codex_hook(
                 input.permission_mode.as_deref().unwrap_or("never"),
                 input.model.as_deref(),
                 endpoint_meta,
+                None,
+                None,
                 deadline,
             );
             ("session_start", serde_json::json!({}))
@@ -370,6 +505,8 @@ fn handle_codex_hook(
                             input.permission_mode.as_deref().unwrap_or("never"),
                             input.model.as_deref(),
                             endpoint_meta,
+                            None,
+                            None,
                             deadline,
                         ) {
                             return (
@@ -683,13 +820,36 @@ fn derive_sandbox_and_permission_from_inputs(
                 .and_then(read_codex_config_sandbox_info)
                 .unwrap_or_default();
 
-            // Layer project-level `<cwd>/.codex/config.toml` if present (never overstating isolation
-            // when a trusted project config weakens `sandbox_mode` or switches `profile`!).
-            let project_codex_cfg = cwd.join(".codex/config.toml");
-            if project_codex_cfg.exists() {
+            // Layer project-level `.codex/config.toml` files walking from ancestor directories
+            // down to `cwd` (`M2a` Round 5 Low #3):
+            // - If a project directory is explicitly trusted in user `config.toml` (`[projects."..."]`),
+            //   layer its settings normally.
+            // - If project trust is untrusted or unknown, compute BOTH user-only and layered
+            //   sandbox modes and pick the WEAKER (less isolated) label so we NEVER overstate
+            //   isolation regardless of whether Codex trusted the project config!
+            let user_only_sb = resolve_codex_effective_sandbox(&cfg_info, cli_profile.as_deref());
+            let mut project_cfgs = Vec::new();
+            let mut cur_dir = Some(cwd);
+            while let Some(dir) = cur_dir {
+                let candidate = dir.join(".codex/config.toml");
+                if candidate.exists() {
+                    project_cfgs.push((dir.to_path_buf(), candidate));
+                }
+                if dir.join(".git").exists() {
+                    break;
+                }
+                cur_dir = dir.parent();
+            }
+            project_cfgs.reverse();
+
+            let mut any_untrusted_project_cfg = false;
+            for (dir, project_codex_cfg) in project_cfgs {
                 let Some(proj) = read_codex_config_sandbox_info(&project_codex_cfg) else {
                     return ("unknown".to_string(), hook_permission_mode.to_string());
                 };
+                if !is_codex_project_trusted(&cfg_info, &dir) {
+                    any_untrusted_project_cfg = true;
+                }
                 if proj.top_level_sandbox_mode.is_some() {
                     cfg_info.top_level_sandbox_mode = proj.top_level_sandbox_mode;
                 }
@@ -701,19 +861,12 @@ fn derive_sandbox_and_permission_from_inputs(
                 }
             }
 
-            let effective_profile = cli_profile.or(cfg_info.default_profile);
-            if let Some(prof) = effective_profile {
-                let sb = cfg_info
-                    .profile_sandbox_modes
-                    .get(&prof)
-                    .cloned()
-                    .unwrap_or_else(|| "unknown".to_string());
-                return (sb, hook_permission_mode.to_string());
-            }
-
-            let sandbox = cfg_info
-                .top_level_sandbox_mode
-                .unwrap_or_else(|| "unknown".to_string());
+            let layered_sb = resolve_codex_effective_sandbox(&cfg_info, cli_profile.as_deref());
+            let sandbox = if any_untrusted_project_cfg {
+                weaker_codex_sandbox_mode(&user_only_sb, &layered_sb).to_string()
+            } else {
+                layered_sb
+            };
             (sandbox, hook_permission_mode.to_string())
         }
         _ => ("unknown".to_string(), hook_permission_mode.to_string()),
@@ -769,6 +922,64 @@ struct CodexConfigSandboxInfo {
     top_level_sandbox_mode: Option<String>,
     default_profile: Option<String>,
     profile_sandbox_modes: std::collections::HashMap<String, String>,
+    project_trust_levels: std::collections::HashMap<String, String>,
+}
+
+fn resolve_codex_effective_sandbox(
+    cfg_info: &CodexConfigSandboxInfo,
+    cli_profile: Option<&str>,
+) -> String {
+    let effective_profile = cli_profile
+        .map(ToString::to_string)
+        .or_else(|| cfg_info.default_profile.clone());
+    if let Some(prof) = effective_profile {
+        cfg_info
+            .profile_sandbox_modes
+            .get(&prof)
+            .cloned()
+            .unwrap_or_else(|| "unknown".to_string())
+    } else {
+        cfg_info
+            .top_level_sandbox_mode
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string())
+    }
+}
+
+fn is_codex_project_trusted(cfg_info: &CodexConfigSandboxInfo, dir: &Path) -> bool {
+    let raw = dir.to_string_lossy();
+    if cfg_info
+        .project_trust_levels
+        .get(raw.as_ref())
+        .is_some_and(|v| v.eq_ignore_ascii_case("trusted"))
+    {
+        return true;
+    }
+    if let Ok(canon) = fs::canonicalize(dir) {
+        let canon_str = canon.to_string_lossy();
+        if cfg_info
+            .project_trust_levels
+            .get(canon_str.as_ref())
+            .is_some_and(|v| v.eq_ignore_ascii_case("trusted"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the weaker (less isolated) of two Codex sandbox labels so uncertain project trust
+/// NEVER overstates OS isolation (`M2a` Round 5 Low #3).
+fn weaker_codex_sandbox_mode<'a>(a: &'a str, b: &'a str) -> &'a str {
+    const fn rank(s: &str) -> u8 {
+        match s.as_bytes() {
+            b"danger-full-access" => 0,
+            b"workspace-write" | b"default" => 2,
+            b"read-only" => 3,
+            _ => 1,
+        }
+    }
+    if rank(a) <= rank(b) { a } else { b }
 }
 
 fn read_codex_config_sandbox_info(config_path: &Path) -> Option<CodexConfigSandboxInfo> {
@@ -810,6 +1021,11 @@ fn read_codex_config_sandbox_info(config_path: &Path) -> Option<CodexConfigSandb
                     if !prof_name.is_empty() && !prof_name.contains('.') && key == "sandbox_mode" {
                         info.profile_sandbox_modes.insert(prof_name, val);
                     }
+                } else if let Some(proj_raw) = sec.strip_prefix("projects.") {
+                    let proj_path = strip_toml_quotes(proj_raw);
+                    if !proj_path.is_empty() && key == "trust_level" {
+                        info.project_trust_levels.insert(proj_path, val);
+                    }
                 }
             }
         }
@@ -817,6 +1033,7 @@ fn read_codex_config_sandbox_info(config_path: &Path) -> Option<CodexConfigSandb
     Some(info)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn register_on_hook_sock(
     harness: &str,
     native_session_id: &str,
@@ -824,13 +1041,42 @@ fn register_on_hook_sock(
     permission_mode: &str,
     model: Option<&str>,
     endpoint_meta: serde_json::Value,
+    start_source: Option<&str>,
+    derived_from_session_id: Option<&str>,
     deadline: Instant,
-) -> Result<(), String> {
+) -> Result<Option<callyard_protocol::ReclaimCandidate>, String> {
+    let client = BrokerClient::for_hook_from_env();
+    register_on_hook_client(
+        &client,
+        harness,
+        native_session_id,
+        cwd,
+        permission_mode,
+        model,
+        endpoint_meta,
+        start_source,
+        derived_from_session_id,
+        deadline,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_on_hook_client(
+    client: &BrokerClient,
+    harness: &str,
+    native_session_id: &str,
+    cwd: &str,
+    permission_mode: &str,
+    model: Option<&str>,
+    endpoint_meta: serde_json::Value,
+    start_source: Option<&str>,
+    derived_from_session_id: Option<&str>,
+    deadline: Instant,
+) -> Result<Option<callyard_protocol::ReclaimCandidate>, String> {
     let root_pid = find_harness_ancestor_pid(current_ppid(), harness).unwrap_or_else(current_ppid);
     let (sandbox_mode, derived_perm) =
         derive_real_sandbox_and_permission(harness, root_pid, cwd, permission_mode);
 
-    let client = BrokerClient::for_hook_from_env();
     let req = RpcRequest::new(
         None,
         CallerClaim::default(),
@@ -847,12 +1093,17 @@ fn register_on_hook_sock(
             model: model.map(ToString::to_string),
             endpoint_meta,
             agent_id: None,
+            start_source: start_source.map(ToString::to_string),
+            derived_from_session_id: derived_from_session_id.map(ToString::to_string),
         },
     );
-    client
-        .call_within_deadline(&req, deadline)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    match client.call_within_deadline(&req, deadline) {
+        Ok(RpcResult::RegisteredSession {
+            reclaim_candidate, ..
+        }) => Ok(reclaim_candidate),
+        Ok(_) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Parses a relayed `callyard ...` argv via the EXACT shared CLI parser (`H-A`) so flag order
@@ -1048,6 +1299,18 @@ mod tests {
         );
         assert_eq!(sb2, "danger-full-access");
 
+        // 2b. Attached `-pfull` short flag form (`M2a` Round 5 Low #4)!
+        let (sb_short_p, _) = derive_sandbox_and_permission_from_inputs(
+            "codex",
+            Some("codex -pfull"),
+            tmp.path(),
+            "never",
+            None,
+            Some(&codex_cfg),
+            None,
+        );
+        assert_eq!(sb_short_p, "danger-full-access");
+
         // 3. Codex `-p mystery` (profile without explicit sandbox_mode) fails conservative -> `unknown`!
         let (sb3, _) = derive_sandbox_and_permission_from_inputs(
             "codex",
@@ -1091,6 +1354,58 @@ mod tests {
         );
         assert_eq!(sb4_proj, "danger-full-access");
 
+        // 4b. Nested subdir inherits parent `.codex/config.toml` AND untrusted project config
+        //     cannot UPGRADE isolation from `danger-full-access` to `workspace-write` (`Low #3`)!
+        let nested_ws = proj_ws.join("subpkg");
+        fs::create_dir_all(&nested_ws).expect("mkdir subpkg");
+        let (sb4_nested, _) = derive_sandbox_and_permission_from_inputs(
+            "codex",
+            Some("codex --no-alt-screen"),
+            &nested_ws,
+            "never",
+            None,
+            Some(&codex_cfg),
+            None,
+        );
+        assert_eq!(sb4_nested, "danger-full-access");
+
+        let weak_user_cfg = tmp.path().join("weak-user.toml");
+        fs::write(&weak_user_cfg, "sandbox_mode = \"danger-full-access\"\n").expect("write weak");
+        let tight_untrusted = tmp.path().join("tight-untrusted");
+        fs::create_dir_all(tight_untrusted.join(".codex")).expect("mkdir");
+        fs::write(
+            tight_untrusted.join(".codex/config.toml"),
+            "sandbox_mode = \"workspace-write\"\n",
+        )
+        .expect("write tight");
+        let (sb4_untrusted_no_upgrade, _) = derive_sandbox_and_permission_from_inputs(
+            "codex",
+            Some("codex --no-alt-screen"),
+            &tight_untrusted,
+            "never",
+            None,
+            Some(&weak_user_cfg),
+            None,
+        );
+        assert_eq!(
+            sb4_untrusted_no_upgrade, "danger-full-access",
+            "untrusted project config must not overstate isolation above user danger-full-access"
+        );
+
+        // 4c. Unreadable project `.codex/config.toml` fails conservative -> `unknown` (`Low #4`)!
+        let bad_proj = tmp.path().join("bad-proj");
+        fs::create_dir_all(bad_proj.join(".codex/config.toml")).expect("mkdir dir as file");
+        let (sb4_unreadable, _) = derive_sandbox_and_permission_from_inputs(
+            "codex",
+            Some("codex --no-alt-screen"),
+            &bad_proj,
+            "never",
+            None,
+            Some(&codex_cfg),
+            None,
+        );
+        assert_eq!(sb4_unreadable, "unknown");
+
         // 5. Claude user `sandbox.enabled=true` overridden by project `<cwd>/.claude/settings.local.json`
         //    `sandbox.enabled=false` MUST NOT claim `sandbox-enabled`!
         let user_settings = tmp.path().join("user-settings.json");
@@ -1126,5 +1441,146 @@ mod tests {
             None,
         );
         assert_eq!(sb_claude_enabled, "sandbox-enabled");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn claude_session_start_clear_surfaces_reclaim_offer_via_additional_context() {
+        // R4-M4 regression: after SessionEnd(reason="clear"), SessionStart(source="clear")
+        // MUST surface the broker's `reclaim_candidate` via Claude `hookSpecificOutput.additionalContext`!
+        use callyard_daemon::{
+            BrokerConfig, DaemonServer, OperatorProbe, OperatorTerminalVerdict, PeerCreds,
+            ServerConfig, SystemClock,
+        };
+        use std::sync::Arc;
+
+        struct TestOpProbe {
+            my_pid: u32,
+        }
+        impl OperatorProbe for TestOpProbe {
+            fn check_current_process(&self) -> OperatorTerminalVerdict {
+                OperatorTerminalVerdict::allowed(1, "/dev/ttys000")
+            }
+            fn check_peer_pid(&self, pid: u32) -> OperatorTerminalVerdict {
+                if pid == self.my_pid {
+                    OperatorTerminalVerdict::allowed(1, "/dev/ttys000")
+                } else {
+                    OperatorTerminalVerdict::denied(1, "not operator")
+                }
+            }
+            fn is_pid_descendant_of(&self, ancestor_pid: u32, descendant_pid: u32) -> bool {
+                ancestor_pid == descendant_pid || descendant_pid == self.my_pid
+            }
+            fn verify_harness_executable(&self, _pid: u32, _harness: &str) -> bool {
+                true
+            }
+            fn is_self_callyard_binary(&self, pid: u32) -> bool {
+                pid == self.my_pid
+            }
+            fn is_pid_alive(&self, _pid: u32) -> bool {
+                true
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let rt_dir = tmp.path().join("rt");
+        let st_dir = tmp.path().join("st");
+        let my_pid = std::process::id();
+        let mut cfg = ServerConfig::with_dirs(rt_dir, st_dir);
+        cfg.broker_config = BrokerConfig {
+            dangerously_skip_guardrails: false,
+            operator_probe: Arc::new(TestOpProbe { my_pid }),
+            clock: Arc::new(SystemClock),
+        };
+        let srv = DaemonServer::start(cfg).expect("start daemon server");
+        let hook_client = BrokerClient::new(srv.hook_sock().to_path_buf());
+
+        let old_sid = "claude-r4m4-old";
+        let new_sid = "claude-r4m4-new";
+        let tr_path = tmp.path().join("cleared.jsonl");
+        fs::write(
+            &tr_path,
+            format!(
+                "{{\"type\":\"derived-from\",\"via\":\"clear\",\"sessions\":[{{\"id\":\"{old_sid}\"}}]}}\n"
+            ),
+        )
+        .expect("write derived-from transcript");
+
+        // 1. Register old session via `session-start`, then join as `@alpha`.
+        let start_old = serde_json::json!({
+            "session_id": old_sid,
+            "cwd": tmp.path().to_string_lossy(),
+            "permission_mode": "default",
+            "source": "startup"
+        })
+        .to_string();
+        let (out1, json1) = handle_claude_hook_with_client(
+            "session-start",
+            &start_old,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(out1, "session_start");
+        assert!(json1.get("hookSpecificOutput").is_none());
+
+        srv.broker()
+            .handle_request(
+                PeerCreds {
+                    uid: 501,
+                    pid: my_pid,
+                },
+                &RpcRequest::new(
+                    None,
+                    CallerClaim::default(),
+                    RpcMethod::JoinAs {
+                        name: Some("alpha".to_string()),
+                        description: "frontend owner".to_string(),
+                        target_session: Some(old_sid.to_string()),
+                        reclaim: false,
+                        confirmation_id: None,
+                    },
+                ),
+            )
+            .into_result()
+            .expect("join alpha");
+
+        // 2. Fire `SessionEnd(reason="clear")` for old session.
+        let end_old = serde_json::json!({
+            "session_id": old_sid,
+            "reason": "clear"
+        })
+        .to_string();
+        let (out_end, _) = handle_claude_hook_with_client(
+            "session-end",
+            &end_old,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(out_end, "session_end");
+
+        // 3. Fire `SessionStart(source="clear")` for new session with `derived-from` transcript.
+        let start_new = serde_json::json!({
+            "session_id": new_sid,
+            "cwd": tmp.path().to_string_lossy(),
+            "permission_mode": "default",
+            "source": "clear",
+            "transcript_path": tr_path.to_string_lossy()
+        })
+        .to_string();
+        let (out2, json2) = handle_claude_hook_with_client(
+            "session-start",
+            &start_new,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(out2, "session_start_reclaim_offer");
+        assert_eq!(json2["hookSpecificOutput"]["hookEventName"], "SessionStart");
+        let ctx = json2["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .expect("additionalContext string");
+        assert!(
+            ctx.contains("@alpha") && ctx.contains("joinas --reclaim") && ctx.contains(new_sid),
+            "reclaim offer must mention @alpha, joinas --reclaim, and new session id: {ctx}"
+        );
     }
 }

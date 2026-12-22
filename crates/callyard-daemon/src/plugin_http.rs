@@ -515,6 +515,8 @@ fn handle_hello(stream: &mut UnixStream, peer: PeerCreds, broker: &Arc<Broker>, 
                 "plugin_att": hello.att,
                 "transcript_path": hello.transcript_path,
             }),
+            start_source: None,
+            derived_from_session_id: None,
             now: broker.now_secs(),
         },
     );
@@ -814,7 +816,7 @@ fn handle_cmd(
     let Some(method) = parse_plugin_slash_args(&cmd.args) else {
         let resp = PluginCmdResponse {
             ok: false,
-            output: "usage: /callyard joinas <name> [desc] | leave | list | inbox | show <id>"
+            output: "usage: /callyard joinas [--reclaim] <name> [desc] | leave | rename <name> | describe <desc> | list | find <term> | inbox | show <id> | subscribe <event> | unsubscribe <event> | pause [reason] | resume [--drop-held] [--include-dnd]"
                 .to_string(),
             error_code: Some(callyard_protocol::ErrorCode::BadRequest),
         };
@@ -953,20 +955,30 @@ fn handle_guidance_ack(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_plugin_slash_args(args: &[String]) -> Option<RpcMethod> {
     let sub = args.first()?.to_ascii_lowercase();
     match sub.as_str() {
         "joinas" | "iam" => {
-            let name = args.get(1).cloned();
-            let desc = if args.len() > 2 {
-                args[2..].join(" ")
+            let mut reclaim = false;
+            let mut rest = Vec::new();
+            for tok in &args[1..] {
+                if tok == "--reclaim" && rest.is_empty() {
+                    reclaim = true;
+                } else {
+                    rest.push(tok.clone());
+                }
+            }
+            let name = rest.first().cloned();
+            let desc = if rest.len() > 1 {
+                rest[1..].join(" ")
             } else {
                 String::new()
             };
             Some(RpcMethod::JoinAs {
                 name,
                 target_session: None,
-                reclaim: false,
+                reclaim,
                 description: desc,
                 confirmation_id: None,
             })
@@ -975,8 +987,91 @@ fn parse_plugin_slash_args(args: &[String]) -> Option<RpcMethod> {
             for_member: None,
             confirmation_id: None,
         }),
+        "rename" => {
+            let new_name = args.get(1)?.clone();
+            Some(RpcMethod::Rename {
+                new_name,
+                for_member: None,
+                confirmation_id: None,
+            })
+        }
+        "describe" => {
+            if args.len() < 2 {
+                return None;
+            }
+            Some(RpcMethod::Describe {
+                description: args[1..].join(" "),
+                for_member: None,
+                confirmation_id: None,
+            })
+        }
         "list" | "who" | "ls" => Some(RpcMethod::List),
-        "inbox" => Some(RpcMethod::Inbox),
+        "find" | "whois" => {
+            let term = args.get(1)?.clone();
+            Some(RpcMethod::Find { term })
+        }
+        "subscribe" | "on" => {
+            let event_kind = args.get(1)?.clone();
+            Some(RpcMethod::Subscribe {
+                event_kind,
+                for_member: None,
+                confirmation_id: None,
+            })
+        }
+        "unsubscribe" | "off" => {
+            let event_kind = args.get(1)?.clone();
+            Some(RpcMethod::Unsubscribe {
+                event_kind,
+                for_member: None,
+                confirmation_id: None,
+            })
+        }
+        "pause" => {
+            let reason = if args.len() > 1 {
+                Some(args[1..].join(" "))
+            } else {
+                None
+            };
+            Some(RpcMethod::Pause {
+                reason,
+                confirmation_id: None,
+            })
+        }
+        "resume" => {
+            let mut drop_held = false;
+            let mut include_dnd = false;
+            for tok in &args[1..] {
+                match tok.as_str() {
+                    "--drop-held" => drop_held = true,
+                    "--include-dnd" => include_dnd = true,
+                    _ => return None,
+                }
+            }
+            if include_dnd && !drop_held {
+                return None;
+            }
+            Some(RpcMethod::Resume {
+                drop_held,
+                include_dnd,
+                confirmation_id: None,
+            })
+        }
+        "inbox" => {
+            let mut cursor = None;
+            let mut idx = 1usize;
+            while idx < args.len() {
+                if args[idx] == "--cursor" {
+                    let val = args.get(idx + 1)?;
+                    cursor = Some(val.clone());
+                    idx += 2;
+                } else {
+                    let val = args[idx].strip_prefix("--cursor=")?;
+                    cursor = Some(val.to_string());
+                    idx += 1;
+                }
+            }
+            Some(RpcMethod::Inbox { cursor })
+        }
         "show" => {
             let id = parse_short_id(args.get(1)?).ok()?;
             Some(RpcMethod::Show { short_id: id })
@@ -985,50 +1080,129 @@ fn parse_plugin_slash_args(args: &[String]) -> Option<RpcMethod> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn format_plugin_result(res: &RpcResult) -> String {
     match res {
         RpcResult::Joined {
             name,
             membership_epoch,
+            guardrails_mode,
             isolation,
+            reclaimed,
+            join_event_short_id,
+            ..
+        } => {
+            let verb = if *reclaimed {
+                "reclaimed yard membership as"
+            } else {
+                "joined yard as"
+            };
+            let badge = guardrails_mode.status_badge().unwrap_or("");
+            let ev = join_event_short_id
+                .as_deref()
+                .map_or(String::new(), |id| format!("; join event #{id}"));
+            format!(
+                "{verb} @{name} (epoch {membership_epoch}; {}{ev}){}",
+                isolation.display_label(),
+                if badge.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {badge}")
+                }
+            )
+        }
+        RpcResult::Left { name, .. } => format!("left yard (@{name})"),
+        RpcResult::Renamed {
+            old_name,
+            new_name,
+            membership_epoch,
+            ..
+        } => format!("renamed @{old_name} -> @{new_name} (epoch {membership_epoch})"),
+        RpcResult::Described {
+            name, description, ..
+        } => format!(
+            "updated @{name} description: {}",
+            sanitize_inline_text(description)
+        ),
+        RpcResult::Subscribed {
+            member_name,
+            event_kind,
+            already_subscribed,
+        } => {
+            if *already_subscribed {
+                format!("@{member_name} already subscribed to `{event_kind}`")
+            } else {
+                format!("subscribed @{member_name} to `{event_kind}`")
+            }
+        }
+        RpcResult::Unsubscribed {
+            member_name,
+            event_kind,
+            removed,
+        } => {
+            if *removed {
+                format!("unsubscribed @{member_name} from `{event_kind}`")
+            } else {
+                format!("@{member_name} was not subscribed to `{event_kind}`")
+            }
+        }
+        RpcResult::Paused {
+            reason,
+            held_count,
+            in_flight_delivery_ids,
             ..
         } => format!(
-            "joined yard as @{name} (epoch {membership_epoch}; {})",
-            isolation.display_label()
+            "yard paused{} (held={held_count}, in_flight={})",
+            reason
+                .as_deref()
+                .map_or(String::new(), |r| format!(": {}", sanitize_inline_text(r))),
+            in_flight_delivery_ids.len()
         ),
-        RpcResult::Left { name, .. } => format!("left yard (@{name})"),
-        RpcResult::MemberList { members, .. } => {
-            if members.is_empty() {
-                "yard is empty".to_string()
-            } else {
-                members
-                    .iter()
-                    .map(|m| {
-                        let clean_desc: String = sanitize_inline_text(&m.description)
-                            .chars()
-                            .map(|c| {
-                                if c == '\n' || c == '\r' || c == '\t' {
-                                    ' '
-                                } else {
-                                    c
-                                }
-                            })
-                            .collect();
-                        if clean_desc.trim().is_empty() {
-                            format!("@{} ({}, {})", m.name, m.harness, m.status)
-                        } else {
-                            format!(
-                                "@{} ({}, {}) — {}",
-                                m.name,
-                                m.harness,
-                                m.status,
-                                clean_desc.trim()
-                            )
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
+        RpcResult::Resumed {
+            released_count,
+            dropped_count,
+            expired_count,
+            dnd_preserved_count,
+            ..
+        } => format!(
+            "yard resumed (released={released_count}, dropped={dropped_count}, expired={expired_count}, dnd_preserved={dnd_preserved_count})"
+        ),
+        RpcResult::MemberList {
+            guardrails_mode,
+            members,
+        } => {
+            let mut lines = Vec::new();
+            if let Some(badge) = guardrails_mode.status_badge() {
+                lines.push(badge.to_string());
             }
+            if members.is_empty() {
+                lines.push("yard is empty".to_string());
+            } else {
+                for m in members {
+                    let clean_desc: String = sanitize_inline_text(&m.description)
+                        .chars()
+                        .map(|c| {
+                            if c == '\n' || c == '\r' || c == '\t' {
+                                ' '
+                            } else {
+                                c
+                            }
+                        })
+                        .collect();
+                    if clean_desc.trim().is_empty() {
+                        lines.push(format!("@{} ({}, {})", m.name, m.harness, m.status));
+                    } else {
+                        lines.push(format!(
+                            "@{} ({}, {}) — {}",
+                            m.name,
+                            m.harness,
+                            m.status,
+                            clean_desc.trim()
+                        ));
+                    }
+                }
+            }
+            lines.join("\n")
         }
         RpcResult::ShownMessage {
             short_id,
@@ -1055,7 +1229,13 @@ fn format_plugin_result(res: &RpcResult) -> String {
             }
             out
         }
-        RpcResult::Inbox { member_name, items } => {
+        RpcResult::Inbox {
+            member_name,
+            items,
+            has_more,
+            remaining_count,
+            next_cursor,
+        } => {
             if items.is_empty() {
                 format!("inbox (@{member_name}): empty")
             } else {
@@ -1065,6 +1245,15 @@ fn format_plugin_result(res: &RpcResult) -> String {
                         "[{}] {}",
                         item.display_status, item.rendered_preview
                     ));
+                }
+                if *has_more {
+                    if let Some(cur) = next_cursor.as_deref() {
+                        lines.push(format!(
+                            "... {remaining_count} more item(s); run `/callyard inbox --cursor {cur}` to view older mail"
+                        ));
+                    } else {
+                        lines.push(format!("... {remaining_count} more item(s)"));
+                    }
                 }
                 lines.join("\n")
             }

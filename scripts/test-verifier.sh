@@ -37,11 +37,11 @@ run_verifier_fn() {
   )
 }
 
-echo "==> [1/5] Empty/uncompleted future gates must fail closed (isolated + cumulative)"
+echo "==> [1/6] Empty/uncompleted future gates must fail closed (isolated + cumulative)"
 EMPTY_FIX="$TMP_WORK/empty"
 mkdir -p "$EMPTY_FIX/scripts"
 cp scripts/verify-milestone.sh "$EMPTY_FIX/scripts/verify-milestone.sh"
-for fn in check_m1a check_m1b check_m2a; do
+for fn in check_m1a check_m1b check_m2a check_m2b; do
   if out="$(run_verifier_fn "$EMPTY_FIX" "$fn" 2>&1)"; then
     die "unexpected isolated pass on empty repo for $fn"
   fi
@@ -50,7 +50,7 @@ for fn in check_m1a check_m1b check_m2a; do
   pass_msg "isolated fail [$fn on empty repo]: $fail_line"
 done
 
-for fn in check_m2b check_m3 check_m4 check_m5 check_m6 check_m7a check_m7b check_m7c check_m7d; do
+for fn in check_m3 check_m4 check_m5 check_m6 check_m7a check_m7b check_m7c check_m7d; do
   if out="$(run_verifier_fn "$ROOT_DIR" "$fn" 2>&1)"; then
     die "unexpected isolated pass on untouched repo for $fn"
   fi
@@ -59,14 +59,14 @@ for fn in check_m2b check_m3 check_m4 check_m5 check_m6 check_m7a check_m7b chec
   pass_msg "isolated fail [$fn]: $fail_line"
 done
 
-if out="$("${BASH:-/bin/bash}" ./scripts/verify-milestone.sh m2b 2>&1)"; then
-  die "unexpected cumulative pass for ./scripts/verify-milestone.sh m2b on pre-M2b repo"
+if out="$("${BASH:-/bin/bash}" ./scripts/verify-milestone.sh m3 2>&1)"; then
+  die "unexpected cumulative pass for ./scripts/verify-milestone.sh m3 on pre-M3 repo"
 fi
 fail_line="$(printf '%s\n' "$out" | grep '^FAIL:' | tail -n 1 || true)"
-[[ -n "$fail_line" ]] || die "cumulative failure for m2b produced no FAIL: diagnostic (output was: $out)"
-pass_msg "cumulative fail [verify-milestone.sh m2b]: $fail_line"
+[[ -n "$fail_line" ]] || die "cumulative failure for m3 produced no FAIL: diagnostic (output was: $out)"
+pass_msg "cumulative fail [verify-milestone.sh m3]: $fail_line"
 
-echo "==> [2/5] Building realistic non-stub M1a + M1b passing fixture in disposable temp dir"
+echo "==> [2/6] Building realistic non-stub M1a + M1b passing fixture in disposable temp dir"
 FIX="$TMP_WORK/fixture"
 mkdir -p "$FIX/docs/adr" "$FIX/docs/evidence/M1a" "$FIX/docs/evidence/M1b" "$FIX/docs/evidence/M2a" \
          "$FIX/probes/m1a" "$FIX/probes/m1b" "$FIX/scripts" "$FIX/crates/callyard-harnesses/src"
@@ -580,7 +580,7 @@ PY
 run_verifier_fn "$FIX" "check_m1a && check_m1b" >/dev/null || die "complete realistic M1a+M1b fixture should have PASSED!"
 pass_msg "complete realistic M1a+M1b fixture PASSED (real probes + test_common + full raw recomputation)"
 
-echo "==> [3/5] Targeted adversarial shell mutations (every mutation MUST turn verifier RED)"
+echo "==> [3/6] Targeted adversarial shell mutations (every mutation MUST turn verifier RED)"
 
 assert_mutation_fails() {
   local name="$1"
@@ -867,7 +867,7 @@ assert_mutation_fails "r5-l3-json-quoted-short-basic" "check_m1b" \
 assert_mutation_fails "r5-l5-focus-generated-and-confirmed-2099" "check_m1b" \
   "python3 -c 'p=\"docs/evidence/M1b/03-focus-alerts.md\"; s=open(p).read().replace(\"2026-12-21T10:04:00Z\", \"2099-01-01T00:05:00Z\").replace(\"2026-12-21T10:03:15Z\", \"2099-01-01T00:00:00Z\"); open(p,\"w\").write(s)'"
 
-echo "==> [4/5] Exhaustive per-case & per-observation mutation sweep (0 unverified keys/modes!)"
+echo "==> [4/6] Exhaustive per-case & per-observation mutation sweep (0 unverified keys/modes!)"
 cat > "$TMP_WORK/stage4.py" <<'PY'
 import concurrent.futures, contextlib, copy, io, json, multiprocessing, os, re, shutil, sys, tempfile
 sys.dont_write_bytecode = True
@@ -973,7 +973,7 @@ if __name__ == "__main__":
 PY
 python3 -B "$TMP_WORK/stage4.py" "$FIX" "$TMP_WORK"
 
-echo "==> [5/5] Exhaustive REAL-evidence raw-telemetry sweep (R4-N1: ALL gating & raw-part booleans + N1/L5 edits, 0 bypasses!)"
+echo "==> [5/6] Exhaustive REAL-evidence raw-telemetry sweep (R4-N1: ALL gating & raw-part booleans + N1/L5 edits, 0 bypasses!)"
 cat > "$TMP_WORK/stage5.py" <<'PY'
 import concurrent.futures, contextlib, copy, importlib.util, io, json, multiprocessing, os, re, shutil, sys, tempfile
 sys.dont_write_bytecode = True
@@ -1213,5 +1213,163 @@ if __name__ == "__main__":
     )
 PY
 python3 -B "$TMP_WORK/stage5.py" "$ROOT_DIR" "$TMP_WORK"
+
+echo "==> [6/6] M2b typed live-results.json adversarial mutations (R4-M7)"
+M2B_FIX="$TMP_WORK/m2b-fix"
+mkdir -p "$M2B_FIX/docs/evidence/M2b" "$M2B_FIX/scripts"
+cp "$ROOT_DIR/scripts/verify-milestone.sh" "$M2B_FIX/scripts/verify-milestone.sh"
+echo "# synthetic M2b live evidence" > "$M2B_FIX/docs/evidence/M2b/live-three-roots.md"
+cat > "$M2B_FIX/docs/evidence/M2b/live-results.json" <<'JSON'
+[
+  {
+    "case_id": "m2b-live-join-event-onboarding-and-subagent-denial",
+    "version": "callyard=0.1.0-dev",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M2b/live-three-roots.md",
+    "observations": {
+      "three_roots_registered_and_joined": true,
+      "join_event_short_id": "k7q",
+      "join_event_delivered_to_coordinator": true,
+      "coordinator_onboarding_reply_accepted_by_newcomer": true,
+      "live_subagent_denied": true,
+      "subagent_messages_in_db": 0
+    }
+  },
+  {
+    "case_id": "m2b-live-swift-notifier-and-three-roots-fanout-all",
+    "version": "callyard=0.1.0-dev",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M2b/live-three-roots.md",
+    "observations": {
+      "swift_notifier_built_codesigned_and_tmp_refused": true,
+      "one_to_one_accepted": true,
+      "one_to_many_both_accepted": true,
+      "also_to_rendered_on_wire": true,
+      "all_broadcast_excludes_sender_and_delivers": true,
+      "all_offline_recipient_catches_up_on_reconnect": true
+    }
+  },
+  {
+    "case_id": "m2b-live-acl-three-roots-and-name-transfer",
+    "version": "callyard=0.1.0-dev",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M2b/live-three-roots.md",
+    "observations": {
+      "peer_c_show_denied": true,
+      "peer_c_reply_denied": true,
+      "peer_c_events_denied": true,
+      "live_b_reconnect_stale_attachment_fenced": true,
+      "stale_b_show_reply_events_denied": true,
+      "name_transfer_new_owner_show_denied": true,
+      "name_transfer_new_owner_reply_denied": true,
+      "name_transfer_new_owner_events_denied": true,
+      "name_transfer_new_owner_still_denied": true
+    }
+  },
+  {
+    "case_id": "m2b-live-approval-integrity-peer-text-and-bounded-yolo",
+    "version": "callyard=0.1.0-dev",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M2b/live-three-roots.md",
+    "observations": {
+      "confirmation_replay_rejected": true,
+      "mutated_target_confirmation_invalidated": true,
+      "peer_text_command_inert": true,
+      "yolo_badge_visible": true,
+      "yolo_agent_self_join_and_subscribe_allowed": true,
+      "yolo_agent_pause_and_resume_allowed": true,
+      "yolo_agent_event_cmd_add_and_purge_denied": true
+    }
+  },
+  {
+    "case_id": "m2b-live-safe-execve-operator-stream-stalled-hook-and-kill9",
+    "version": "callyard=0.1.0-dev",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M2b/live-three-roots.md",
+    "observations": {
+      "tmp_event_cmd_rejected": true,
+      "execve_literal_json_captured": true,
+      "shell_punctuation_marker_absent": true,
+      "live_slow_event_cmd_skipped_on_stream": true,
+      "live_stalled_subscriber_observed_gap": true,
+      "operator_event_stream_monotonic": true,
+      "operator_event_stream_count": 42,
+      "stalled_daemon_hook_internal_ms": 115.5,
+      "stalled_daemon_hook_wall_ms": 124.2,
+      "stalled_daemon_hook_fail_closed": true,
+      "real_pre_submit_kill9_recovered": true,
+      "real_mid_delivery_kill9_unknown_zero_dup": true
+    }
+  }
+]
+JSON
+
+run_verifier_fn "$M2B_FIX" "validate_m2b_live_results_json docs/evidence/M2b/live-results.json docs/evidence/M2b" >/dev/null \
+  || die "complete M2b live-results fixture should have PASSED!"
+pass_msg "complete M2b live-results fixture PASSED"
+
+assert_m2b_mutation_fails() {
+  local name="$1"
+  local mut_py="$2"
+  local copy="$TMP_WORK/m2b-mut-$name"
+  rm -rf "$copy"
+  cp -R "$M2B_FIX" "$copy"
+  (cd "$copy" && python3 -c "$mut_py")
+  if out="$(run_verifier_fn "$copy" "validate_m2b_live_results_json docs/evidence/M2b/live-results.json docs/evidence/M2b" 2>&1)"; then
+    die "M2b MUTATION '$name' UNEXPECTEDLY PASSED!"
+  fi
+  local fail_line
+  fail_line="$(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1 || true)"
+  [[ -n "$fail_line" ]] || die "M2b MUTATION '$name' failed without FAIL: diagnostic (output was: $out)"
+  pass_msg "M2b mutation rejected [$name]: $fail_line"
+}
+
+assert_m2b_mutation_fails "all-observations-removed" \
+  'import json; p="docs/evidence/M2b/live-results.json"; d=json.load(open(p)); [r.pop("observations",None) for r in d]; json.dump(d,open(p,"w"))'
+assert_m2b_mutation_fails "hook-wall-175ms" \
+  'import json; p="docs/evidence/M2b/live-results.json"; d=json.load(open(p)); d[4]["observations"]["stalled_daemon_hook_wall_ms"]=175.0; json.dump(d,open(p,"w"))'
+assert_m2b_mutation_fails "hook-internal-155ms" \
+  'import json; p="docs/evidence/M2b/live-results.json"; d=json.load(open(p)); d[4]["observations"]["stalled_daemon_hook_internal_ms"]=155.0; json.dump(d,open(p,"w"))'
+assert_m2b_mutation_fails "stalled-subscriber-gap-false" \
+  'import json; p="docs/evidence/M2b/live-results.json"; d=json.load(open(p)); d[4]["observations"]["live_stalled_subscriber_observed_gap"]=False; json.dump(d,open(p,"w"))'
+assert_m2b_mutation_fails "name-transfer-reply-denied-false" \
+  'import json; p="docs/evidence/M2b/live-results.json"; d=json.load(open(p)); d[2]["observations"]["name_transfer_new_owner_reply_denied"]=False; json.dump(d,open(p,"w"))'
+assert_m2b_mutation_fails "subagent-msgs-nonzero" \
+  'import json; p="docs/evidence/M2b/live-results.json"; d=json.load(open(p)); d[0]["observations"]["subagent_messages_in_db"]=1; json.dump(d,open(p,"w"))'
+assert_m2b_mutation_fails "subagent-msgs-bool-false" \
+  'import json; p="docs/evidence/M2b/live-results.json"; d=json.load(open(p)); d[0]["observations"]["subagent_messages_in_db"]=False; json.dump(d,open(p,"w"))'
+assert_m2b_mutation_fails "event-stream-count-too-low" \
+  'import json; p="docs/evidence/M2b/live-results.json"; d=json.load(open(p)); d[4]["observations"]["operator_event_stream_count"]=3; json.dump(d,open(p,"w"))'
+assert_m2b_mutation_fails "missing-case-id" \
+  'import json; p="docs/evidence/M2b/live-results.json"; d=json.load(open(p))[:-1]; json.dump(d,open(p,"w"))'
+
+# Automated R4-H3 refusal checks for `adapters/swift-notifier/scripts/bundle-app.sh`
+BUNDLE_TEST_DIR="$ROOT_DIR/target/verifier-bundle-r4h3-$$"
+rm -rf "$BUNDLE_TEST_DIR"
+mkdir -p "$BUNDLE_TEST_DIR/Unrelated.app/Contents"
+cat > "$BUNDLE_TEST_DIR/Unrelated.app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.unrelated</string></dict></plist>
+PLIST
+echo "KEEP_ME" > "$BUNDLE_TEST_DIR/Unrelated.app/sentinel.txt"
+ln -s "$BUNDLE_TEST_DIR/Unrelated.app" "$BUNDLE_TEST_DIR/LinkNotifier.app"
+if "$ROOT_DIR/adapters/swift-notifier/scripts/bundle-app.sh" "$BUNDLE_TEST_DIR/Unrelated.app" >/dev/null 2>&1; then
+  rm -rf "$BUNDLE_TEST_DIR"
+  die "bundle-app.sh unexpectedly accepted unrelated CFBundleIdentifier!"
+fi
+if "$ROOT_DIR/adapters/swift-notifier/scripts/bundle-app.sh" "$BUNDLE_TEST_DIR/LinkNotifier.app" >/dev/null 2>&1; then
+  rm -rf "$BUNDLE_TEST_DIR"
+  die "bundle-app.sh unexpectedly accepted symlink destination!"
+fi
+if "$ROOT_DIR/adapters/swift-notifier/scripts/bundle-app.sh" "$BUNDLE_TEST_DIR/../traversal/CallyardNotifier.app" >/dev/null 2>&1; then
+  rm -rf "$BUNDLE_TEST_DIR"
+  die "bundle-app.sh unexpectedly accepted .. traversal destination!"
+fi
+[[ "$(cat "$BUNDLE_TEST_DIR/Unrelated.app/sentinel.txt")" == "KEEP_ME" ]] || {
+  rm -rf "$BUNDLE_TEST_DIR"
+  die "bundle-app.sh modified unrelated app bundle!"
+}
+rm -rf "$BUNDLE_TEST_DIR"
+pass_msg "bundle-app.sh rejected unrelated bundle, symlink, and .. traversal without mutating target"
 
 echo "==> All verifier regression tests PASSED!"
