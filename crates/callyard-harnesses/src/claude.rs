@@ -331,6 +331,36 @@ pub fn claude_settings_hooks_json(callyard_bin: &str) -> serde_json::Value {
                     }
                 ]
             }
+        ],
+        "PermissionRequest": [
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": format!("{quoted} hook claude permission-request")
+                    }
+                ]
+            }
+        ],
+        "PostToolUse": [
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": format!("{quoted} hook claude post-tool-use")
+                    }
+                ]
+            }
+        ],
+        "Stop": [
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": format!("{quoted} hook claude stop")
+                    }
+                ]
+            }
         ]
     })
 }

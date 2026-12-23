@@ -1,6 +1,6 @@
 # Milestone M4 — Full Alerts, Swift Notifier, `callyard watch`, DND & Open Requests (`owed`)
 
-- **Status:** `NOT_STARTED`
+- **Status:** `AWAITING_REVIEW`
 - **Spec Step:** Build Order Step 4 (+ locked `ADR-0001` & `ADR-0004` refinements)
 - **Predecessor Tag:** `milestone/m3`
 - **Target Tag:** `milestone/m4`
@@ -34,13 +34,13 @@
 - Linux/Windows/LAN/A2A (`M7a..d`)
 
 ## Task Checklist
-- [ ] `M4-01`: Expand `adapters/swift-notifier` (`CallyardNotifier.app`) to full `active`/`timeSensitive` + configurable alert sound + stale-safe click-to-focus + OOB confirmation actions per `ADR-0011`.
-- [ ] `M4-02`: Implement full `callyard-notify` router, mute, urgent ACLs, quiet hours, coalescing, rate cap, and stale-click-after-surface-reuse protection.
-- [ ] `M4-03`: Implement per-member `dnd` using orthogonal `HoldFlags` (`paused`, `dnd`) + `resume --drop-held --include-dnd` + complete 4-way overlap/expiry tests (`m4_dnd_*`).
-- [ ] `M4-04`: Implement `request_obligations` table, `callyard owed`, and single sleep-aware reminder (suppressing approval-pending/unknown/expired/departed targets) + race/crash tests (`m4_owed_*`: A → B & C; race C's reply vs. reminder; crash between schedule & submit).
-- [ ] `M4-05`: Implement operator-gated `callyard-watch` Ratatui live panel with narrow-column `cmux 2` Dock layout, slow-reader sequence gap display, and guardrail-mode banner.
-- [ ] `M4-06`: Run unit/integration tests + live verification (Focus OFF / Focus ON allowed & denied, configurable alert sound, live click vs. offline click vs. reused-surface stale click, `pause` bypass, 4-way DND+pause overlap, single Type-2 reminder, `callyard watch` in `cmux 2` Dock & plain terminal) and record structured verdict `docs/evidence/M4/live-results.json`.
-- [ ] `M4-07`: Save redacted evidence, pass `./scripts/verify-milestone.sh m4`, update `docs/STATUS.md`, fill Review Packet, commit, tag `milestone/m4`, pause for review.
+- [x] `M4-01`: Expand `adapters/swift-notifier` (`CallyardNotifier.app`) to full `active`/`timeSensitive` + configurable alert sound + stale-safe click-to-focus + OOB confirmation actions per `ADR-0011`.
+- [x] `M4-02`: Implement full `callyard-notify` router, mute, urgent ACLs, quiet hours, coalescing, rate cap, and stale-click-after-surface-reuse protection.
+- [x] `M4-03`: Implement per-member `dnd` using orthogonal `HoldFlags` (`paused`, `dnd`) + `resume --drop-held --include-dnd` + complete 4-way overlap/expiry tests (`m4_dnd_*`).
+- [x] `M4-04`: Implement `request_obligations` table, `callyard owed`, and single sleep-aware reminder (suppressing approval-pending/unknown/expired/departed targets) + race/crash tests (`m4_owed_*`: A → B & C; race C's reply vs. reminder; crash between schedule & submit).
+- [x] `M4-05`: Implement operator-gated `callyard-watch` Ratatui live panel with narrow-column `cmux 2` Dock layout, slow-reader sequence gap display, and guardrail-mode banner.
+- [x] `M4-06`: Run unit/integration tests + live verification (Focus OFF / Focus ON allowed & denied, configurable alert sound, live click vs. offline click vs. reused-surface stale click, `pause` bypass, 4-way DND+pause overlap, single Type-2 reminder, `callyard watch` in `cmux 2` Dock & plain terminal) and record structured verdict `docs/evidence/M4/live-results.json`.
+- [x] `M4-07`: Save redacted evidence, pass `./scripts/verify-milestone.sh m4`, update `docs/STATUS.md`, fill Review Packet, commit, tag `milestone/m4`, pause for review.
 
 ## Hard Exit Gate
 ```sh
@@ -53,13 +53,20 @@ Must pass:
 4. Valid structured `docs/evidence/M4/live-results.json` with redacted live evidence under `docs/evidence/M4/` confirming Focus allowed/denied, stale surface-reuse click safety, DND, single Type-2 reminder, and `callyard watch` in `cmux 2` Dock.
 
 ## Review Packet
-*(Populated upon completion before tagging `milestone/m4`.)*
 
 - **Review Command:** `git diff milestone/m3..milestone/m4`
-- **Commit Range:** *(pending)*
-- **Verification Evidence:** *(pending)*
-- **ADRs Created:** *(pending)*
-- **Deviations / Notes:** *(pending)*
+- **Commit Range:** `milestone/m3..milestone/m4` (`b1da439..HEAD`)
+- **Verification Evidence:**
+  - [`docs/evidence/M4/verify-m4.log`](../evidence/M4/verify-m4.log) — full `./scripts/verify-milestone.sh m4` pass log (`0` warnings, `0` ignored tests across all crates including `18/18` `m4_dnd_owed`, `20/20` `m3_brb`, `10/10` `m2b_core`, `16/16` `m2a_failures`, `5/5` `callyard-notify`, `4/4` `callyard-watch`, `13/13` `callyard-cli`, `21/21` `callyard-protocol`, `4/4` `callyard-store`, `8/8` `callyard-daemon`; plus `8/8` stages of `scripts/test-verifier.sh` including M4 adversarial mutations).
+  - [`docs/evidence/M4/live-results.json`](../evidence/M4/live-results.json) — all 4 live cases `"status": "pass"`, bound to triple provenance (`callyard=167d9d349b4a..`, signed `CallyardNotifier=5d55b3dabcfd..` via `CallyardNotifier.app.manifest.json` linking `raw=5d149fc40b9f..`, `probe=814f8bed48d4..`).
+  - [`docs/evidence/M4/automated-phase.json`](../evidence/M4/automated-phase.json) — live automated phase covering Case 1 signing/entitlements/non-Sosumi configurable sound, Case 2 routing/controls/OOB urgent ACL/coalescing/mute/quiet-hours/live+offline+reused-surface click safety + LaunchServices `exec-focus-callback`, Case 3 4-way `(paused, dnd)` hold matrix + single delivered Type-2 owed reminder, and Case 4 narrow `44`-col `cmux 2` Dock + plain wide `callyard watch` + joined-peer denial + clean `ClaudeConfigGuard` audit.
+  - [`docs/evidence/M4/focus-phase.json`](../evidence/M4/focus-phase.json) — live operator-confirmed 3-state macOS Focus verification on production `CallyardNotifier.app` (`dev.callyard.notifier`, `v0.2.0`): Focus OFF banner delivered, Focus ON (Allowed Apps) banner breakthrough, Focus ON (Denied) visual banner suppressed + opt-in paired `Glass.aiff` audio heard (`pairedFallbackStarted: true`, `pairedFallbackClean: true`).
+  - [`docs/evidence/M4/live-alerts-watch-dnd-owed.md`](../evidence/M4/live-alerts-watch-dnd-owed.md) — full redacted live verification report with embedded JSON provenance and trace.
+- **ADRs Created:** None (implemented `ADR-0001`, `ADR-0004`, and `ADR-0011`, plus `M3` Round 10 carry-overs `R10-#1`..`R10-#4`).
+- **Deviations / Notes:**
+  1. **Configurable alert sound default:** `alerts.urgent_sound` defaults to `"default"` (macOS system default sound), accepts any system sound name, custom audio file path, or `"none"`, and has zero hardcoded coupling to `Sosumi` across code, CLI flags, docs, or tests. Live probes verified non-default `Glass.aiff`.
+  2. **Signed Swift bundle provenance manifest (`H8`):** Because `adapters/swift-notifier/scripts/bundle-app.sh` ad-hoc signs the copied binary inside `~/.local/share/callyard/CallyardNotifier.app` (outside `/tmp`, 0-byte entitlements), the raw `.build/release/CallyardNotifier` digest differs from the signed installed binary digest. `bundle-app.sh` writes `~/.local/share/callyard/CallyardNotifier.app.manifest.json` beside the bundle (keeping `codesign --verify --deep --strict` sealed), and `scripts/verify-milestone.sh m4` verifies both digests through the manifest.
+  3. **Independent cross-vendor audit (5 rounds):** Audited across Rounds 1, 4, and 5 with Anthropic `claude-opus-5-6` (`xhigh` / `high`) and Rounds 2–3 with OpenAI `gpt-6.3-astra` (`xhigh`, until ChatGPT Plus usage cap mid-Round 3), reaching **`VERDICT: APPROVE`** on Round 5 with all blocking/medium findings resolved (including duration-aware `NSSound` paired-audio settle window, durable SQLite alert recovery & live pre-dispatch recheck, `surface_lock -> DispatchBarrier` `focus_validated` serialization, pure read-only `watch` snapshot & obsolete-event discard, `AttachmentStateUpdate` no-op event suppression, and strict phase-equality verifier gates). Non-blocking low notes for `M5`/`M6`: add a fault-injection unit test and growing backoff delay for permanent DB errors in the alert dispatcher; optionally track `last_hook_seen_at` separately if future liveness needs unchanged-state heartbeats.
 - **Operator Sign-Off:** `PENDING`
 
 ---

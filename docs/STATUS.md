@@ -4,11 +4,11 @@
 
 ## Resume Pointer
 
-- **Active Milestone:** `M3` — `AWAITING_REVIEW` (Terminal Hosts `cmux 2`/`rex`/`tmux`/`plain`, Minimal Reversible `launchd`, Boot-ID Restart Cause Analyzer, Sleep-Aware Clock & Planned Restarts `brb`)
-- **Milestone Tag:** `milestone/m3` (`AWAITING_REVIEW`; predecessor `milestone/m2b` @ `8b3193c`)
+- **Active Milestone:** `M4` — `AWAITING_REVIEW` (Full Swift Notifier, `callyard-notify` Router/Controls/Click-to-Focus, Per-Member DND 4-Way Matrix, `request_obligations` / `owed` + Single Reminder & Operator-Gated `callyard watch` Ratatui Panel)
+- **Milestone Tag:** `milestone/m4` (`AWAITING_REVIEW`; predecessor `milestone/m3` `APPROVED` @ `b1da439`)
 - **Branch:** `main`
-- **Next Concrete Action:** **PAUSED FOR OPERATOR SIGN-OFF ON `M3` (`milestone/m3`).** Review `git diff milestone/m2b..milestone/m3` and [`docs/milestones/M3-hosts-and-restarts.md`](milestones/M3-hosts-and-restarts.md) Review Packet (including explicit sign-off on the pre-audit Mac reboot trial deviation). Once Jon approves `M3`, start `M4` ([`M4-alerts-and-watch.md`](milestones/M4-alerts-and-watch.md)) and incorporate the 4 non-blocking Round 10 follow-ups (`R10-#1`..`R10-#4`: deferring `RegisterSession` until startup boot-transition retry finishes, tightening 2 `m3_brb_round9_*` assertions, converting remaining `store.rs` deferred write transactions to `Immediate`, and guarding `ClockSample` before `apply_sleep_offset`).
-- **Open Blockers:** Awaiting operator sign-off on `milestone/m3`.
+- **Next Concrete Action:** Operator review & sign-off on `milestone/m4` (`git diff milestone/m3..milestone/m4` + [M4 Review Packet](milestones/M4-alerts-and-watch.md)), followed by the **Post-`M4` Midpoint Design Checkpoint** evaluating [`docs/BRAINSTORM_SIDEBAR_APP.md`](BRAINSTORM_SIDEBAR_APP.md) and [`README.md`](../README.md) before starting `M5`.
+- **Open Blockers:** None.
 
 ## Open Operator Items
 
@@ -25,8 +25,8 @@
 | `M1b` | Step 1b | Remaining Probes (Subagents, Hooks, Guidance Order, `/clear`, Focus & TS Smoke) | `APPROVED` | `milestone/m1b` | `milestone/m1a`..`milestone/m1b` | [M1b-remaining-probes.md](milestones/M1b-remaining-probes.md) |
 | `M2a` | Step 2a | Minimal Core, Fake-Adapter Crash Suite, Retention Sweep, `confirm`, Dev Installer & Claude↔Codex | `APPROVED` | `milestone/m2a` | `milestone/m1b`..`milestone/m2a` | [M2a-minimal-claude-codex.md](milestones/M2a-minimal-claude-codex.md) |
 | `M2b` | Step 2b | Full Core, Fan-Out, Join Events, Pause, Reclaim & Minimal Notifier | `APPROVED` | `milestone/m2b` | `milestone/m2a`..`milestone/m2b` | [M2b-full-core-events-notifier.md](milestones/M2b-full-core-events-notifier.md) |
-| `M3` | Step 3 | Terminal Hosts (`cmux 2`, `rex`, `tmux`, plain), Minimal `launchd` & Restarts/`brb` | `AWAITING_REVIEW` | `milestone/m3` | `milestone/m2b`..`milestone/m3` | [M3-hosts-and-restarts.md](milestones/M3-hosts-and-restarts.md) |
-| `M4` | Step 4 | Full Alerts, Swift Notifier, `watch`, DND Overlap & Open Requests (`owed`) | `NOT_STARTED` | — | — | [M4-alerts-and-watch.md](milestones/M4-alerts-and-watch.md) |
+| `M3` | Step 3 | Terminal Hosts (`cmux 2`, `rex`, `tmux`, plain), Minimal `launchd` & Restarts/`brb` | `APPROVED` | `milestone/m3` | `milestone/m2b`..`milestone/m3` | [M3-hosts-and-restarts.md](milestones/M3-hosts-and-restarts.md) |
+| `M4` | Step 4 | Full Alerts, Swift Notifier, `watch`, DND Overlap & Open Requests (`owed`) | `AWAITING_REVIEW` | `milestone/m4` | `milestone/m3`..`milestone/m4` | [M4-alerts-and-watch.md](milestones/M4-alerts-and-watch.md) |
 | *Checkpoint* | *Post-`M4` Aside* | *Formal Midpoint Review: evaluate [`BRAINSTORM_SIDEBAR_APP.md`](BRAINSTORM_SIDEBAR_APP.md) & any new brainstorms before `M5`* | `QUEUED` | — | — | [BRAINSTORM_SIDEBAR_APP.md](BRAINSTORM_SIDEBAR_APP.md) |
 | `M5` | Step 5 | `agy`, `pi`, `omp` & OpenCode Adapters (Full Matrix + `tsc`) | `NOT_STARTED` | — | — | [M5-agy-pi-omp-opencode.md](milestones/M5-agy-pi-omp-opencode.md) |
 | `M6` | Step 6 | Full Installer, Self-Check, `doctor`, Upgrades, Retention & OTel | `NOT_STARTED` | — | — | [M6-packaging-doctor-otel.md](milestones/M6-packaging-doctor-otel.md) |

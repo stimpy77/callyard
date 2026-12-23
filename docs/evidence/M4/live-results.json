@@ -1,0 +1,82 @@
+[
+  {
+    "case_id": "m4-live-swift-notifier-and-focus-policy",
+    "version": "callyard=callyard 0.1.0-dev; notifier=0.2.0; cmux=cmux 2.0.0 (edc33293b4f8fae5f737580335ed9d7dc7d54364; ghostty 75b1fa096ece582a98cc4e8b2dbc32beb3d8281b); codex=codex-cli 0.179.0; claude=2.1.356 (Claude Code)",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M4/live-alerts-watch-dnd-owed.md",
+    "observations": {
+      "adhoc_codesign_verified": true,
+      "entitlement_zero_restricted_bytes": true,
+      "separated_qualification_fields": true,
+      "configurable_sound_non_sosumi_verified": true,
+      "focus_off_delivered": true,
+      "focus_on_allowed_delivered": true,
+      "focus_on_denied_banner_suppressed": true,
+      "focus_on_denied_paired_audio_verified": true,
+      "focus_on_denied_policy_verified": true,
+      "notifier_bin_sha256": "5d55b3dabcfdde23e8573f4e348e2f9855f45c9a4de2d54f68aa31df82d2aca7",
+      "callyard_bin_sha256": "167d9d349b4aff0fe22222e51b9c60acbfa4d897832754d659a40ca8ee6d1709",
+      "probe_script_sha256": "814f8bed48d4e579e3aa33ee870230e9400d9b280d0728f64e971089dd0ff46e"
+    }
+  },
+  {
+    "case_id": "m4-live-alerts-routing-controls-and-stale-click-safety",
+    "evidence_file": "docs/evidence/M4/live-alerts-watch-dnd-owed.md",
+    "observations": {
+      "callyard_bin_sha256": "167d9d349b4aff0fe22222e51b9c60acbfa4d897832754d659a40ca8ee6d1709",
+      "cmux2_normal_alert_bypassed_pause_and_dnd": true,
+      "configurable_sound_set_non_sosumi": true,
+      "live_click_to_focus_verified": true,
+      "mute_suppressed_and_restored": true,
+      "notifier_bin_sha256": "5d55b3dabcfdde23e8573f4e348e2f9855f45c9a4de2d54f68aa31df82d2aca7",
+      "notifier_callback_exec_verified": true,
+      "offline_click_refused_with_resume_cmd": true,
+      "per_conversation_10s_coalescing_verified": true,
+      "probe_script_sha256": "814f8bed48d4e579e3aa33ee870230e9400d9b280d0728f64e971089dd0ff46e",
+      "quiet_hours_silenced_urgent": true,
+      "reused_same_surface_click_refused_zero_wrong_focus": true,
+      "urgent_acl_oob_confirmed_in_standard": true
+    },
+    "status": "pass",
+    "version": "callyard=callyard 0.1.0-dev; notifier=0.2.0; cmux=cmux 2.0.0 (edc33293b4f8fae5f737580335ed9d7dc7d54364; ghostty 75b1fa096ece582a98cc4e8b2dbc32beb3d8281b); codex=codex-cli 0.179.0; claude=2.1.356 (Claude Code)"
+  },
+  {
+    "case_id": "m4-live-dnd-four-way-and-owed-single-reminder",
+    "evidence_file": "docs/evidence/M4/live-alerts-watch-dnd-owed.md",
+    "observations": {
+      "callyard_bin_sha256": "167d9d349b4aff0fe22222e51b9c60acbfa4d897832754d659a40ca8ee6d1709",
+      "dnd_off_released_held_mail": true,
+      "drop_held_dnd_preserved_count": 1,
+      "drop_held_dropped_count": 1,
+      "drop_include_dnd_dnd_preserved_count": 0,
+      "drop_include_dnd_dropped_count": 3,
+      "notifier_bin_sha256": "5d55b3dabcfdde23e8573f4e348e2f9855f45c9a4de2d54f68aa31df82d2aca7",
+      "owed_reminder_delivered_to_recipient": true,
+      "owed_reminder_rows_count": 1,
+      "owed_single_reminder_fired_once_for_accepted_only": true,
+      "paused_only_released_while_dnd_remained_held": true,
+      "probe_script_sha256": "814f8bed48d4e579e3aa33ee870230e9400d9b280d0728f64e971089dd0ff46e",
+      "resume_drop_held_and_include_dnd_verified": true,
+      "resume_preserved_dnd_held_mail": true
+    },
+    "status": "pass",
+    "version": "callyard=callyard 0.1.0-dev; notifier=0.2.0; cmux=cmux 2.0.0 (edc33293b4f8fae5f737580335ed9d7dc7d54364; ghostty 75b1fa096ece582a98cc4e8b2dbc32beb3d8281b); codex=codex-cli 0.179.0; claude=2.1.356 (Claude Code)"
+  },
+  {
+    "case_id": "m4-live-watch-cmux2-dock-plain-tty-and-peer-acl",
+    "evidence_file": "docs/evidence/M4/live-alerts-watch-dnd-owed.md",
+    "observations": {
+      "callyard_bin_sha256": "167d9d349b4aff0fe22222e51b9c60acbfa4d897832754d659a40ca8ee6d1709",
+      "cmux2_dock_cols": 44,
+      "cmux2_narrow_dock_watch_rendered_yolo_and_state": true,
+      "joined_peer_watch_denied": true,
+      "live_event_updated_watch_frame": true,
+      "narrow_stacked_layout_rendered": true,
+      "notifier_bin_sha256": "5d55b3dabcfdde23e8573f4e348e2f9855f45c9a4de2d54f68aa31df82d2aca7",
+      "plain_wide_terminal_watch_rendered": true,
+      "probe_script_sha256": "814f8bed48d4e579e3aa33ee870230e9400d9b280d0728f64e971089dd0ff46e"
+    },
+    "status": "pass",
+    "version": "callyard=callyard 0.1.0-dev; notifier=0.2.0; cmux=cmux 2.0.0 (edc33293b4f8fae5f737580335ed9d7dc7d54364; ghostty 75b1fa096ece582a98cc4e8b2dbc32beb3d8281b); codex=codex-cli 0.179.0; claude=2.1.356 (Claude Code)"
+  }
+]

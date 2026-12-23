@@ -3,22 +3,31 @@
 //! outside-terminal `confirm`, `joinas`/`leave`/`list`/`send`/`reply`/`show`/`op`/`inbox`/`config`,
 //! and retention sweeping (`ADR-0004`, `ADR-0007`, `ADR-0008`, `ADR-0009`).
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use callyard_harnesses::STANDING_GUIDANCE;
-use callyard_hosts::{CommandRunner, FocusOutcome, OsCommandRunner, host_for_kind_with_runner};
-use callyard_notify::{ConfirmationNotice, NoopNotifier, NotifierBackend};
+use callyard_hosts::{
+    CommandRunner, FocusOutcome, OsCommandRunner, SurfaceValidity, host_for_kind_with_runner,
+};
+use callyard_notify::{
+    AlertSoundPolicy, AlertUrgency, ConfirmationNotice, NoopNotifier, NotifierBackend,
+    QuietHoursSpec, RoutedAlertRequest, local_tz_offset_mins, route_human_alert,
+};
 use callyard_protocol::{
     BrbInitiatorKind, ErrorCode, EventCmdPolicy, GuardrailMode, PROTOCOL_VERSION, RecipientTarget,
-    RpcError, RpcMethod, RpcRequest, RpcResponse, RpcResult, canonical_request_digest,
-    classify_isolation, parse_recipient_token, parse_short_id, sanitize_inline_text, sha256_hex,
-    validate_member_name,
+    RpcError, RpcMethod, RpcRequest, RpcResponse, RpcResult, WatchSnapshot,
+    canonical_request_digest, classify_isolation, parse_recipient_token, parse_short_id,
+    sanitize_inline_text, sha256_hex, validate_member_name,
 };
 use callyard_store::{
     AttachmentRecord, BrbReplyParams, BrbStartParams, CreateMessageParams, DEFAULT_BRB_WAIT_SECS,
     DEFAULT_BROADCAST_TTL_SECS, DEFAULT_CALL_TICKET_TTL_SECS, DEFAULT_CONFIRMATION_TTL_SECS,
-    DEFAULT_IDEMPOTENCY_TTL_SECS, MembershipRecord, RateLimitPolicy, RegisterSessionParams, Store,
+    DEFAULT_IDEMPOTENCY_TTL_SECS, MAX_OWED_RESPONSE_BYTES, MembershipRecord, OwedQueryScope,
+    PendingAlertDispatch, PlanAlertParams, RateLimitPolicy, RegisterSessionParams, Store,
     StoreError, TicketConsumeResult,
 };
 
@@ -144,6 +153,314 @@ fn sanitize_single_line_bounded(raw: &str, max_chars: usize) -> String {
     out
 }
 
+#[derive(Clone)]
+struct AlertDispatcherCtx {
+    store: Arc<Store>,
+    notifier: Arc<dyn NotifierBackend>,
+    host_runner: Arc<dyn CommandRunner>,
+    event_hub: Arc<EventStreamHub>,
+    event_runner: Option<Arc<EventCommandRunner>>,
+    clock: Arc<dyn Clock>,
+    focus_bin: Option<PathBuf>,
+    runtime_dir: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct AlertDispatchState {
+    pending_signal: bool,
+    busy: bool,
+    shutting_down: bool,
+}
+
+/// Durable SQLite-backed asynchronous alert dispatcher (`H6`, `Add-H2`, `Add-H3`):
+/// - All alert admission commits durably to `alerts (route_taken = 'queued')` inside the RPC's
+///   idempotent transaction; the dispatcher drains queued rows from SQLite in FIFO order.
+/// - Immediately before each external OS/host dispatch, re-reads LIVE mute, quiet hours, sound,
+///   and paired-audio config from SQLite (`Add-H3`) and commits `route_taken = 'dispatching'`
+///   BEFORE any I/O (`Add-H2`).
+/// - On daemon crash/restart, `recover_alerts_on_startup` marks crashed `'dispatching'` rows
+///   `'dispatch_uncertain'` (never auto-replayed!) while never-started `'queued'` rows are drained.
+struct AlertDispatchPool {
+    state: Arc<(Mutex<AlertDispatchState>, Condvar)>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+fn dispatch_claimed_alert(
+    ctx: &AlertDispatcherCtx,
+    pending: &PendingAlertDispatch,
+    live_ac: &callyard_store::AlertConfig,
+) {
+    const RETRY_MS: [u64; 3] = [15, 45, 100];
+    let dispatch_now = ctx.clock.now_secs();
+    let tz_off = live_ac
+        .quiet_hours_tz_offset_mins
+        .unwrap_or_else(|| local_tz_offset_mins(dispatch_now));
+    let quiet_hours_active = live_ac
+        .quiet_hours_spec
+        .as_deref()
+        .and_then(|s| QuietHoursSpec::parse(s).ok())
+        .is_some_and(|qh| qh.is_active_at(dispatch_now, tz_off));
+
+    let sound_policy = AlertSoundPolicy::parse(&live_ac.urgent_sound);
+    let title = if pending.urgent && !quiet_hours_active {
+        format!("Callyard URGENT @{}", pending.sender_name)
+    } else {
+        format!("Callyard @{}", pending.sender_name)
+    };
+
+    let live_att = pending.sender_conv_id.as_deref().and_then(|cid| {
+        ctx.store
+            .get_active_host_attachment_for_conv(cid)
+            .ok()
+            .flatten()
+    });
+    let (host_surface, host_box) = match live_att.as_ref() {
+        Some(att) => {
+            let surf = host_surface_from_attachment(att);
+            let h = host_for_kind_with_runner(surf.host_kind, Arc::clone(&ctx.host_runner));
+            (Some(surf), Some(h))
+        }
+        None => (None, None),
+    };
+
+    let routed_req = RoutedAlertRequest {
+        alert_id: pending.alert_id.clone(),
+        sender_name: pending.sender_name.clone(),
+        title,
+        body: pending.clean_body.clone(),
+        urgency: if pending.urgent {
+            AlertUrgency::Urgent
+        } else {
+            AlertUrgency::Normal
+        },
+        configured_urgent_sound: sound_policy,
+        paired_audio_fallback_opt_in: live_ac.paired_audio_fallback,
+        quiet_hours_active,
+        focus_bin: ctx.focus_bin.clone(),
+        focus_runtime_dir: ctx.runtime_dir.clone(),
+        resume_cmd: pending.target_resume_cmd.clone(),
+        host_surface,
+    };
+
+    let outcome = route_human_alert(&routed_req, host_box.as_deref(), ctx.notifier.as_ref());
+    let done_now = ctx.clock.now_secs();
+
+    // Persist terminal alert route with bounded retries — NEVER silently drop SQLite errors (`Add-H2`)!
+    for (idx, delay_ms) in RETRY_MS.iter().enumerate() {
+        match ctx.store.update_alert_route(
+            &pending.alert_id,
+            &outcome.route_taken,
+            outcome.suppressed_reason.as_deref(),
+            done_now,
+        ) {
+            Ok(()) => break,
+            Err(err) => {
+                if idx + 1 < RETRY_MS.len() {
+                    std::thread::sleep(Duration::from_millis(*delay_ms));
+                } else {
+                    eprintln!(
+                        "callyard alert dispatcher failed persisting route `{}` for alert `{}`: {err}",
+                        outcome.route_taken, pending.alert_id
+                    );
+                }
+            }
+        }
+    }
+
+    let payload = serde_json::json!({
+        "alert_id": pending.alert_id,
+        "sender": pending.sender_name,
+        "urgent": pending.urgent,
+        "delivered": outcome.delivered,
+        "uncertain": outcome.uncertain,
+        "route": outcome.route_taken,
+        "suppressed_reason": outcome.suppressed_reason,
+        "quiet_hours_silenced": outcome.quiet_hours_silenced,
+        "paired_audio_fallback_used": outcome.paired_audio_fallback_used,
+        "fallback_reason": outcome.fallback_reason,
+        "preview": sanitize_single_line_bounded(&pending.clean_body, 120),
+    });
+    if let Some(entry) =
+        ctx.event_hub
+            .append_and_publish(&ctx.store, "alert_delivery_completed", payload, done_now)
+        && let Some(ref runner) = ctx.event_runner
+    {
+        runner.dispatch_event(&entry);
+    }
+}
+
+impl AlertDispatchPool {
+    fn new() -> Self {
+        Self {
+            state: Arc::new((Mutex::new(AlertDispatchState::default()), Condvar::new())),
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn ensure_started(&self, ctx: AlertDispatcherCtx) {
+        let mut worker_guard = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if worker_guard.is_some() {
+            return;
+        }
+        let state_c = Arc::clone(&self.state);
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("callyard-alert-dispatch".to_string())
+            .spawn(move || {
+                loop {
+                    {
+                        let (lock, cv) = &*state_c;
+                        let mut st = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        while !st.pending_signal && !st.shutting_down {
+                            st = cv
+                                .wait(st)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        if !st.pending_signal && st.shutting_down {
+                            break;
+                        }
+                        st.pending_signal = false;
+                        st.busy = true;
+                    }
+
+                    let mut claim_retries = 0u8;
+                    let mut should_reschedule = false;
+                    loop {
+                        let claim_now = ctx.clock.now_secs();
+                        match ctx.store.claim_next_queued_alert(claim_now) {
+                            Ok(Some((pending, live_ac))) => {
+                                claim_retries = 0;
+                                dispatch_claimed_alert(&ctx, &pending, &live_ac);
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                eprintln!("callyard alert dispatcher claim error: {err}");
+                                claim_retries = claim_retries.saturating_add(1);
+                                let backoff_ms = match claim_retries {
+                                    1 => 25,
+                                    2 => 75,
+                                    _ => 150,
+                                };
+                                std::thread::sleep(Duration::from_millis(backoff_ms));
+                                if claim_retries >= 3 {
+                                    // Re-arm signal on exit from this burst so a transient DB
+                                    // lock never strands queued alerts until the next send or
+                                    // restart (`Round 4 LOW`).
+                                    should_reschedule = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    let (lock, cv) = &*state_c;
+                    let mut st = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if should_reschedule && !st.shutting_down {
+                        st.pending_signal = true;
+                    }
+                    st.busy = false;
+                    cv.notify_all();
+                    if st.shutting_down && !st.pending_signal {
+                        break;
+                    }
+                    if should_reschedule && !st.shutting_down {
+                        drop(st);
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                }
+            })
+        {
+            *worker_guard = Some(handle);
+        }
+    }
+
+    fn notify(&self, ctx: AlertDispatcherCtx) {
+        self.ensure_started(ctx);
+        let (lock, cv) = &*self.state;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.pending_signal = true;
+        cv.notify_all();
+    }
+
+    fn flush(&self) {
+        let (lock, cv) = &*self.state;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while st.pending_signal || st.busy {
+            st = cv
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Signals orderly shutdown AFTER producers have stopped, drains remaining queued alerts up to
+    /// `timeout`, and joins the background thread cleanly (`Add-H2`).
+    fn shutdown_bounded(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let (lock, cv) = &*self.state;
+        {
+            let mut st = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.shutting_down = true;
+            cv.notify_all();
+            while st.pending_signal || st.busy {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, res) = cv
+                    .wait_timeout(st, rem)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st = next;
+                if res.timed_out() {
+                    break;
+                }
+            }
+        }
+        let idle = {
+            let st = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            !st.busy && !st.pending_signal
+        };
+        if idle
+            && let Some(handle) = self
+                .worker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AlertDispatchPool {
+    fn drop(&mut self) {
+        self.shutdown_bounded(Duration::from_secs(5));
+        if let Some(handle) = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Thread-safe Callyard broker core shared by the UDS JSON-RPC servers (`broker.sock` +
 /// `hook.sock`), the Claude HTTP-over-UDS server (`plugin.sock`), the background delivery workers,
 /// the `execve` event command runner, the authorized operator event stream hub, and tests.
@@ -159,7 +476,13 @@ pub struct Broker {
     notifier: Arc<dyn NotifierBackend>,
     restart_engine: Arc<RestartEngine>,
     host_runner: Arc<dyn CommandRunner>,
+    focus_bin: Option<PathBuf>,
+    runtime_dir: Option<PathBuf>,
     inflight_notifiers: Arc<AtomicUsize>,
+    alert_pool: AlertDispatchPool,
+    /// Serializes host-surface registration, async surface enrichment, and click-to-focus
+    /// validation/handoff (canonical lock order: always acquire `surface_lock` BEFORE `barrier`, `H7`).
+    surface_lock: Arc<Mutex<()>>,
     daemon_gen: i64,
     expected_uid: u32,
 }
@@ -192,10 +515,51 @@ impl Broker {
             notifier: Arc::new(NoopNotifier),
             restart_engine: Arc::new(RestartEngine::new(now, awake)),
             host_runner: Arc::new(OsCommandRunner),
+            focus_bin: None,
+            runtime_dir: None,
             inflight_notifiers: Arc::new(AtomicUsize::new(0)),
+            alert_pool: AlertDispatchPool::new(),
+            surface_lock: Arc::new(Mutex::new(())),
             daemon_gen,
             expected_uid: current_euid(),
         })
+    }
+
+    fn alert_dispatcher_ctx(&self) -> AlertDispatcherCtx {
+        AlertDispatcherCtx {
+            store: Arc::clone(&self.store),
+            notifier: Arc::clone(&self.notifier),
+            host_runner: Arc::clone(&self.host_runner),
+            event_hub: Arc::clone(&self.event_hub),
+            event_runner: self.event_runner.clone(),
+            clock: Arc::clone(&self.clock),
+            focus_bin: self.focus_bin.clone(),
+            runtime_dir: self.runtime_dir.clone(),
+        }
+    }
+
+    /// Starts the durable alert dispatcher and wakes it to drain any recovered `'queued'` alerts
+    /// left by a prior crash (`Add-H2`).
+    pub fn start_alert_dispatcher(&self) {
+        self.alert_pool.notify(self.alert_dispatcher_ctx());
+    }
+
+    /// Blocks until all background asynchronous alert dispatches have finished updating SQLite
+    /// and emitting completion events (used by deterministic tests, `H6`).
+    pub fn flush_alert_dispatches(&self) {
+        self.alert_pool.flush();
+    }
+
+    /// Orderly bounded drain & thread join for the durable alert dispatcher, called AFTER all RPC
+    /// producers have exited (`Add-H2`).
+    pub fn shutdown_alert_dispatches(&self, timeout: Duration) {
+        self.alert_pool.shutdown_bounded(timeout);
+    }
+
+    /// Serialized laptop sleep/wake clock reconciliation boundary invoked before deadline-sensitive
+    /// reads, writes, expiry, and worker dispatch (`H4`).
+    pub fn ensure_sleep_reconciled(&self) -> Result<i64, StoreError> {
+        self.restart_engine.reconcile_sleep_if_needed(self)
     }
 
     #[must_use]
@@ -231,6 +595,17 @@ impl Broker {
     #[must_use]
     pub fn with_host_runner(mut self, runner: Arc<dyn CommandRunner>) -> Self {
         self.host_runner = runner;
+        self
+    }
+
+    #[must_use]
+    pub fn with_focus_context(
+        mut self,
+        focus_bin: Option<PathBuf>,
+        runtime_dir: Option<PathBuf>,
+    ) -> Self {
+        self.focus_bin = focus_bin;
+        self.runtime_dir = runtime_dir;
         self
     }
 
@@ -363,6 +738,12 @@ impl Broker {
                 ),
             ));
         }
+        if !self.restart_engine.ensure_boot_transition_recorded(self) {
+            return Err(RpcError::new(
+                ErrorCode::Internal,
+                "daemon startup boot transition still pending; retry registration shortly",
+            ));
+        }
         let existing = self
             .store
             .get_active_attachment_by_native(&params.harness, &params.native_session_id)
@@ -468,6 +849,10 @@ impl Broker {
         op_id: Option<String>,
         method: &RpcMethod,
     ) -> RpcResponse {
+        // Reconcile any laptop sleep/wake jump BEFORE executing composer commands (`H4`)!
+        if let Err(err) = self.ensure_sleep_reconciled().map_err(store_to_rpc_err) {
+            return RpcResponse::failure(op_id, err);
+        }
         let now = self.now_secs();
         let principal = if is_composer_origin {
             Principal::Operator {
@@ -701,6 +1086,12 @@ impl Broker {
         peer: PeerCreds,
         req: &RpcRequest,
     ) -> Result<RpcResult, RpcError> {
+        // Reconcile any laptop sleep/wake clock jump BEFORE any deadline-sensitive RPC (including
+        // config/status reads and composer commands) so messages, DND timers, mute timers, owed
+        // reminders, and brb deadlines can NEVER expire prematurely before wake extension completes (`H4`).
+        if !matches!(req.method, RpcMethod::Ping) {
+            self.ensure_sleep_reconciled().map_err(store_to_rpc_err)?;
+        }
         let now = self.now_secs();
         match &req.method {
             RpcMethod::Ping => {
@@ -799,6 +1190,12 @@ impl Broker {
                         ),
                     ));
                 }
+                if !self.restart_engine.ensure_boot_transition_recorded(self) {
+                    return Err(RpcError::new(
+                        ErrorCode::Internal,
+                        "daemon startup boot transition still pending; retry registration shortly",
+                    ));
+                }
                 let harness_lower = harness.to_ascii_lowercase();
                 let existing = self
                     .store
@@ -875,6 +1272,12 @@ impl Broker {
                     return Err(RpcError::new(
                         ErrorCode::Forbidden,
                         "hook.sock SessionEnd requires the genuine `callyard` hook binary",
+                    ));
+                }
+                if !self.restart_engine.ensure_boot_transition_recorded(self) {
+                    return Err(RpcError::new(
+                        ErrorCode::Internal,
+                        "daemon startup boot transition still pending; retry registration shortly",
                     ));
                 }
                 let harness_lower = harness.to_ascii_lowercase();
@@ -1652,6 +2055,198 @@ impl Broker {
                 let principal = self.require_ready_caller(channel, peer, req)?;
                 self.handle_probe_restarts(&principal)
             }
+            RpcMethod::SendAlert { message, urgent } => {
+                match self.authenticate_caller(channel, peer, req)? {
+                    AuthOutcome::ReplayOnly {
+                        principal,
+                        request_digest,
+                    } => self.serve_cached_replay(
+                        &principal,
+                        req.op_id.as_deref(),
+                        &request_digest,
+                        now,
+                    ),
+                    AuthOutcome::Ready(principal) => self.handle_send_alert(
+                        &principal,
+                        req.op_id.as_deref(),
+                        &req.method,
+                        message,
+                        *urgent,
+                        now,
+                    ),
+                }
+            }
+            RpcMethod::FocusAlert { alert_id } => {
+                let authorized = match self.authenticate_caller(channel, peer, req) {
+                    Ok(AuthOutcome::Ready(p)) => p.is_operator(),
+                    _ => false,
+                } || self.probe.is_notifier_callback(peer.pid);
+                if !authorized {
+                    return Err(RpcError::new(
+                        ErrorCode::NotOperatorTerminal,
+                        "`callyard focus-alert` requires a verified operator or CallyardNotifier callback",
+                    ));
+                }
+                self.handle_focus_alert(alert_id)
+            }
+            RpcMethod::SetMute {
+                muted,
+                duration_secs,
+            } => match self.authenticate_caller(channel, peer, req)? {
+                AuthOutcome::ReplayOnly {
+                    principal,
+                    request_digest,
+                } => {
+                    self.serve_cached_replay(&principal, req.op_id.as_deref(), &request_digest, now)
+                }
+                AuthOutcome::Ready(principal) => self.handle_set_mute(
+                    &principal,
+                    req.op_id.as_deref(),
+                    &req.method,
+                    *muted,
+                    *duration_secs,
+                    None,
+                    now,
+                ),
+            },
+            RpcMethod::SetUrgentAllowed {
+                member_name,
+                allowed,
+                confirmation_id,
+            } => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_set_urgent_allowed(
+                    &principal,
+                    req.op_id.as_deref(),
+                    &req.method,
+                    member_name,
+                    *allowed,
+                    confirmation_id.as_deref(),
+                    now,
+                )
+            }
+            RpcMethod::SetQuietHours {
+                spec,
+                clear,
+                tz_offset_mins,
+            } => match self.authenticate_caller(channel, peer, req)? {
+                AuthOutcome::ReplayOnly {
+                    principal,
+                    request_digest,
+                } => {
+                    self.serve_cached_replay(&principal, req.op_id.as_deref(), &request_digest, now)
+                }
+                AuthOutcome::Ready(principal) => self.handle_set_quiet_hours(
+                    &principal,
+                    req.op_id.as_deref(),
+                    &req.method,
+                    spec.as_deref(),
+                    *clear,
+                    *tz_offset_mins,
+                    None,
+                    now,
+                ),
+            },
+            RpcMethod::SetAlertConfig {
+                urgent_sound,
+                paired_audio_fallback,
+                owed_reminder_secs,
+            } => match self.authenticate_caller(channel, peer, req)? {
+                AuthOutcome::ReplayOnly {
+                    principal,
+                    request_digest,
+                } => {
+                    self.serve_cached_replay(&principal, req.op_id.as_deref(), &request_digest, now)
+                }
+                AuthOutcome::Ready(principal) => self.handle_set_alert_config(
+                    &principal,
+                    req.op_id.as_deref(),
+                    &req.method,
+                    urgent_sound.as_deref(),
+                    *paired_audio_fallback,
+                    *owed_reminder_secs,
+                    now,
+                ),
+            },
+            RpcMethod::SetDnd {
+                for_member,
+                duration_secs,
+                indefinite,
+                off,
+            } => match self.authenticate_caller(channel, peer, req)? {
+                AuthOutcome::ReplayOnly {
+                    principal,
+                    request_digest,
+                } => {
+                    self.serve_cached_replay(&principal, req.op_id.as_deref(), &request_digest, now)
+                }
+                AuthOutcome::Ready(principal) => self.handle_set_dnd(
+                    &principal,
+                    req.op_id.as_deref(),
+                    &req.method,
+                    for_member.as_deref(),
+                    *duration_secs,
+                    *indefinite,
+                    *off,
+                    None,
+                    now,
+                ),
+            },
+            RpcMethod::ListOwed { include_closed } => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_list_owed(&principal, *include_closed, now)
+            }
+            RpcMethod::WatchSnapshot => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_watch_snapshot(&principal, 50, 20, now)
+            }
+            RpcMethod::FireOwedReminders => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_fire_owed_reminders(&principal, now)
+            }
+            RpcMethod::ReportAttachmentState {
+                harness,
+                native_session_id,
+                attachment_id,
+                state,
+                agent_id,
+            } => {
+                require_hook_channel(channel, "ReportAttachmentState")?;
+                if agent_id.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    return Err(RpcError::new(
+                        ErrorCode::SubagentDenied,
+                        "subagent attachment state reports are ignored (`ADR-0009`)",
+                    ));
+                }
+                let att = self.authenticate_hook_attachment(
+                    peer,
+                    harness,
+                    native_session_id,
+                    attachment_id.as_deref(),
+                )?;
+                let state_update = self
+                    .store
+                    .update_attachment_state_and_arm_reminders(&att.attachment_id, state, now)
+                    .map_err(store_to_rpc_err)?;
+                if state_update.state_changed || state_update.armed_owed_reminders > 0 {
+                    self.emit_event(
+                        "attachment_state_changed",
+                        serde_json::json!({
+                            "conversation_id": att.conversation_id,
+                            "attachment_id": att.attachment_id,
+                            "state": state,
+                            "armed_owed_reminders": state_update.armed_owed_reminders,
+                        }),
+                        now,
+                    );
+                }
+                Ok(RpcResult::AttachmentStateUpdated {
+                    conversation_id: att.conversation_id,
+                    attachment_id: att.attachment_id,
+                    state: state.clone(),
+                    armed_owed_reminders: state_update.armed_owed_reminders,
+                })
+            }
         }
     }
 
@@ -1702,13 +2297,18 @@ impl Broker {
         Ok(cached)
     }
 
-    /// Registers a session attachment while holding the per-conversation [`DispatchBarrier`]
-    /// so any in-progress delivery claim sees the updated `attachment_gen` atomically (`ADR-0004`).
+    /// Registers a session attachment while holding the global `surface_lock` (canonical lock
+    /// order: `surface_lock` BEFORE `barrier`) and per-conversation [`DispatchBarrier`] so any
+    /// in-progress delivery claim or click-to-focus sees updated ownership atomically (`ADR-0004`, `H7`).
     pub fn register_session_with_barrier(
         &self,
         params: &RegisterSessionParams,
         allow_takeover: bool,
     ) -> Result<callyard_store::RegisteredAttachment, RpcError> {
+        let _surface_guard = self
+            .surface_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let existing_conv = self
             .store
             .get_active_attachment_by_native(&params.harness, &params.native_session_id)
@@ -1748,15 +2348,38 @@ impl Broker {
         })
     }
 
+    fn build_config_result(
+        &self,
+        guardrails_mode: GuardrailMode,
+        persisted_guardrails_mode: GuardrailMode,
+        process_yolo_override: bool,
+        retention_days: u32,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        let ac = self.store.get_alert_config(now).map_err(store_to_rpc_err)?;
+        Ok(RpcResult::Config {
+            guardrails_mode,
+            persisted_guardrails_mode,
+            process_yolo_override,
+            retention_days,
+            alerts_urgent_sound: Some(ac.urgent_sound),
+            alerts_paired_audio_fallback: Some(ac.paired_audio_fallback),
+            alerts_muted: Some(ac.muted),
+            quiet_hours: ac.quiet_hours_spec,
+            owed_reminder_secs: Some(ac.owed_reminder_secs),
+        })
+    }
+
     fn handle_config_read(&self) -> Result<RpcResult, RpcError> {
         let (eff, persisted, yolo_override, _) = self.guardrail_snapshot();
         let retention_days = self.store.retention_days().map_err(store_to_rpc_err)?;
-        Ok(RpcResult::Config {
-            guardrails_mode: eff,
-            persisted_guardrails_mode: persisted,
-            process_yolo_override: yolo_override,
+        self.build_config_result(
+            eff,
+            persisted,
+            yolo_override,
             retention_days,
-        })
+            self.now_secs(),
+        )
     }
 
     fn handle_set_guardrails(
@@ -1801,6 +2424,7 @@ impl Broker {
                 now,
             )?;
             let retention_days = self.store.retention_days().map_err(store_to_rpc_err)?;
+            let ac = self.store.get_alert_config(now).map_err(store_to_rpc_err)?;
             let outcome = self
                 .store
                 .execute_idempotent(
@@ -1819,6 +2443,11 @@ impl Broker {
                             persisted_guardrails_mode: target,
                             process_yolo_override: false,
                             retention_days,
+                            alerts_urgent_sound: Some(ac.urgent_sound.clone()),
+                            alerts_paired_audio_fallback: Some(ac.paired_audio_fallback),
+                            alerts_muted: Some(ac.muted),
+                            quiet_hours: ac.quiet_hours_spec.clone(),
+                            owed_reminder_secs: Some(ac.owed_reminder_secs),
                         })
                     },
                 )
@@ -1883,6 +2512,7 @@ impl Broker {
             let eff = g.effective_mode();
             let persisted = g.persisted_mode();
             let yolo_override = g.process_yolo_override();
+            let ac = self.store.get_alert_config(now).map_err(store_to_rpc_err)?;
             let outcome = self
                 .store
                 .execute_idempotent(
@@ -1901,6 +2531,11 @@ impl Broker {
                             persisted_guardrails_mode: persisted,
                             process_yolo_override: yolo_override,
                             retention_days: days,
+                            alerts_urgent_sound: Some(ac.urgent_sound.clone()),
+                            alerts_paired_audio_fallback: Some(ac.paired_audio_fallback),
+                            alerts_muted: Some(ac.muted),
+                            quiet_hours: ac.quiet_hours_spec.clone(),
+                            owed_reminder_secs: Some(ac.owed_reminder_secs),
                         })
                     },
                 )
@@ -3634,6 +4269,10 @@ impl Broker {
             .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
         let limits = self.rate_limits;
 
+        // Serialize same-recipient reply completion with `DeliveryWorker`'s `commit_attempting`
+        // handoff barrier so a reply and an owed reminder for the same conversation can NEVER
+        // race across native handoff (`H2`, strict lock ordering `barrier -> store`).
+        let _reply_permit = self.barrier.acquire(&caller_conv_id);
         let outcome = self
             .store
             .execute_idempotent(
@@ -4394,6 +5033,1128 @@ impl Broker {
         })
     }
 
+    // -----------------------------------------------------------------------
+    // M4-02 / M4-03 / M4-04 / M4-05 Handlers
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_send_alert(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        message: &str,
+        urgent: bool,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        let (sender_conv_id, sender_epoch, sender_name, is_operator) = match principal {
+            Principal::Operator { .. } => (None, None, "operator".to_string(), true),
+            Principal::JoinedRoot {
+                conversation_id,
+                epoch,
+                member_name,
+                ..
+            } => (
+                Some(conversation_id.clone()),
+                Some(*epoch),
+                member_name.clone(),
+                false,
+            ),
+            Principal::UnjoinedRoot { .. } => {
+                return Err(RpcError::new(
+                    ErrorCode::NotJoined,
+                    "unjoined session cannot send alerts (join the yard first)",
+                ));
+            }
+            Principal::Hook { .. } => {
+                return Err(RpcError::new(
+                    ErrorCode::Forbidden,
+                    "lifecycle hooks cannot send alerts",
+                ));
+            }
+        };
+
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        if let Some(oid) = op_id
+            && let Some((stored_digest, cached)) = self
+                .store
+                .lookup_idempotency_op::<RpcResult>(&principal.idempotency_key(), oid, now)
+                .map_err(store_to_rpc_err)?
+        {
+            if stored_digest != digest {
+                return Err(RpcError::new(
+                    ErrorCode::IdempotencyConflict,
+                    format!("idempotency conflict for op_id `{oid}`"),
+                ));
+            }
+            return Ok(cached);
+        }
+
+        let ac = self.store.get_alert_config(now).map_err(store_to_rpc_err)?;
+        let tz_off = ac
+            .quiet_hours_tz_offset_mins
+            .unwrap_or_else(|| local_tz_offset_mins(now));
+        let quiet_hours_active = ac
+            .quiet_hours_spec
+            .as_deref()
+            .and_then(|s| QuietHoursSpec::parse(s).ok())
+            .is_some_and(|qh| qh.is_active_at(now, tz_off));
+
+        let clean_body = sanitize_single_line_bounded(message, 400);
+        if clean_body.is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::BadRequest,
+                "alert message cannot be empty",
+            ));
+        }
+
+        // Atomically evaluate ACL/mute/coalesce/urgent-cap, persist the `alerts` row, AND commit
+        // `idempotency_ops` in ONE SQLite `IMMEDIATE` transaction so the RPC returns in <5 ms
+        // (well inside the 120 ms Codex hook ceiling) with zero idempotency gap (`H6`)!
+        let mut planned_for_dispatch: Option<callyard_store::AlertPlanOutcome> = None;
+        let idemp_outcome = self
+            .store
+            .execute_idempotent(
+                &principal.idempotency_key(),
+                op_id,
+                &digest,
+                now,
+                DEFAULT_IDEMPOTENCY_TTL_SECS,
+                |tx| {
+                    let plan = Store::plan_and_record_alert_tx(
+                        tx,
+                        &PlanAlertParams {
+                            sender_conv_id: sender_conv_id.clone(),
+                            sender_epoch,
+                            sender_name: sender_name.clone(),
+                            is_operator,
+                            urgent,
+                            message: clean_body.clone(),
+                            quiet_hours_active,
+                            now,
+                        },
+                    )?;
+                    let (route_taken, queued) = if plan.should_deliver {
+                        ("queued".to_string(), true)
+                    } else if plan.coalesced {
+                        ("coalesced".to_string(), false)
+                    } else {
+                        ("suppressed".to_string(), false)
+                    };
+                    let res = RpcResult::AlertDispatched {
+                        alert_id: plan.alert_id.clone(),
+                        urgency: if urgent {
+                            "urgent".to_string()
+                        } else {
+                            "normal".to_string()
+                        },
+                        route_taken,
+                        delivered: false,
+                        queued,
+                        coalesced: plan.coalesced,
+                        coalesced_count: plan.coalesced_count,
+                        suppressed_reason: plan.suppressed_reason.clone(),
+                        quiet_hours_silenced: plan.quiet_hours_silenced,
+                    };
+                    planned_for_dispatch = Some(plan);
+                    Ok(res)
+                },
+            )
+            .map_err(store_to_rpc_err)?;
+
+        let executed = idemp_outcome.is_executed();
+        let result = idemp_outcome.into_inner();
+
+        if executed && let Some(plan) = planned_for_dispatch {
+            if plan.should_deliver {
+                // Alert is already durably persisted in SQLite (`route_taken = 'queued'`); wake
+                // the durable dispatcher without mutating the committed idempotent result (`H6`, `Add-H2`).
+                self.alert_pool.notify(self.alert_dispatcher_ctx());
+            }
+
+            let event_kind = if plan.coalesced {
+                "alert_coalesced"
+            } else if plan.suppressed_reason.is_some() {
+                "alert_suppressed"
+            } else {
+                "alert_sent"
+            };
+            self.emit_event(
+                event_kind,
+                serde_json::json!({
+                    "alert_id": plan.alert_id,
+                    "sender": sender_name,
+                    "urgent": urgent,
+                    "queued": plan.should_deliver,
+                    "coalesced_count": plan.coalesced_count,
+                    "suppressed_reason": plan.suppressed_reason,
+                    "quiet_hours_silenced": plan.quiet_hours_silenced,
+                    "preview": sanitize_single_line_bounded(&clean_body, 120),
+                }),
+                now,
+            );
+        }
+
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_focus_alert(&self, alert_id: &str) -> Result<RpcResult, RpcError> {
+        let alert = self
+            .store
+            .get_alert_by_id(alert_id.trim())
+            .map_err(store_to_rpc_err)?
+            .ok_or_else(|| {
+                RpcError::new(ErrorCode::NotFound, format!("alert `{alert_id}` not found"))
+            })?;
+
+        let fallback_resume = alert.target_resume_cmd.clone();
+        let default_host_kind = alert
+            .target_host_kind
+            .clone()
+            .unwrap_or_else(|| "plain".to_string());
+        let Some(ref sender_conv_id) = alert.sender_conv_id else {
+            return Ok(RpcResult::AlertFocused {
+                alert_id: alert.alert_id,
+                member_name: alert.sender_name,
+                host_kind: default_host_kind,
+                outcome: "no_target_session".to_string(),
+                detail: "alert was sent by operator without a target session surface".to_string(),
+                resume_cmd: fallback_resume,
+            });
+        };
+
+        let verify_current_ownership =
+            || -> Result<Result<callyard_store::HostAttachmentRecord, RpcResult>, RpcError> {
+                // Check #1 (`Codex #9`, `H7`): Refuse focus immediately if ANY different active
+                // session now claims the alert's recorded surface — NEVER focus the wrong session!
+                if let (Some(hk), Some(hi), Some(hs)) = (
+                    alert.target_host_kind.as_deref(),
+                    alert.target_host_instance.as_deref(),
+                    alert.target_host_surface.as_deref(),
+                ) && let Some((owner_conv_id, owner_name)) = self
+                    .store
+                    .find_conflicting_surface_owner(hk, hi, hs, sender_conv_id)
+                    .map_err(store_to_rpc_err)?
+                {
+                    let owner_label = owner_name.map_or(owner_conv_id, |n| format!("@{n}"));
+                    return Ok(Err(RpcResult::AlertFocused {
+                        alert_id: alert.alert_id.clone(),
+                        member_name: alert.sender_name.clone(),
+                        host_kind: hk.to_string(),
+                        outcome: "stale_surface_reused".to_string(),
+                        detail: format!(
+                            "refused focus: surface `{hs}` on {hk} is now owned by different session {owner_label}; use resume command instead"
+                        ),
+                        resume_cmd: fallback_resume.clone(),
+                    }));
+                }
+
+                // Check #2: Target conversation must still have an active, live attachment!
+                let Some(att) = self
+                    .store
+                    .get_active_host_attachment_for_conv(sender_conv_id)
+                    .map_err(store_to_rpc_err)?
+                else {
+                    let detail = format!(
+                        "session `@{}` is offline or gone; cannot focus stale surface",
+                        alert.sender_name
+                    );
+                    return Ok(Err(RpcResult::AlertFocused {
+                        alert_id: alert.alert_id.clone(),
+                        member_name: alert.sender_name.clone(),
+                        host_kind: default_host_kind.clone(),
+                        outcome: "session_offline".to_string(),
+                        detail,
+                        resume_cmd: fallback_resume.clone(),
+                    }));
+                };
+
+                let effective_resume = att.resume_cmd.clone().or_else(|| fallback_resume.clone());
+
+                // Verify live root PID + non-reused start time before trusting the attachment.
+                if att.root_pid > 0 {
+                    if !self.probe.is_pid_alive(att.root_pid) {
+                        let detail = format!(
+                            "session `@{}` root PID {} is no longer alive",
+                            alert.sender_name, att.root_pid
+                        );
+                        return Ok(Err(RpcResult::AlertFocused {
+                            alert_id: alert.alert_id.clone(),
+                            member_name: alert.sender_name.clone(),
+                            host_kind: att.host_kind,
+                            outcome: "session_offline".to_string(),
+                            detail,
+                            resume_cmd: effective_resume,
+                        }));
+                    }
+                    if let (Some(recorded_start), Some(live_start)) = (
+                        att.root_pid_start_time,
+                        self.probe.pid_start_time(att.root_pid),
+                    ) && (live_start - recorded_start).abs() > 2
+                    {
+                        let detail = format!(
+                            "session `@{}` root PID {} was reused by a newer process",
+                            alert.sender_name, att.root_pid
+                        );
+                        return Ok(Err(RpcResult::AlertFocused {
+                            alert_id: alert.alert_id.clone(),
+                            member_name: alert.sender_name.clone(),
+                            host_kind: att.host_kind,
+                            outcome: "session_offline".to_string(),
+                            detail,
+                            resume_cmd: effective_resume,
+                        }));
+                    }
+                }
+
+                // Verify attachment identity and surface match the alert snapshot (reject stale clicks
+                // pointing at a superseded attachment or drifted surface).
+                if alert
+                    .target_attachment_id
+                    .as_deref()
+                    .is_some_and(|aid| aid != att.attachment_id)
+                    || alert
+                        .target_host_surface
+                        .as_deref()
+                        .is_some_and(|hs| att.host_surface.as_deref() != Some(hs))
+                {
+                    return Ok(Err(RpcResult::AlertFocused {
+                        alert_id: alert.alert_id.clone(),
+                        member_name: alert.sender_name.clone(),
+                        host_kind: att.host_kind,
+                        outcome: "stale_surface".to_string(),
+                        detail: "alert references a superseded attachment or moved surface"
+                            .to_string(),
+                        resume_cmd: effective_resume,
+                    }));
+                }
+
+                Ok(Ok(att))
+            };
+
+        // Phase 1: Fast pre-check under canonical lock order (`surface_lock` -> `barrier`), then
+        // release before invoking the external `host.validate` subprocess so unrelated sessions
+        // are never blocked during validation (`H7`).
+        let att = {
+            let _surface_guard = self
+                .surface_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _focus_permit = self.barrier.acquire(sender_conv_id);
+            match verify_current_ownership()? {
+                Ok(att) => att,
+                Err(refused) => return Ok(refused),
+            }
+        };
+        let effective_resume = att.resume_cmd.clone().or(fallback_resume.clone());
+
+        // Phase 2: Re-validate surface liveness via `TerminalHost::validate`!
+        let surface = host_surface_from_attachment(&att);
+        let host = host_for_kind_with_runner(surface.host_kind, Arc::clone(&self.host_runner));
+        let live_surface = match host.validate(&surface) {
+            Ok(SurfaceValidity::Live(s)) => *s,
+            Ok(SurfaceValidity::Stale { reason }) => {
+                return Ok(RpcResult::AlertFocused {
+                    alert_id: alert.alert_id,
+                    member_name: alert.sender_name,
+                    host_kind: surface.host_kind.as_str().to_string(),
+                    outcome: "stale_surface".to_string(),
+                    detail: reason,
+                    resume_cmd: effective_resume,
+                });
+            }
+            Ok(SurfaceValidity::HostUnavailable { reason }) => {
+                return Ok(RpcResult::AlertFocused {
+                    alert_id: alert.alert_id,
+                    member_name: alert.sender_name,
+                    host_kind: surface.host_kind.as_str().to_string(),
+                    outcome: "host_unavailable".to_string(),
+                    detail: reason,
+                    resume_cmd: effective_resume,
+                });
+            }
+            Err(err) => {
+                return Ok(RpcResult::AlertFocused {
+                    alert_id: alert.alert_id,
+                    member_name: alert.sender_name,
+                    host_kind: surface.host_kind.as_str().to_string(),
+                    outcome: "failed".to_string(),
+                    detail: err.to_string(),
+                    resume_cmd: effective_resume,
+                });
+            }
+        };
+
+        // Phase 3 (`H7`): Re-acquire `surface_lock` -> `barrier`, re-verify ownership & PID
+        // liveness immediately after `host.validate(...)`, AND hold both locks continuously
+        // through `host.focus_validated(&live_surface)` so NO registration or async surface
+        // enrichment can slip between verification and final focus handoff!
+        let _surface_guard = self
+            .surface_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _focus_permit = self.barrier.acquire(sender_conv_id);
+        if let Err(refused) = verify_current_ownership()? {
+            return Ok(refused);
+        }
+
+        let (outcome, detail, resume_cmd) = match host.focus_validated(&live_surface) {
+            Ok(FocusOutcome::Focused) => (
+                "focused".to_string(),
+                format!(
+                    "focused {} surface {}",
+                    live_surface.host_kind, live_surface.surface_id
+                ),
+                effective_resume,
+            ),
+            Ok(FocusOutcome::UnsupportedWithHint {
+                location_summary,
+                resume_cmd,
+            }) => (
+                "unsupported_with_hint".to_string(),
+                location_summary,
+                resume_cmd.or(effective_resume),
+            ),
+            Ok(FocusOutcome::StaleSurface { reason, resume_cmd }) => (
+                "stale_surface".to_string(),
+                reason,
+                resume_cmd.or(effective_resume),
+            ),
+            Err(err) => ("failed".to_string(), err.to_string(), effective_resume),
+        };
+
+        Ok(RpcResult::AlertFocused {
+            alert_id: alert.alert_id,
+            member_name: alert.sender_name,
+            host_kind: live_surface.host_kind.as_str().to_string(),
+            outcome,
+            detail,
+            resume_cmd,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_set_mute(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        muted: Option<bool>,
+        duration_secs: Option<u64>,
+        confirmation_id: Option<&str>,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        let Some(target_muted) = muted else {
+            if matches!(principal, Principal::Hook { .. }) {
+                return Err(RpcError::new(
+                    ErrorCode::Forbidden,
+                    "lifecycle hooks cannot inspect alert mute status",
+                ));
+            }
+            let ac = self.store.get_alert_config(now).map_err(store_to_rpc_err)?;
+            return Ok(RpcResult::MuteStatus {
+                muted: ac.muted,
+                muted_until: ac.muted_until,
+            });
+        };
+
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        if let Some(oid) = op_id
+            && let Some((stored_digest, cached)) = self
+                .store
+                .lookup_idempotency_op::<RpcResult>(&principal.idempotency_key(), oid, now)
+                .map_err(store_to_rpc_err)?
+        {
+            if stored_digest != digest {
+                return Err(RpcError::new(
+                    ErrorCode::IdempotencyConflict,
+                    format!("idempotency conflict for op_id `{oid}`"),
+                ));
+            }
+            return Ok(cached);
+        }
+
+        let g = self
+            .guardrails
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pending = self.prepare_control_with_confirmation_locked(
+            &g,
+            principal,
+            ActionClass::YardControl,
+            "set_mute",
+            &serde_json::json!({ "muted": target_muted, "duration_secs": duration_secs }),
+            &if target_muted {
+                "mute human alerts".to_string()
+            } else {
+                "unmute human alerts".to_string()
+            },
+            confirmation_id,
+            now,
+        )?;
+        let outcome = self
+            .store
+            .execute_idempotent(
+                &principal.idempotency_key(),
+                op_id,
+                &digest,
+                now,
+                DEFAULT_IDEMPOTENCY_TTL_SECS,
+                |tx| {
+                    if let Some((ref cid, ref ak, ref sha)) = pending {
+                        Store::consume_confirmation_tx(tx, cid, ak, sha, now)?;
+                    }
+                    let (effective_muted, until) =
+                        Store::set_alerts_muted_tx(tx, target_muted, duration_secs, now)?;
+                    Ok(RpcResult::MuteStatus {
+                        muted: effective_muted,
+                        muted_until: until,
+                    })
+                },
+            )
+            .map_err(store_to_rpc_err)?;
+        drop(g);
+        let executed = outcome.is_executed();
+        let result = outcome.into_inner();
+        if executed
+            && let RpcResult::MuteStatus {
+                muted: effective_muted,
+                muted_until: until,
+            } = result
+        {
+            self.emit_event(
+                "alerts_mute_changed",
+                serde_json::json!({
+                    "actor": principal.idempotency_key(),
+                    "muted": effective_muted,
+                    "muted_until": until,
+                }),
+                now,
+            );
+        }
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_set_urgent_allowed(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        member_name: &str,
+        allowed: bool,
+        confirmation_id: Option<&str>,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        let clean_name = member_name.trim().trim_start_matches('@');
+        if clean_name.is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::BadRequest,
+                "member name cannot be empty",
+            ));
+        }
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        if let Some(oid) = op_id
+            && let Some((stored_digest, cached)) = self
+                .store
+                .lookup_idempotency_op::<RpcResult>(&principal.idempotency_key(), oid, now)
+                .map_err(store_to_rpc_err)?
+        {
+            if stored_digest != digest {
+                return Err(RpcError::new(
+                    ErrorCode::IdempotencyConflict,
+                    format!("idempotency conflict for op_id `{oid}`"),
+                ));
+            }
+            return Ok(cached);
+        }
+
+        // Urgent allowlist is a HIGH-IMPACT HOST CONTROL (`ADR-0004`):
+        // - Strictly outside operator terminal ONLY (never agent-callable, even in `yolo`!).
+        // - Atomically OOB-confirmed in `standard` mode.
+        let g = self
+            .guardrails
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pending = self.prepare_control_with_confirmation_locked(
+            &g,
+            principal,
+            ActionClass::HighImpactHostControl,
+            "set_urgent_allowed",
+            &serde_json::json!({ "member_name": clean_name, "allowed": allowed }),
+            &if allowed {
+                format!("allow @{clean_name} to send --urgent Focus-breakthrough alerts")
+            } else {
+                format!("revoke --urgent alert permission from @{clean_name}")
+            },
+            confirmation_id,
+            now,
+        )?;
+        let outcome = self
+            .store
+            .execute_idempotent(
+                &principal.idempotency_key(),
+                op_id,
+                &digest,
+                now,
+                DEFAULT_IDEMPOTENCY_TTL_SECS,
+                |tx| {
+                    if let Some((ref cid, ref ak, ref sha)) = pending {
+                        Store::consume_confirmation_tx(tx, cid, ak, sha, now)?;
+                    }
+                    let (name, effective) =
+                        Store::set_member_urgent_allowed_tx(tx, clean_name, allowed)?;
+                    Ok(RpcResult::UrgentAllowedUpdated {
+                        member_name: name,
+                        urgent_allowed: effective,
+                    })
+                },
+            )
+            .map_err(store_to_rpc_err)?;
+        drop(g);
+        let executed = outcome.is_executed();
+        let result = outcome.into_inner();
+        if executed {
+            self.emit_event(
+                "member_urgent_acl_changed",
+                serde_json::json!({
+                    "member": clean_name,
+                    "urgent_allowed": allowed,
+                }),
+                now,
+            );
+        }
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn handle_set_quiet_hours(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        spec: Option<&str>,
+        clear: bool,
+        tz_offset_mins: Option<i32>,
+        confirmation_id: Option<&str>,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        if spec.is_none() && !clear {
+            if matches!(principal, Principal::Hook { .. }) {
+                return Err(RpcError::new(
+                    ErrorCode::Forbidden,
+                    "lifecycle hooks cannot inspect quiet hours",
+                ));
+            }
+            let ac = self.store.get_alert_config(now).map_err(store_to_rpc_err)?;
+            let tz_off = ac
+                .quiet_hours_tz_offset_mins
+                .unwrap_or_else(|| local_tz_offset_mins(now));
+            let active_now = ac
+                .quiet_hours_spec
+                .as_deref()
+                .and_then(|s| QuietHoursSpec::parse(s).ok())
+                .is_some_and(|qh| qh.is_active_at(now, tz_off));
+            return Ok(RpcResult::QuietHoursStatus {
+                spec: ac.quiet_hours_spec,
+                active_now,
+                tz_offset_mins: tz_off,
+            });
+        }
+
+        let canonical_spec = if clear {
+            None
+        } else if let Some(raw) = spec {
+            let parsed =
+                QuietHoursSpec::parse(raw).map_err(|e| RpcError::new(ErrorCode::BadRequest, e))?;
+            Some(parsed.to_string())
+        } else {
+            None
+        };
+
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        if let Some(oid) = op_id
+            && let Some((stored_digest, cached)) = self
+                .store
+                .lookup_idempotency_op::<RpcResult>(&principal.idempotency_key(), oid, now)
+                .map_err(store_to_rpc_err)?
+        {
+            if stored_digest != digest {
+                return Err(RpcError::new(
+                    ErrorCode::IdempotencyConflict,
+                    format!("idempotency conflict for op_id `{oid}`"),
+                ));
+            }
+            return Ok(cached);
+        }
+
+        let g = self
+            .guardrails
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pending = self.prepare_control_with_confirmation_locked(
+            &g,
+            principal,
+            ActionClass::YardControl,
+            "set_quiet_hours",
+            &serde_json::json!({
+                "spec": canonical_spec,
+                "clear": clear,
+                "tz_offset_mins": tz_offset_mins,
+            }),
+            &match canonical_spec.as_deref() {
+                Some(s) => format!("set quiet hours to `{s}`"),
+                None => "disable quiet hours".to_string(),
+            },
+            confirmation_id,
+            now,
+        )?;
+        let outcome = self
+            .store
+            .execute_idempotent(
+                &principal.idempotency_key(),
+                op_id,
+                &digest,
+                now,
+                DEFAULT_IDEMPOTENCY_TTL_SECS,
+                |tx| {
+                    if let Some((ref cid, ref ak, ref sha)) = pending {
+                        Store::consume_confirmation_tx(tx, cid, ak, sha, now)?;
+                    }
+                    let (stored_spec, stored_tz) =
+                        Store::set_quiet_hours_tx(tx, canonical_spec.as_deref(), tz_offset_mins)?;
+                    let tz_off = stored_tz.unwrap_or_else(|| local_tz_offset_mins(now));
+                    let active_now = stored_spec
+                        .as_deref()
+                        .and_then(|s| QuietHoursSpec::parse(s).ok())
+                        .is_some_and(|qh| qh.is_active_at(now, tz_off));
+                    Ok(RpcResult::QuietHoursStatus {
+                        spec: stored_spec,
+                        active_now,
+                        tz_offset_mins: tz_off,
+                    })
+                },
+            )
+            .map_err(store_to_rpc_err)?;
+        drop(g);
+        let executed = outcome.is_executed();
+        let result = outcome.into_inner();
+        if executed
+            && let RpcResult::QuietHoursStatus {
+                ref spec,
+                active_now,
+                ..
+            } = result
+        {
+            self.emit_event(
+                "quiet_hours_changed",
+                serde_json::json!({
+                    "actor": principal.idempotency_key(),
+                    "spec": spec,
+                    "active_now": active_now,
+                }),
+                now,
+            );
+        }
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_set_alert_config(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        urgent_sound: Option<&str>,
+        paired_audio_fallback: Option<bool>,
+        owed_reminder_secs: Option<u64>,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        if !principal.is_outside_operator() {
+            return Err(RpcError::new(
+                ErrorCode::NotOperatorTerminal,
+                "modifying alert/reminder settings requires a verified outside operator terminal",
+            ));
+        }
+        if let Some(raw_sound) = urgent_sound {
+            if raw_sound.trim().is_empty() {
+                return Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    "alerts.urgent_sound cannot be empty (use `default`, `none`, a system sound name, or an absolute file path)",
+                ));
+            }
+            let _ = AlertSoundPolicy::parse(raw_sound);
+        }
+        if let Some(secs) = owed_reminder_secs
+            && secs == 0
+        {
+            return Err(RpcError::new(
+                ErrorCode::BadRequest,
+                "owed_reminder_secs must be >= 1",
+            ));
+        }
+
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        let (eff, persisted, yolo_override, _) = self.guardrail_snapshot();
+        let idemp_outcome = self
+            .store
+            .execute_idempotent(
+                &principal.idempotency_key(),
+                op_id,
+                &digest,
+                now,
+                DEFAULT_IDEMPOTENCY_TTL_SECS,
+                |tx| {
+                    Store::set_alert_config_tx(
+                        tx,
+                        urgent_sound,
+                        paired_audio_fallback,
+                        owed_reminder_secs,
+                    )?;
+                    let retention_days: u32 = tx
+                        .query_row(
+                            "SELECT value FROM meta WHERE key = 'retention_days'",
+                            [],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(callyard_store::DEFAULT_RETENTION_DAYS);
+                    let ac = Store::get_alert_config_tx(tx, now)?;
+                    Ok(RpcResult::Config {
+                        guardrails_mode: eff,
+                        persisted_guardrails_mode: persisted,
+                        process_yolo_override: yolo_override,
+                        retention_days,
+                        alerts_urgent_sound: Some(ac.urgent_sound),
+                        alerts_paired_audio_fallback: Some(ac.paired_audio_fallback),
+                        alerts_muted: Some(ac.muted),
+                        quiet_hours: ac.quiet_hours_spec,
+                        owed_reminder_secs: Some(ac.owed_reminder_secs),
+                    })
+                },
+            )
+            .map_err(store_to_rpc_err)?;
+
+        if idemp_outcome.is_executed() {
+            self.emit_event(
+                "alert_config_changed",
+                serde_json::json!({
+                    "urgent_sound": urgent_sound,
+                    "paired_audio_fallback": paired_audio_fallback,
+                    "owed_reminder_secs": owed_reminder_secs,
+                }),
+                now,
+            );
+        }
+        Ok(idemp_outcome.into_inner())
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn handle_set_dnd(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        for_member: Option<&str>,
+        duration_secs: Option<u64>,
+        indefinite: bool,
+        off: bool,
+        confirmation_id: Option<&str>,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        if off && (indefinite || duration_secs.is_some()) {
+            return Err(RpcError::new(
+                ErrorCode::BadRequest,
+                "`dnd off` cannot be combined with a duration",
+            ));
+        }
+        let target_conv_id = self.resolve_target_member_conv(principal, for_member, "dnd")?;
+        let is_read = !off && !indefinite && duration_secs.is_none();
+        if is_read {
+            let st = self
+                .store
+                .get_member_dnd(&target_conv_id, true, now)
+                .map_err(store_to_rpc_err)?;
+            return Ok(RpcResult::DndStatus {
+                member_name: st.member_name,
+                active: st.active,
+                dnd_until: st.dnd_until,
+                held_count: st.held_count,
+                released_count: st.released_count,
+                expired_count: st.expired_count,
+                paused_preserved_count: st.paused_preserved_count,
+            });
+        }
+
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        if let Some(oid) = op_id
+            && let Some((stored_digest, cached)) = self
+                .store
+                .lookup_idempotency_op::<RpcResult>(&principal.idempotency_key(), oid, now)
+                .map_err(store_to_rpc_err)?
+        {
+            if stored_digest != digest {
+                return Err(RpcError::new(
+                    ErrorCode::IdempotencyConflict,
+                    format!("idempotency conflict for op_id `{oid}`"),
+                ));
+            }
+            return Ok(cached);
+        }
+
+        // Fast-reject unauthorized callers BEFORE acquiring the per-conversation barrier.
+        {
+            let g_pre = self
+                .guardrails
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let AuthDecision::Denied(err) = authorize_control_action(
+                g_pre.effective_mode(),
+                ActionClass::OwnSessionControl,
+                principal,
+                confirmation_id.is_some(),
+            ) {
+                return Err(err);
+            }
+        }
+
+        // Strict lock order `barrier -> guardrails -> store` (`ADR-0004`): serializing DND toggle
+        // with `DeliveryWorker` guarantees clearing `pause` while `dnd` is active (or toggling
+        // `dnd` mid-dispatch) NEVER transiently exposes a held delivery as claimable!
+        let dnd_permit = self.barrier.acquire(&target_conv_id);
+        let g = self
+            .guardrails
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pending = self.prepare_control_with_confirmation_locked(
+            &g,
+            principal,
+            ActionClass::OwnSessionControl,
+            "dnd",
+            &serde_json::json!({
+                "conversation_id": target_conv_id,
+                "off": off,
+                "indefinite": indefinite,
+                "duration_secs": duration_secs,
+            }),
+            &if off {
+                format!("disable DND for `{target_conv_id}`")
+            } else {
+                format!("enable DND for `{target_conv_id}`")
+            },
+            confirmation_id,
+            now,
+        )?;
+
+        let outcome = self
+            .store
+            .execute_idempotent(
+                &principal.idempotency_key(),
+                op_id,
+                &digest,
+                now,
+                DEFAULT_IDEMPOTENCY_TTL_SECS,
+                |tx| {
+                    if let Some((ref cid, ref ak, ref sha)) = pending {
+                        Store::consume_confirmation_tx(tx, cid, ak, sha, now)?;
+                    }
+                    let dnd = if off {
+                        Store::clear_member_dnd_tx(tx, &target_conv_id, true, now)?
+                    } else {
+                        Store::set_member_dnd_tx(tx, &target_conv_id, true, duration_secs, now)?
+                    };
+                    Ok(RpcResult::DndStatus {
+                        member_name: dnd.member_name,
+                        active: dnd.active,
+                        dnd_until: dnd.dnd_until,
+                        held_count: dnd.held_count,
+                        released_count: dnd.released_count,
+                        expired_count: dnd.expired_count,
+                        paused_preserved_count: dnd.paused_preserved_count,
+                    })
+                },
+            )
+            .map_err(store_to_rpc_err)?;
+
+        let executed = outcome.is_executed();
+        let result = outcome.into_inner();
+        drop(g);
+        drop(dnd_permit);
+        if executed
+            && let RpcResult::DndStatus {
+                ref member_name,
+                active,
+                dnd_until,
+                held_count,
+                released_count,
+                paused_preserved_count,
+                ..
+            } = result
+        {
+            self.emit_event(
+                "member_dnd_changed",
+                serde_json::json!({
+                    "actor": principal.idempotency_key(),
+                    "member": member_name,
+                    "conversation_id": target_conv_id,
+                    "active": active,
+                    "dnd_until": dnd_until,
+                    "held_count": held_count,
+                    "released_count": released_count,
+                    "paused_preserved_count": paused_preserved_count,
+                }),
+                now,
+            );
+        }
+        Ok(result)
+    }
+
+    fn handle_list_owed(
+        &self,
+        principal: &Principal,
+        include_all: bool,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        let scope = match principal {
+            Principal::Operator { .. } => OwedQueryScope::OperatorAll,
+            Principal::JoinedRoot {
+                conversation_id,
+                epoch,
+                ..
+            } => OwedQueryScope::MemberSelf {
+                conversation_id: conversation_id.clone(),
+                epoch: *epoch,
+            },
+            Principal::UnjoinedRoot { .. } => {
+                return Err(RpcError::new(
+                    ErrorCode::NotJoined,
+                    "unjoined session cannot inspect owed obligations (join the yard first)",
+                ));
+            }
+            Principal::Hook { .. } => {
+                return Err(RpcError::new(
+                    ErrorCode::Forbidden,
+                    "lifecycle hooks cannot inspect owed obligations",
+                ));
+            }
+        };
+        let page = self
+            .store
+            .list_owed_obligations_paged(&scope, include_all, now, MAX_OWED_RESPONSE_BYTES)
+            .map_err(store_to_rpc_err)?;
+        Ok(RpcResult::OwedList {
+            items: page.items,
+            total_count: page.total_count,
+            truncated: page.truncated,
+        })
+    }
+
+    fn handle_watch_snapshot(
+        &self,
+        principal: &Principal,
+        event_limit: usize,
+        alert_limit: usize,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        if !principal.is_outside_operator() {
+            return Err(RpcError::new(
+                ErrorCode::NotOperatorTerminal,
+                "`callyard watch` requires a verified outside operator terminal (`ADR-0004`)",
+            ));
+        }
+        let (_, _, yolo_override, _) = self.guardrail_snapshot();
+        // Capture all watch state, persisted guardrail mode, AND its `latest_seq` event cursor
+        // inside ONE pure read-only SQLite transaction so the guardrail badge and event sequence
+        // can NEVER disagree (`M4`, `Add-M3`, `Add-L1`).
+        let data = self
+            .store
+            .read_watch_snapshot_data(event_limit, alert_limit, now)
+            .map_err(store_to_rpc_err)?;
+        let persisted = data.persisted_guardrails_mode;
+        let eff = if yolo_override {
+            GuardrailMode::Yolo
+        } else {
+            persisted
+        };
+        let tz_off = data
+            .alert_config
+            .quiet_hours_tz_offset_mins
+            .unwrap_or_else(|| local_tz_offset_mins(now));
+        let quiet_hours_active = data
+            .alert_config
+            .quiet_hours_spec
+            .as_deref()
+            .and_then(|s| QuietHoursSpec::parse(s).ok())
+            .is_some_and(|qh| qh.is_active_at(now, tz_off));
+
+        Ok(RpcResult::WatchSnapshot(Box::new(WatchSnapshot {
+            machine_id: data.machine_id,
+            daemon_gen: self.daemon_gen,
+            guardrails_mode: eff,
+            persisted_guardrails_mode: persisted,
+            process_yolo_override: yolo_override,
+            paused: data.paused,
+            paused_reason: data.pause_reason,
+            alerts_muted: data.alert_config.muted,
+            alerts_muted_until: data.alert_config.muted_until,
+            quiet_hours: data.alert_config.quiet_hours_spec,
+            quiet_hours_active,
+            urgent_sound: data.alert_config.urgent_sound,
+            members: data.members,
+            total_members: data.total_members,
+            members_truncated: data.members_truncated,
+            open_owed: data.open_owed,
+            total_open_owed: data.total_open_owed,
+            open_owed_truncated: data.open_owed_truncated,
+            active_brb: data.active_brb,
+            recent_alerts: data.recent_alerts,
+            recent_events: data.recent_events,
+            latest_seq: data.latest_seq,
+        })))
+    }
+
+    fn handle_fire_owed_reminders(
+        &self,
+        principal: &Principal,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        if !principal.is_outside_operator() {
+            return Err(RpcError::new(
+                ErrorCode::NotOperatorTerminal,
+                "triggering owed reminders requires a verified outside operator terminal",
+            ));
+        }
+        let fired = self
+            .store
+            .fire_due_owed_reminders(now)
+            .map_err(store_to_rpc_err)?;
+        let mut msg_ids = Vec::with_capacity(fired.len());
+        for rem in &fired {
+            msg_ids.push(rem.reminder_msg_id.clone());
+            self.emit_event(
+                "owed_reminder_enqueued",
+                serde_json::json!({
+                    "parent_short_id": rem.parent_short_id,
+                    "reminder_short_id": rem.reminder_short_id,
+                    "recipient": rem.recipient_name,
+                }),
+                now,
+            );
+        }
+        Ok(RpcResult::OwedRemindersFired {
+            fired_count: fired.len(),
+            reminder_msg_ids: msg_ids,
+        })
+    }
+
     /// Asynchronously enriches `cmux2`/`rex`/`tmux` host instance, tab/window/pane IDs, and
     /// `os_window_meta_json` from an explicit allowlist of non-executable `host_env_hints`
     /// captured in `SessionStart` (`M1`; runs outside the 150 ms hook budget).
@@ -4443,6 +6204,7 @@ impl Broker {
         let store = Arc::clone(&self.store);
         let runner = Arc::clone(&self.host_runner);
         let clock = Arc::clone(&self.clock);
+        let surface_lock = Arc::clone(&self.surface_lock);
         let att_id = attachment_id.to_string();
         let cwd_owned = cwd.to_string();
         std::thread::spawn(move || {
@@ -4471,6 +6233,10 @@ impl Broker {
                 extra.insert("host_tty".to_string(), serde_json::json!(tty));
             }
             let ow = serde_json::to_value(&loc.os_window).unwrap_or_else(|_| serde_json::json!({}));
+            // Serialize surface enrichment against click-to-focus (`H7`).
+            let _surface_guard = surface_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _ = store.update_attachment_host_surface(
                 &att_id,
                 loc.host_kind.as_str(),

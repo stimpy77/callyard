@@ -246,6 +246,9 @@ pub enum StepOutcome {
     },
 }
 
+/// Callback reconciling macOS sleep/wake clock offsets before expiry/dispatch (`H4`).
+pub type SleepReconcilerFn = Arc<dyn Fn() -> Result<(), StoreError> + Send + Sync>;
+
 /// Crash-safe 1-envelope-per-submission delivery worker.
 pub struct DeliveryWorker {
     store: Arc<Store>,
@@ -253,10 +256,15 @@ pub struct DeliveryWorker {
     deliverer: Arc<dyn HarnessDeliverer>,
     hooks: Arc<dyn WorkerStepHooks>,
     clock: Arc<dyn Clock>,
+    has_custom_clock: bool,
     probe: Arc<dyn OperatorProbe>,
+    sleep_reconciler: Option<SleepReconcilerFn>,
     lane_filter: Option<DeliveryLane>,
     claim_owner: String,
     daemon_gen: i64,
+    /// Any `claimed` delivery whose immediate rollback hit a transient SQLite error is queued
+    /// here and retried at the start of every tick before new claims (`M2`).
+    pending_reverts: std::sync::Mutex<Vec<String>>,
 }
 
 impl DeliveryWorker {
@@ -273,11 +281,91 @@ impl DeliveryWorker {
             deliverer,
             hooks: Arc::new(NoopWorkerHooks),
             clock: Arc::new(SystemClock),
+            has_custom_clock: false,
             probe: Arc::new(OsOperatorProbe),
+            sleep_reconciler: None,
             lane_filter: None,
             claim_owner: claim_owner.into(),
             daemon_gen,
+            pending_reverts: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Reverts a `claimed` row back to `stored` with short bounded retries; if every retry still
+    /// fails transiently, tracks the delivery ID in `pending_reverts` so the next tick drains it
+    /// before claiming new work rather than stranding the recipient lane until restart (`M2`).
+    fn revert_claim_reliably(&self, delivery_id: &str, now: i64) {
+        const BACKOFFS_MS: [u64; 3] = [15, 45, 100];
+        for (idx, delay_ms) in BACKOFFS_MS.iter().enumerate() {
+            match self.store.revert_claim_to_stored(
+                delivery_id,
+                &self.claim_owner,
+                self.daemon_gen,
+                now,
+            ) {
+                Ok(()) => return,
+                Err(err) => {
+                    if idx + 1 < BACKOFFS_MS.len() {
+                        std::thread::sleep(std::time::Duration::from_millis(*delay_ms));
+                    } else {
+                        eprintln!(
+                            "callyard worker `{}` failed to revert claimed delivery `{delivery_id}` after retries (queued for retry): {err}",
+                            self.claim_owner
+                        );
+                        let mut guard = self
+                            .pending_reverts
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !guard.iter().any(|id| id == delivery_id) {
+                            guard.push(delivery_id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain_pending_reverts(&self, now: i64) -> Result<(), StoreError> {
+        let to_retry: Vec<String> = {
+            let mut guard = self
+                .pending_reverts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_empty() {
+                return Ok(());
+            }
+            std::mem::take(&mut *guard)
+        };
+        let mut remaining = Vec::new();
+        let mut first_err: Option<StoreError> = None;
+        for delivery_id in to_retry {
+            if let Err(err) = self.store.revert_claim_to_stored(
+                &delivery_id,
+                &self.claim_owner,
+                self.daemon_gen,
+                now,
+            ) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                remaining.push(delivery_id);
+            }
+        }
+        if !remaining.is_empty() {
+            let mut guard = self
+                .pending_reverts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for id in remaining {
+                if !guard.iter().any(|x| x == &id) {
+                    guard.push(id);
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 
     /// Installs deterministic lifecycle hooks for failure/race testing.
@@ -287,10 +375,18 @@ impl DeliveryWorker {
         self
     }
 
-    /// Injects a custom clock so post-handoff retry backoff timestamps track real or test time (`H3`).
+    /// Injects a custom clock so post-barrier and post-handoff timestamps track real or test time (`H2`, `H3`).
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
+        self.has_custom_clock = true;
+        self
+    }
+
+    /// Injects a serialized wake-reconciliation callback invoked before expiry/claim/commit (`H4`).
+    #[must_use]
+    pub fn with_sleep_reconciler(mut self, reconciler: SleepReconcilerFn) -> Self {
+        self.sleep_reconciler = Some(reconciler);
         self
     }
 
@@ -311,10 +407,29 @@ impl DeliveryWorker {
     /// Claims and processes at most ONE envelope (`1:1` per submission, no v1 batching).
     #[allow(clippy::too_many_lines)]
     pub fn step_once(&self, now: i64) -> Result<StepOutcome, StoreError> {
+        let claim_now = if self.has_custom_clock {
+            self.clock.now_secs().max(now)
+        } else {
+            now
+        };
+        // First drain any prior failed claim rollback before claiming new deliveries (`M2`).
+        self.drain_pending_reverts(claim_now)?;
+
+        // Reconcile any laptop sleep/wake jump BEFORE `claim_next_delivery` can expire
+        // deliveries; if reconciliation fails transiently, abort without expiring (`H4`)!
+        if let Some(ref reconcile) = self.sleep_reconciler {
+            reconcile()?;
+        }
+        let claim_now = if self.has_custom_clock {
+            self.clock.now_secs().max(now)
+        } else {
+            now
+        };
+
         let Some(claimed) = self.store.claim_next_delivery(
             &self.claim_owner,
             self.daemon_gen,
-            now,
+            claim_now,
             self.lane_filter,
         )?
         else {
@@ -343,16 +458,29 @@ impl DeliveryWorker {
             }
         };
 
+        // Reconcile sleep again after waiting on the barrier; on any pre-attempt error,
+        // ALWAYS revert `claimed -> stored` reliably so the recipient lane is never stranded (`H2`, `H4`, `M2`)!
+        if let Some(ref reconcile) = self.sleep_reconciler
+            && let Err(err) = reconcile()
+        {
+            self.revert_claim_reliably(&dispatch.delivery_id, claim_now);
+            drop(permit);
+            return Err(err);
+        }
+
+        // Compute fresh post-barrier timestamp for expiry, DND, and atomic stale-reminder
+        // checks inside `commit_attempting` (`H1`, `H2`)!
+        let commit_now = if self.has_custom_clock {
+            self.clock.now_secs().max(claim_now)
+        } else {
+            claim_now
+        };
+
         // Pre-attempting dead-PID check (`Medium 6`): if the registered root PID has already
         // exited (e.g., dead Codex session using CLI fallback), transition it offline and revert
         // `claimed -> stored` BEFORE spawning any subprocess or risking a permanent `unknown`!
         if claimed.root_pid > 0 && !self.probe.is_pid_alive(claimed.root_pid) {
-            let _ = self.store.revert_claim_to_stored(
-                &dispatch.delivery_id,
-                &self.claim_owner,
-                self.daemon_gen,
-                now,
-            );
+            self.revert_claim_reliably(&dispatch.delivery_id, commit_now);
             let _ = self.store.detach_dead_attachment(
                 &claimed.attachment_id,
                 RestartCause::SessionReplaced,
@@ -360,7 +488,7 @@ impl DeliveryWorker {
                     "root PID {} exited (detected by delivery worker)",
                     claimed.root_pid
                 ),
-                now,
+                commit_now,
             );
             drop(permit);
             return Ok(StepOutcome::FencedOutBeforeAttempting {
@@ -368,6 +496,8 @@ impl DeliveryWorker {
             });
         }
 
+        // `commit_attempting` performs expiry, atomic stale-owed-reminder guard (`H2`), live
+        // pause/DND revalidation (`H1`), and attachment-gen fencing inside ONE `BEGIN IMMEDIATE` tx!
         let commit_res = self.store.commit_attempting(
             &dispatch.delivery_id,
             &self.claim_owner,
@@ -375,19 +505,14 @@ impl DeliveryWorker {
             dispatch.expected_attachment_gen,
             &dispatch.attempt_id,
             &dispatch.rendered_envelope_sha256,
-            now,
+            commit_now,
         );
         let committed = match commit_res {
             Ok(c) => c,
             Err(err) => {
-                // Immediately revert `claimed -> stored` so a transient commit failure never
-                // strands the recipient's lane until daemon restart (`M2`).
-                let _ = self.store.revert_claim_to_stored(
-                    &dispatch.delivery_id,
-                    &self.claim_owner,
-                    self.daemon_gen,
-                    now,
-                );
+                // Reliably revert `claimed -> stored` (with retry queue fallback) so a transient
+                // commit failure never strands the recipient's lane until daemon restart (`M2`, `H2`).
+                self.revert_claim_reliably(&dispatch.delivery_id, commit_now);
                 drop(permit);
                 return Err(err);
             }

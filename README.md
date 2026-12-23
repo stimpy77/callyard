@@ -15,8 +15,8 @@ Callyard is a local, crash-safe, single-binary Rust message broker and CLI (`cal
 | `M1b` | 6-harness subagent/hook/unjoined-cost/compaction-guidance probes, `/clear` lineage, macOS Focus & signing (`$0/yr`), `pi`/`omp`/`opencode` idle smoke tests + `ADR-0009`..`0011` | `APPROVED` | `milestone/m1b` | [M1b-remaining-probes.md](docs/milestones/M1b-remaining-probes.md) |
 | `M2a` | Minimal core (`callyard-protocol` RPC, `callyard-store` SQLite WAL + 30-day retention sweep, `callyard-daemon` 3-socket UDS/HTTP-over-UDS broker, 16 fake-adapter crash/security tests, `confirm`, surgical `dev-install`, live sandboxed Claude↔Codex + real `kill -9` recovery) | `APPROVED` | `milestone/m2a` | [M2a-minimal-claude-codex.md](docs/milestones/M2a-minimal-claude-codex.md) |
 | `M2b` | Full core: `rename`/`describe`/`find`, multi-recipient fan-out & `@all`, rate/causal limits, atomic `join` events & unified short-ID tombstones, `/clear --reclaim`, `pause`/`resume` barrier + orthogonal holds, cursor-paginated `inbox`, safe `execve` event commands & operator `events --follow` stream, minimal Swift notifier (`CallyardNotifier.app`), ≥3-root + 1-subagent live qualification | `APPROVED` | `milestone/m2b` | [M2b-full-core-events-notifier.md](docs/milestones/M2b-full-core-events-notifier.md) |
-| `M3` | Terminal hosts (`cmux 2`, `rex`, `tmux`, `plain`), minimal reversible `launchd`, boot-ID/sleep-aware restart cause analyzer, `brb` planned restarts (at-most-once `--then`, type-5 priority lane, bounded `yolo`, 10m post-boot monitor), 20 `m3_brb_*` tests, live 4-host + real Mac reboot evidence | `AWAITING_REVIEW` | `milestone/m3` | [M3-hosts-and-restarts.md](docs/milestones/M3-hosts-and-restarts.md) |
-| `M4` | Full Swift notifier (configurable urgent sound, Focus Allowed Apps, stale-safe click-to-focus), `callyard watch` TUI, `dnd` overlap & `owed` tracker | `NOT_STARTED` | — | [M4-alerts-and-watch.md](docs/milestones/M4-alerts-and-watch.md) |
+| `M3` | Terminal hosts (`cmux 2`, `rex`, `tmux`, `plain`), minimal reversible `launchd`, boot-ID/sleep-aware restart cause analyzer, `brb` planned restarts (at-most-once `--then`, type-5 priority lane, bounded `yolo`, 10m post-boot monitor), 20 `m3_brb_*` tests, live 4-host + real Mac reboot evidence | `APPROVED` | `milestone/m3` | [M3-hosts-and-restarts.md](docs/milestones/M3-hosts-and-restarts.md) |
+| `M4` | Full Swift notifier (`CallyardNotifier.app` `v0.2.0`, configurable `alerts.urgent_sound`, Focus Allowed Apps + opt-in paired audio, stale-surface-safe click-to-focus), `callyard-notify` controls (mute/quiet-hours/coalescing/rate-cap/OOB urgent ACLs), per-member DND 4-way hold matrix, `request_obligations`/`owed` + single sleep-aware reminder, operator-gated `callyard watch` Ratatui TUI (`cmux 2` narrow Dock + plain wide) | `AWAITING_REVIEW` | `milestone/m4` | [M4-alerts-and-watch.md](docs/milestones/M4-alerts-and-watch.md) |
 | *Checkpoint* | *Post-`M4` Midpoint Design Review: evaluate [BRAINSTORM_SIDEBAR_APP.md](docs/BRAINSTORM_SIDEBAR_APP.md), any new ideas, and branded `README.md` rewrite* | `QUEUED` | — | [BRAINSTORM_SIDEBAR_APP.md](docs/BRAINSTORM_SIDEBAR_APP.md) |
 | `M5` | Production `agy`, `pi`, `omp`, and `OpenCode` adapters + 6-harness live qualification matrix | `NOT_STARTED` | — | [M5-agy-pi-omp-opencode.md](docs/milestones/M5-agy-pi-omp-opencode.md) |
 | `M6` | Full installer (`install`/`uninstall`), automatic self-check, `doctor`, `N-1` upgrades, `purge`, opt-in OTel | `NOT_STARTED` | — | [M6-packaging-doctor-otel.md](docs/milestones/M6-packaging-doctor-otel.md) |
@@ -35,7 +35,7 @@ Callyard is a local, crash-safe, single-binary Rust message broker and CLI (`cal
 | **omp** | `19.8.6` | Local UDS (`isolated-agent-dir`) | `pi.sendMessage(display:true, triggerTurn:true)` (`M1b-04`) | Empirically qualified (`M1b`); adapter in `M5` |
 | **OpenCode** | `2.6.3` | Local UDS + authenticated third-party server | `ctx.session.synthetic` (`delivery:"queue"`, native ID dedup, `M1b-04`) | Empirically qualified (`M1b`); adapter in `M5` |
 | **Terminal Hosts** | `cmux 2.0.0`, `rex 1.0.1`, `tmux 3.8a`, `plain` | Optional `TerminalHost` trait (`cmux classic` dropped per `ADR-0001`) | Locate/validate/focus/lifecycle + `cmux2` native notify (`rex`/`tmux` explicit fallback; zero `send-keys` peer mail) | Implemented & live-verified (`M3`) |
-| **macOS Alerts / Focus** | `macOS 27.3 (26C62)` | Ad-hoc signed `CallyardNotifier.app` outside `/tmp` (`$0/yr`, `ADR-0011`) | Focus **Allowed Apps** breakthrough + configurable `alerts.urgent_sound` + paired `NSSound` fallback | Minimal `CallyardNotifier.app` built & verified (`M2b`); full Focus/click-to-focus in `M4` |
+| **macOS Alerts / Focus** | `macOS 27.3 (26C62)` | Ad-hoc signed `CallyardNotifier.app` (`v0.2.0`) outside `/tmp` (`$0/yr`, `ADR-0011`) | Focus **Allowed Apps** breakthrough + configurable `alerts.urgent_sound` + opt-in paired `NSSound` fallback + stale-safe click-to-focus | Implemented & live-verified (`M4`) |
 
 ---
 
@@ -64,6 +64,6 @@ Single Cargo workspace (`edition = "2024"`) compiling into one binary (`callyard
 ### Running Verification Locally
 ```sh
 cargo test --workspace
-./scripts/verify-milestone.sh m3
+./scripts/verify-milestone.sh m4
 /bin/bash ./scripts/test-verifier.sh
 ```

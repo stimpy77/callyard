@@ -6,10 +6,11 @@ mod install;
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
-use std::process::{Command as ProcessCommand, ExitCode};
+use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -19,12 +20,14 @@ use callyard_daemon::{
     extract_plist_env_var, install_launch_agent, launch_agent_status, now_epoch_secs,
     plist_path_for, served_protocol_version, uninstall_launch_agent, validate_launchd_label,
 };
+use callyard_notify::parse_human_duration_secs;
 use callyard_protocol::{
     BrbRunStatus, BrbRunView, CONTINUATION_PREFIX, CallerClaim, ErrorCode, EventCmdPolicy,
     EventStreamPacket, GuardrailMode, MessageType, RpcMethod, RpcResult, indent_continuation_lines,
     list_doc_topics, parse_short_id, render_doc, sanitize_inline_text, sha256_hex,
 };
 use callyard_store::Store;
+use callyard_watch::{WatchState, render_watch_plain, run_watch_tui};
 use clap::{Parser, Subcommand};
 use uuid::Uuid;
 
@@ -71,9 +74,16 @@ pub(crate) struct Cli {
 enum ConfigCommand {
     /// List current broker configuration values.
     List,
-    /// Read a single configuration key (`guardrails` or `retention-days`).
+    /// Read a single configuration key (`guardrails`, `retention-days`, `alerts.urgent-sound`,
+    /// `alerts.paired-audio-fallback`, or `owed.reminder-secs`).
     Get {
-        #[arg(value_parser = ["guardrails", "retention-days"])]
+        #[arg(value_parser = [
+            "guardrails",
+            "retention-days",
+            "alerts.urgent-sound",
+            "alerts.paired-audio-fallback",
+            "owed.reminder-secs"
+        ])]
         key: String,
     },
     /// Update a configuration setting (operator-gated).
@@ -100,6 +110,21 @@ enum ConfigSetting {
         /// Confirmed out-of-band confirmation ID (from `callyard confirm <id>`).
         #[arg(long = "confirmation-id")]
         confirmation_id: Option<String>,
+    },
+    /// Configure urgent alert sound (`default`, `none`, system sound name, or custom file path).
+    #[command(name = "alerts.urgent-sound")]
+    AlertsUrgentSound { sound: String },
+    /// Enable or disable opt-in paired audio fallback alongside urgent notifications (`ADR-0011`).
+    #[command(name = "alerts.paired-audio-fallback")]
+    AlertsPairedAudioFallback {
+        #[arg(action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    /// Configure awake delay (in seconds) before firing a single Type-2 owed reminder (default: 1800).
+    #[command(name = "owed.reminder-secs")]
+    OwedReminderSecs {
+        #[arg(value_parser = clap::value_parser!(u64).range(1..=604_800))]
+        secs: u64,
     },
 }
 
@@ -374,28 +399,90 @@ mutually exclusive with `callyard brb --cancel`."
         #[command(subcommand)]
         action: LaunchdAction,
     },
-    /// Send a human notification (not an agent message) (Milestone M4).
+    /// Send a human notification (not an agent message) or manage `--urgent` member ACLs (Milestone M4).
     Alert {
         #[arg(long)]
         urgent: bool,
-        #[arg(required = true)]
+        /// Operator-only: allow a member to send `--urgent` alerts (OOB-confirmed in `standard` mode).
+        #[arg(long = "allow-urgent", conflicts_with = "deny_urgent")]
+        allow_urgent: Option<String>,
+        /// Operator-only: revoke a member's `--urgent` alert permission.
+        #[arg(long = "deny-urgent", conflicts_with = "allow_urgent")]
+        deny_urgent: Option<String>,
+        /// Confirmed out-of-band confirmation ID (required for urgent ACL changes in `standard` mode).
+        #[arg(long = "confirmation-id")]
+        confirmation_id: Option<String>,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+        #[arg(required_unless_present_any = ["allow_urgent", "deny_urgent"])]
         message: Vec<String>,
     },
-    /// Mute or unmute alerts (Milestone M4).
-    Mute { state: Option<String> },
-    /// Set or clear per-member Do Not Disturb (Milestone M4).
+    /// Stale-surface-safely focus the session that raised an alert (used by `CallyardNotifier` click callback, Milestone M4).
+    #[command(name = "focus-alert")]
+    FocusAlert {
+        alert_id: String,
+        /// Override runtime directory containing `broker.sock`.
+        #[arg(long = "runtime-dir")]
+        runtime_dir: Option<PathBuf>,
+        /// Copy the safe resume command to the macOS clipboard when the session is offline or surface was reused.
+        #[arg(long = "copy-resume-on-stale")]
+        copy_resume_on_stale: bool,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mute or unmute alerts (`on`, `off`, or duration like `30m`) (Milestone M4).
+    Mute {
+        state: Option<String>,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set, clear, or inspect per-member Do Not Disturb (`on`, `off`, or duration like `30m`) (Milestone M4).
     Dnd {
         #[arg(long = "for")]
         for_member: Option<String>,
         duration: Option<String>,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
     },
-    /// Configure operator quiet hours (Milestone M4).
+    /// Configure or inspect operator quiet hours (`HH:MM-HH:MM` or `off`) (Milestone M4).
     #[command(name = "quiet-hours")]
-    QuietHours { spec: Option<String> },
-    /// List open Type-2 requests awaiting replies (Milestone M4).
-    Owed,
+    QuietHours {
+        spec: Option<String>,
+        /// Optional explicit UTC offset in minutes (for deterministic tests or overrides).
+        #[arg(long = "tz-offset-mins", allow_hyphen_values = true)]
+        tz_offset_mins: Option<i32>,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List open Type-2 requests awaiting replies (per-principal ACL scoped) (Milestone M4).
+    Owed {
+        /// Include historical replied and closed-unreplied Type-2 obligations.
+        #[arg(long)]
+        all: bool,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Open the live terminal watch panel (operator-only) (Milestone M4).
-    Watch,
+    Watch {
+        /// Render one static snapshot frame and exit (useful for non-TTY or `cmux 2` Dock checks).
+        #[arg(long)]
+        once: bool,
+        /// Override column width for `--once` rendering (defaults to terminal width).
+        #[arg(long)]
+        width: Option<u16>,
+        /// Override row height for `--once` rendering (defaults to terminal height).
+        #[arg(long)]
+        height: Option<u16>,
+        /// Output raw operator `WatchSnapshot` JSON and exit.
+        #[arg(long)]
+        json: bool,
+    },
     /// Install binary, `cyrd` symlink, `launchd` service, and harness hooks (Milestone M6).
     Install,
     /// Cleanly uninstall Callyard, `cyrd` symlink, service, and hooks (Milestone M6).
@@ -507,12 +594,6 @@ pub(crate) enum LaunchdAction {
 
 fn deferred_milestone_for(cmd: &Command) -> Option<&'static str> {
     match cmd {
-        Command::Alert { .. }
-        | Command::Mute { .. }
-        | Command::Dnd { .. }
-        | Command::QuietHours { .. }
-        | Command::Owed
-        | Command::Watch => Some("M4"),
         Command::Install | Command::Uninstall | Command::Doctor | Command::Purge => Some("M6"),
         _ => None,
     }
@@ -567,6 +648,11 @@ pub(crate) fn format_rpc_result(res: &RpcResult) -> String {
             persisted_guardrails_mode,
             process_yolo_override,
             retention_days,
+            alerts_urgent_sound,
+            alerts_paired_audio_fallback,
+            alerts_muted,
+            quiet_hours,
+            owed_reminder_secs,
         } => {
             let mut line = format!("guardrails = {guardrails_mode}");
             if *process_yolo_override {
@@ -579,7 +665,23 @@ pub(crate) fn format_rpc_result(res: &RpcResult) -> String {
                 line.push(' ');
                 line.push_str(badge);
             }
-            format!("{line}\nretention-days = {retention_days}")
+            let mut out = format!("{line}\nretention-days = {retention_days}");
+            if let Some(sound) = alerts_urgent_sound {
+                let _ = write!(out, "\nalerts.urgent-sound = {sound}");
+            }
+            if let Some(fb) = alerts_paired_audio_fallback {
+                let _ = write!(out, "\nalerts.paired-audio-fallback = {fb}");
+            }
+            if let Some(m) = alerts_muted {
+                let _ = write!(out, "\nalerts.muted = {m}");
+            }
+            if let Some(qh) = quiet_hours {
+                let _ = write!(out, "\nquiet-hours = {qh}");
+            }
+            if let Some(secs) = owed_reminder_secs {
+                let _ = write!(out, "\nowed.reminder-secs = {secs}");
+            }
+            out
         }
         RpcResult::Joined {
             name,
@@ -951,6 +1053,162 @@ pub(crate) fn format_rpc_result(res: &RpcResult) -> String {
             "restarts probed (boot_id={boot_id}, cause={}, welcome_back={welcome_back_sent}, unplanned={unplanned_notices_sent}, summaries={operator_summaries_sent})",
             restart_cause.map_or("none", |c| c.as_str())
         ),
+        RpcResult::AlertDispatched {
+            alert_id,
+            urgency,
+            route_taken,
+            delivered,
+            queued,
+            coalesced,
+            coalesced_count,
+            suppressed_reason,
+            quiet_hours_silenced,
+        } => {
+            if *coalesced {
+                format!(
+                    "alert {alert_id} ({urgency}) coalesced (count={coalesced_count}, route={route_taken})"
+                )
+            } else if let Some(reason) = suppressed_reason {
+                format!("alert {alert_id} ({urgency}) suppressed ({reason})")
+            } else {
+                let qh = if *quiet_hours_silenced {
+                    " [quiet-hours silenced]"
+                } else {
+                    ""
+                };
+                if *queued {
+                    format!("alert {alert_id} ({urgency}) queued=true route={route_taken}{qh}")
+                } else {
+                    format!(
+                        "alert {alert_id} ({urgency}) delivered={delivered} route={route_taken}{qh}"
+                    )
+                }
+            }
+        }
+        RpcResult::AlertFocused {
+            alert_id,
+            member_name,
+            host_kind,
+            outcome,
+            detail,
+            resume_cmd,
+        } => {
+            let mut out = format!(
+                "focus-alert {alert_id} (@{member_name}, {host_kind}, {outcome}): {detail}"
+            );
+            if let Some(cmd) = resume_cmd {
+                let _ = write!(out, "\n  resume: {cmd}");
+            }
+            out
+        }
+        RpcResult::MuteStatus { muted, muted_until } => {
+            if *muted {
+                if let Some(until) = muted_until {
+                    format!("alerts muted (until epoch {until})")
+                } else {
+                    "alerts muted".to_string()
+                }
+            } else {
+                "alerts unmuted".to_string()
+            }
+        }
+        RpcResult::UrgentAllowedUpdated {
+            member_name,
+            urgent_allowed,
+        } => format!("@{member_name}: urgent_allowed={urgent_allowed}"),
+        RpcResult::QuietHoursStatus {
+            spec,
+            active_now,
+            tz_offset_mins,
+        } => match spec {
+            Some(s) => format!(
+                "quiet-hours = {s} (active_now={active_now}, tz_offset_mins={tz_offset_mins})"
+            ),
+            None => format!("quiet-hours = off (tz_offset_mins={tz_offset_mins})"),
+        },
+        RpcResult::DndStatus {
+            member_name,
+            active,
+            dnd_until,
+            held_count,
+            released_count,
+            expired_count,
+            paused_preserved_count,
+        } => {
+            if *active {
+                let until_str =
+                    dnd_until.map_or_else(|| "indefinite".to_string(), |u| format!("until {u}"));
+                format!("@{member_name}: dnd ON ({until_str}; held={held_count})")
+            } else {
+                format!(
+                    "@{member_name}: dnd OFF (released={released_count}, expired={expired_count}, paused_preserved={paused_preserved_count})"
+                )
+            }
+        }
+        RpcResult::OwedList {
+            items,
+            total_count,
+            truncated,
+        } => {
+            if items.is_empty() {
+                "No open Type-2 requests owed.".to_string()
+            } else {
+                let mut lines: Vec<String> = items
+                    .iter()
+                    .map(|o| {
+                        let extra = match o.state {
+                            callyard_protocol::OwedObligationState::Open => {
+                                let rem = if o.reminder_sent_at.is_some() {
+                                    " [reminded]"
+                                } else {
+                                    ""
+                                };
+                                format!("open ({:?}){rem}", o.delivery_status)
+                            }
+                            callyard_protocol::OwedObligationState::Replied => {
+                                format!("replied (#{})", o.reply_short_id.as_deref().unwrap_or("?"))
+                            }
+                            callyard_protocol::OwedObligationState::ClosedUnreplied => {
+                                format!(
+                                    "closed_unreplied ({})",
+                                    o.closed_reason.as_deref().unwrap_or("closed")
+                                )
+                            }
+                        };
+                        format!(
+                            "#{} @{} -> @{} [{}]: {}",
+                            o.short_id, o.sender_name, o.recipient_name, extra, o.body_preview
+                        )
+                    })
+                    .collect();
+                if *truncated && *total_count > items.len() {
+                    lines.push(format!(
+                        "... ({} more obligations omitted to stay within wire frame budget)",
+                        total_count - items.len()
+                    ));
+                }
+                lines.join("\n")
+            }
+        }
+        RpcResult::OwedRemindersFired {
+            fired_count,
+            reminder_msg_ids,
+        } => format!(
+            "owed reminders fired: {fired_count} ({})",
+            reminder_msg_ids.join(", ")
+        ),
+        RpcResult::AttachmentStateUpdated {
+            conversation_id,
+            attachment_id,
+            state,
+            armed_owed_reminders,
+        } => format!(
+            "attachment {attachment_id} ({conversation_id}) state={state} armed_owed_reminders={armed_owed_reminders}"
+        ),
+        RpcResult::WatchSnapshot(snap) => {
+            let st = WatchState::from_snapshot((**snap).clone());
+            render_watch_plain(&st, 80, 24)
+        }
         other => serde_json::to_string_pretty(other).unwrap_or_else(|_| "ok".to_string()),
     }
 }
@@ -1036,6 +1294,30 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
                             confirmation_id: confirmation_id.clone(),
                         },
                     ),
+                    ConfigSetting::AlertsUrgentSound { sound } => (
+                        true,
+                        RpcMethod::SetAlertConfig {
+                            urgent_sound: Some(sound.clone()),
+                            paired_audio_fallback: None,
+                            owed_reminder_secs: None,
+                        },
+                    ),
+                    ConfigSetting::AlertsPairedAudioFallback { enabled } => (
+                        true,
+                        RpcMethod::SetAlertConfig {
+                            urgent_sound: None,
+                            paired_audio_fallback: Some(*enabled),
+                            owed_reminder_secs: None,
+                        },
+                    ),
+                    ConfigSetting::OwedReminderSecs { secs } => (
+                        true,
+                        RpcMethod::SetAlertConfig {
+                            urgent_sound: None,
+                            paired_audio_fallback: None,
+                            owed_reminder_secs: Some(*secs),
+                        },
+                    ),
                 },
             };
             let key_filter = match action {
@@ -1049,14 +1331,23 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
                         RpcResult::Config {
                             guardrails_mode,
                             retention_days,
+                            alerts_urgent_sound,
+                            alerts_paired_audio_fallback,
+                            owed_reminder_secs,
                             ..
                         },
                     ) = (key_filter, &res)
                     {
-                        let val = if k == "guardrails" {
-                            guardrails_mode.to_string()
-                        } else {
-                            retention_days.to_string()
+                        let val = match k {
+                            "guardrails" => guardrails_mode.to_string(),
+                            "alerts.urgent-sound" => alerts_urgent_sound
+                                .clone()
+                                .unwrap_or_else(|| "default".to_string()),
+                            "alerts.paired-audio-fallback" => {
+                                alerts_paired_audio_fallback.unwrap_or(false).to_string()
+                            }
+                            "owed.reminder-secs" => owed_reminder_secs.unwrap_or(1800).to_string(),
+                            _ => retention_days.to_string(),
                         };
                         let _ = writeln!(stdout, "{val}");
                     } else {
@@ -1380,7 +1671,415 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
             }
         }
         Command::Launchd { action } => run_launchd(action, stdout),
+        Command::Alert {
+            urgent,
+            allow_urgent,
+            deny_urgent,
+            confirmation_id,
+            json,
+            message,
+        } => {
+            let method = if let Some(member) = allow_urgent {
+                RpcMethod::SetUrgentAllowed {
+                    member_name: member.clone(),
+                    allowed: true,
+                    confirmation_id: confirmation_id.clone(),
+                }
+            } else if let Some(member) = deny_urgent {
+                RpcMethod::SetUrgentAllowed {
+                    member_name: member.clone(),
+                    allowed: false,
+                    confirmation_id: confirmation_id.clone(),
+                }
+            } else if !urgent
+                && message.len() == 2
+                && (message[0] == "allow-urgent" || message[0] == "deny-urgent")
+            {
+                RpcMethod::SetUrgentAllowed {
+                    member_name: message[1].clone(),
+                    allowed: message[0] == "allow-urgent",
+                    confirmation_id: confirmation_id.clone(),
+                }
+            } else {
+                RpcMethod::SendAlert {
+                    urgent: *urgent,
+                    message: message.join(" "),
+                }
+            };
+            execute_rpc_jsonable(true, method, *json, stdout)
+        }
+        Command::FocusAlert {
+            alert_id,
+            runtime_dir,
+            copy_resume_on_stale,
+            json,
+        } => {
+            let client = match runtime_dir {
+                Some(dir) => BrokerClient::new(dir.join(BROKER_SOCK_NAME)),
+                None => BrokerClient::from_env(),
+            };
+            match client.call(
+                false,
+                BrokerClient::caller_claim_from_env(),
+                RpcMethod::FocusAlert {
+                    alert_id: alert_id.clone(),
+                },
+            ) {
+                Ok(res) => {
+                    if *copy_resume_on_stale
+                        && let RpcResult::AlertFocused {
+                            ref outcome,
+                            resume_cmd: Some(ref cmd),
+                            ..
+                        } = res
+                        && outcome != "focused"
+                    {
+                        copy_text_to_clipboard_no_shell(cmd);
+                    }
+                    if *json {
+                        let _ = writeln!(
+                            stdout,
+                            "{}",
+                            serde_json::to_string_pretty(&res).unwrap_or_default()
+                        );
+                    } else {
+                        let _ = writeln!(stdout, "{}", format_rpc_result(&res));
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "{err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::Mute { state, json } => {
+            let (mutating, method) = match parse_mute_arg(state.as_deref()) {
+                Ok(m) => m,
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "callyard: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            execute_rpc_jsonable(mutating, method, *json, stdout)
+        }
+        Command::Dnd {
+            for_member,
+            duration,
+            json,
+        } => {
+            let (mutating, method) = match parse_dnd_args(for_member.clone(), duration.as_deref()) {
+                Ok(m) => m,
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "callyard: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            execute_rpc_jsonable(mutating, method, *json, stdout)
+        }
+        Command::QuietHours {
+            spec,
+            tz_offset_mins,
+            json,
+        } => {
+            let (mutating, method) = parse_quiet_hours_args(spec.as_deref(), *tz_offset_mins);
+            execute_rpc_jsonable(mutating, method, *json, stdout)
+        }
+        Command::Owed { all, json } => execute_rpc_jsonable(
+            false,
+            RpcMethod::ListOwed {
+                include_closed: *all,
+            },
+            *json,
+            stdout,
+        ),
+        Command::Watch {
+            once,
+            width,
+            height,
+            json,
+        } => run_watch_cmd(*once, *width, *height, *json, stdout),
         _ => ExitCode::from(2),
+    }
+}
+
+fn execute_rpc_jsonable(
+    mutating: bool,
+    method: RpcMethod,
+    as_json: bool,
+    stdout: &mut impl Write,
+) -> ExitCode {
+    let client = BrokerClient::from_env();
+    match client.call(mutating, BrokerClient::caller_claim_from_env(), method) {
+        Ok(res) => {
+            if as_json {
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string_pretty(&res).unwrap_or_default()
+                );
+            } else {
+                let _ = writeln!(stdout, "{}", format_rpc_result(&res));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn copy_text_to_clipboard_no_shell(text: &str) {
+    if let Ok(mut child) = ProcessCommand::new("/usr/bin/pbcopy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let _ = child.wait();
+    }
+}
+
+fn parse_mute_arg(state: Option<&str>) -> Result<(bool, RpcMethod), String> {
+    match state.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok((
+            false,
+            RpcMethod::SetMute {
+                muted: None,
+                duration_secs: None,
+            },
+        )),
+        Some(raw) if raw.eq_ignore_ascii_case("on") => Ok((
+            true,
+            RpcMethod::SetMute {
+                muted: Some(true),
+                duration_secs: None,
+            },
+        )),
+        Some(raw) if raw.eq_ignore_ascii_case("off") => Ok((
+            true,
+            RpcMethod::SetMute {
+                muted: Some(false),
+                duration_secs: None,
+            },
+        )),
+        Some(raw) => {
+            let secs = parse_human_duration_secs(raw)?;
+            Ok((
+                true,
+                RpcMethod::SetMute {
+                    muted: Some(true),
+                    duration_secs: Some(secs),
+                },
+            ))
+        }
+    }
+}
+
+fn parse_dnd_args(
+    for_member: Option<String>,
+    duration: Option<&str>,
+) -> Result<(bool, RpcMethod), String> {
+    match duration.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok((
+            false,
+            RpcMethod::SetDnd {
+                for_member,
+                duration_secs: None,
+                indefinite: false,
+                off: false,
+            },
+        )),
+        Some(raw) if raw.eq_ignore_ascii_case("off") => Ok((
+            true,
+            RpcMethod::SetDnd {
+                for_member,
+                duration_secs: None,
+                indefinite: false,
+                off: true,
+            },
+        )),
+        Some(raw) if raw.eq_ignore_ascii_case("on") => Ok((
+            true,
+            RpcMethod::SetDnd {
+                for_member,
+                duration_secs: None,
+                indefinite: true,
+                off: false,
+            },
+        )),
+        Some(raw) => {
+            let secs = parse_human_duration_secs(raw)?;
+            Ok((
+                true,
+                RpcMethod::SetDnd {
+                    for_member,
+                    duration_secs: Some(secs),
+                    indefinite: false,
+                    off: false,
+                },
+            ))
+        }
+    }
+}
+
+fn parse_quiet_hours_args(spec: Option<&str>, tz_offset_mins: Option<i32>) -> (bool, RpcMethod) {
+    match spec.map(str::trim).filter(|s| !s.is_empty()) {
+        None => (
+            false,
+            RpcMethod::SetQuietHours {
+                spec: None,
+                clear: false,
+                tz_offset_mins,
+            },
+        ),
+        Some(raw)
+            if raw.eq_ignore_ascii_case("off")
+                || raw.eq_ignore_ascii_case("none")
+                || raw.eq_ignore_ascii_case("clear") =>
+        {
+            (
+                true,
+                RpcMethod::SetQuietHours {
+                    spec: None,
+                    clear: true,
+                    tz_offset_mins,
+                },
+            )
+        }
+        Some(raw) => (
+            true,
+            RpcMethod::SetQuietHours {
+                spec: Some(raw.to_string()),
+                clear: false,
+                tz_offset_mins,
+            },
+        ),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_watch_cmd(
+    once: bool,
+    width: Option<u16>,
+    height: Option<u16>,
+    as_json: bool,
+    stdout: &mut impl Write,
+) -> ExitCode {
+    let client = BrokerClient::from_env();
+    let initial = match client.call(
+        false,
+        BrokerClient::caller_claim_from_env(),
+        RpcMethod::WatchSnapshot,
+    ) {
+        Ok(RpcResult::WatchSnapshot(snap)) => *snap,
+        Ok(other) => {
+            let _ = writeln!(
+                io::stderr(),
+                "unexpected response to WatchSnapshot: {other:?}"
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if as_json {
+        let _ = writeln!(
+            stdout,
+            "{}",
+            serde_json::to_string_pretty(&initial).unwrap_or_default()
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let interactive_tty = !once && io::stdout().is_terminal() && io::stdin().is_terminal();
+    if !interactive_tty {
+        let (det_w, det_h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let st = WatchState::from_snapshot(initial);
+        let rendered = render_watch_plain(&st, width.unwrap_or(det_w), height.unwrap_or(det_h));
+        let _ = writeln!(stdout, "{rendered}");
+        return ExitCode::SUCCESS;
+    }
+
+    let start_seq = initial.latest_seq;
+    // Bounded channel + local gap coalescing so a slow terminal can NEVER accumulate unbounded
+    // events in memory and always surfaces a visible `[EVENT GAP: ...]` warning (`M4`).
+    let (tx, rx) = mpsc::sync_channel(256);
+    thread::spawn(move || {
+        let stream_client = BrokerClient::from_env();
+        let mut pending_gap: Option<(usize, i64, i64)> = None;
+        let res =
+            stream_client.stream_events(BrokerClient::caller_claim_from_env(), start_seq, |pkt| {
+                if let Some((cnt, first, last)) = pending_gap {
+                    match tx.try_send(Ok(callyard_protocol::EventStreamPacket::Gap {
+                        dropped_count: cnt,
+                        first_missed_seq: first,
+                        last_missed_seq: last,
+                    })) {
+                        Ok(()) => pending_gap = None,
+                        Err(mpsc::TrySendError::Full(_)) => {}
+                        Err(mpsc::TrySendError::Disconnected(_)) => return false,
+                    }
+                }
+                match tx.try_send(Ok(pkt)) {
+                    Ok(()) | Err(mpsc::TrySendError::Full(Err(_))) => true,
+                    Err(mpsc::TrySendError::Full(Ok(dropped_pkt))) => {
+                        let (add_cnt, seq_lo, seq_hi) = match dropped_pkt {
+                            callyard_protocol::EventStreamPacket::Event(ev) => (1, ev.seq, ev.seq),
+                            callyard_protocol::EventStreamPacket::Gap {
+                                dropped_count,
+                                first_missed_seq,
+                                last_missed_seq,
+                            } => (dropped_count, first_missed_seq, last_missed_seq),
+                            callyard_protocol::EventStreamPacket::Keepalive { .. } => return true,
+                        };
+                        pending_gap = Some(match pending_gap {
+                            Some((c, f, l)) => {
+                                (c.saturating_add(add_cnt), f.min(seq_lo), l.max(seq_hi))
+                            }
+                            None => (add_cnt, seq_lo, seq_hi),
+                        });
+                        true
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => false,
+                }
+            });
+        if let Some((cnt, first, last)) = pending_gap {
+            let _ = tx.try_send(Ok(callyard_protocol::EventStreamPacket::Gap {
+                dropped_count: cnt,
+                first_missed_seq: first,
+                last_missed_seq: last,
+            }));
+        }
+        if let Err(err) = res {
+            let _ = tx.send(Err(err.to_string()));
+        }
+    });
+
+    match run_watch_tui(initial, &rx, || {
+        let refresh_client = BrokerClient::from_env();
+        match refresh_client.call(
+            false,
+            BrokerClient::caller_claim_from_env(),
+            RpcMethod::WatchSnapshot,
+        ) {
+            Ok(RpcResult::WatchSnapshot(s)) => Ok(*s),
+            Ok(_) => Err("unexpected refresh response".to_string()),
+            Err(err) => Err(err.to_string()),
+        }
+    }) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "callyard watch failed: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -2294,7 +2993,10 @@ fn preprocess_freeform_args(raw: Vec<OsString>) -> Vec<OsString> {
         "reply" => (&["--note"], &[]),
         "describe" => (&["--for", "--confirmation-id"], &[]),
         "pause" => (&["--confirmation-id"], &[]),
-        "alert" => (&[], &["--urgent"]),
+        "alert" => (
+            &["--allow-urgent", "--deny-urgent", "--confirmation-id"],
+            &["--urgent", "--json"],
+        ),
         _ => return raw,
     };
 
@@ -2634,6 +3336,59 @@ pub(crate) fn parse_agent_cli_to_rpc(argv: &[String]) -> Result<(bool, RpcMethod
                 },
             ))
         }
+        Command::Alert {
+            urgent,
+            allow_urgent,
+            deny_urgent,
+            confirmation_id,
+            json: _,
+            message,
+        } => {
+            if allow_urgent.is_some()
+                || deny_urgent.is_some()
+                || confirmation_id.is_some()
+                || message
+                    .first()
+                    .is_some_and(|w| w == "allow-urgent" || w == "deny-urgent")
+            {
+                return Err(
+                    "urgent alert allowlist management is strictly outside-operator-only and forbidden for agents"
+                        .to_string(),
+                );
+            }
+            Ok((
+                true,
+                RpcMethod::SendAlert {
+                    urgent,
+                    message: message.join(" "),
+                },
+            ))
+        }
+        Command::Mute { state, json: _ } => parse_mute_arg(state.as_deref()),
+        Command::Dnd {
+            for_member,
+            duration,
+            json: _,
+        } => {
+            if for_member.is_some() {
+                return Err(
+                    "flag `--for` is not allowed on agent `dnd` (agents may only manage their own DND)"
+                        .to_string(),
+                );
+            }
+            parse_dnd_args(None, duration.as_deref())
+        }
+        Command::QuietHours {
+            spec,
+            tz_offset_mins,
+            json: _,
+        } => Ok(parse_quiet_hours_args(spec.as_deref(), tz_offset_mins)),
+        Command::Owed { all, json: _ } => Ok((
+            false,
+            RpcMethod::ListOwed {
+                include_closed: all,
+            },
+        )),
         _ => Err(format!(
             "callyard subcommand `{}` cannot be invoked via agent hook relay",
             argv[0]
@@ -2795,7 +3550,9 @@ mod tests {
         let alert_urgent = parse_cli(["callyard", "alert", "- need you", "--urgent"])
             .expect("alert leading hyphen with trailing --urgent");
         match alert_urgent.command {
-            Some(Command::Alert { urgent, message }) => {
+            Some(Command::Alert {
+                urgent, message, ..
+            }) => {
                 assert!(urgent);
                 assert_eq!(message, vec!["- need you"]);
             }

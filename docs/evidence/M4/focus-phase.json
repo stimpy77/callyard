@@ -1,0 +1,69 @@
+{
+  "focus_manual": {
+    "confirmed_at": "2026-12-23T00:22:40Z",
+    "focus_off_delivered": true,
+    "focus_off_raw": {
+      "addError": "none",
+      "audio": {
+        "pairedAudioFallbackRequested": false,
+        "pairedFallbackClean": false,
+        "pairedFallbackStarted": false,
+        "requestedSound": "Glass.aiff",
+        "soundStrategy": "un_named"
+      },
+      "authorizationStatus": "authorized",
+      "mode": "notify",
+      "requestedId": "m4-focus-focus-off-1797984899",
+      "requestedLevel": "timeSensitive",
+      "requestedSound": "Glass.aiff"
+    },
+    "focus_on_allowed_delivered": true,
+    "focus_on_allowed_raw": {
+      "addError": "none",
+      "audio": {
+        "pairedAudioFallbackRequested": false,
+        "pairedFallbackClean": false,
+        "pairedFallbackStarted": false,
+        "requestedSound": "Glass.aiff",
+        "soundStrategy": "un_named"
+      },
+      "authorizationStatus": "authorized",
+      "mode": "notify",
+      "requestedId": "m4-focus-focus-on-allowed-1797985155",
+      "requestedLevel": "timeSensitive",
+      "requestedSound": "Glass.aiff"
+    },
+    "focus_on_denied_banner_suppressed": true,
+    "focus_on_denied_paired_audio_verified": true,
+    "focus_on_denied_policy_verified": true,
+    "focus_on_denied_raw": {
+      "addError": "none",
+      "audio": {
+        "pairedAudioFallbackRequested": true,
+        "pairedFallbackClean": true,
+        "pairedFallbackStarted": true,
+        "requestedSound": "Glass.aiff",
+        "soundStrategy": "un_named"
+      },
+      "authorizationStatus": "authorized",
+      "mode": "notify",
+      "requestedId": "m4-focus-focus-on-denied-1797985233",
+      "requestedLevel": "timeSensitive",
+      "requestedSound": "Glass.aiff"
+    }
+  },
+  "provenance": {
+    "callyard_bin_sha256": "167d9d349b4aff0fe22222e51b9c60acbfa4d897832754d659a40ca8ee6d1709",
+    "notifier_bin_sha256": "5d55b3dabcfdde23e8573f4e348e2f9855f45c9a4de2d54f68aa31df82d2aca7",
+    "probe_script_sha256": "814f8bed48d4e579e3aa33ee870230e9400d9b280d0728f64e971089dd0ff46e",
+    "recorded_at": "2026-12-23T00:14:48Z"
+  },
+  "versions": {
+    "callyard": "callyard 0.1.0-dev",
+    "claude": "2.1.356 (Claude Code)",
+    "cmux": "cmux 2.0.0 (edc33293b4f8fae5f737580335ed9d7dc7d54364; ghostty 75b1fa096ece582a98cc4e8b2dbc32beb3d8281b)",
+    "codex": "codex-cli 0.179.0",
+    "swift_notifier": "0.2.0",
+    "tmux": "tmux 3.8a"
+  }
+}

@@ -661,6 +661,83 @@ pub enum RpcMethod {
     },
     /// Runs a host lifecycle probe / restart-cause sweep (testing & watchdog trigger).
     ProbeRestarts,
+    /// Sends a human notification (`callyard alert [--urgent] "<message>"`, `M4-02`).
+    /// Never creates agent mail; bypasses `pause` and `dnd`.
+    SendAlert {
+        #[serde(default)]
+        urgent: bool,
+        message: String,
+    },
+    /// Stale-surface-safely focuses the session that raised `alert_id`, or returns its safe
+    /// resume command if the session is offline/gone or the surface was reused (`M4-02`).
+    FocusAlert {
+        alert_id: String,
+    },
+    /// Gets or updates global alert mute state (`callyard mute [on|off|<duration>]`, `M4-02`).
+    SetMute {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        muted: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_secs: Option<u64>,
+    },
+    /// Operator-only high-impact control granting or revoking a member's `--urgent` alert
+    /// allowlist bit (requires OOB confirmation in `standard` mode; never agent-callable, `ADR-0004`).
+    SetUrgentAllowed {
+        member_name: String,
+        allowed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_id: Option<String>,
+    },
+    /// Gets or configures operator human quiet hours (`HH:MM-HH:MM` or `off`, `M4-02`).
+    SetQuietHours {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spec: Option<String>,
+        #[serde(default)]
+        clear: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tz_offset_mins: Option<i32>,
+    },
+    /// Operator-only alert & reminder configuration (`alerts.urgent_sound`, paired audio fallback,
+    /// `owed_reminder_secs`, `ADR-0011`, `M4-02`/`M4-04`).
+    SetAlertConfig {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        urgent_sound: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paired_audio_fallback: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owed_reminder_secs: Option<u64>,
+    },
+    /// Sets, clears, or inspects per-member Do Not Disturb (`HoldFlags::dnd`, `M4-03`).
+    SetDnd {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        for_member: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_secs: Option<u64>,
+        #[serde(default)]
+        indefinite: bool,
+        #[serde(default)]
+        off: bool,
+    },
+    /// Lists Type-2 request obligations (`callyard owed`, per-principal ACL scoped, `M4-04`).
+    ListOwed {
+        #[serde(default)]
+        include_closed: bool,
+    },
+    /// Operator-only live watch initial snapshot (`callyard watch`, denied to peers/subagents, `M4-05`).
+    WatchSnapshot,
+    /// Deterministic trigger to fire any due sleep-aware Type-2 owed reminders (`M4-04`).
+    FireOwedReminders,
+    /// Reports an authenticated harness attachment execution state (`working`, `idle`,
+    /// `waiting_approval`) from an outside-sandbox lifecycle hook (`H3`, `M4-04`).
+    ReportAttachmentState {
+        harness: String,
+        native_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachment_id: Option<String>,
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+    },
 }
 
 /// Failure/timeout policy for operator-configured `execve` event commands (`M2b-05`).
@@ -760,6 +837,10 @@ pub struct MemberSummary {
     pub joined_at: i64,
     #[serde(default)]
     pub last_seen_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dnd_until: Option<i64>,
+    #[serde(default)]
+    pub urgent_allowed: bool,
 }
 
 /// Per-recipient delivery status shown to the message sender or operator in `callyard show <id>`.
@@ -837,6 +918,16 @@ pub enum RpcResult {
         persisted_guardrails_mode: GuardrailMode,
         process_yolo_override: bool,
         retention_days: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alerts_urgent_sound: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alerts_paired_audio_fallback: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alerts_muted: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiet_hours: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owed_reminder_secs: Option<u64>,
     },
     RegisteredSession {
         conversation_id: String,
@@ -1049,6 +1140,173 @@ pub enum RpcResult {
         unplanned_notices_sent: usize,
         operator_summaries_sent: usize,
     },
+    AlertDispatched {
+        alert_id: String,
+        urgency: String,
+        route_taken: String,
+        delivered: bool,
+        #[serde(default)]
+        queued: bool,
+        coalesced: bool,
+        coalesced_count: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suppressed_reason: Option<String>,
+        #[serde(default)]
+        quiet_hours_silenced: bool,
+    },
+    AlertFocused {
+        alert_id: String,
+        member_name: String,
+        host_kind: String,
+        outcome: String,
+        detail: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_cmd: Option<String>,
+    },
+    MuteStatus {
+        muted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        muted_until: Option<i64>,
+    },
+    UrgentAllowedUpdated {
+        member_name: String,
+        urgent_allowed: bool,
+    },
+    QuietHoursStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spec: Option<String>,
+        active_now: bool,
+        tz_offset_mins: i32,
+    },
+    DndStatus {
+        member_name: String,
+        active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dnd_until: Option<i64>,
+        held_count: usize,
+        released_count: usize,
+        expired_count: usize,
+        paused_preserved_count: usize,
+    },
+    OwedList {
+        items: Vec<OwedObligationView>,
+        #[serde(default)]
+        total_count: usize,
+        #[serde(default)]
+        truncated: bool,
+    },
+    WatchSnapshot(Box<WatchSnapshot>),
+    OwedRemindersFired {
+        fired_count: usize,
+        reminder_msg_ids: Vec<String>,
+    },
+    AttachmentStateUpdated {
+        conversation_id: String,
+        attachment_id: String,
+        state: String,
+        armed_owed_reminders: usize,
+    },
+}
+
+/// Lifecycle state of a Type-2 request obligation (`request_obligations`, `M4-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwedObligationState {
+    Open,
+    Replied,
+    ClosedUnreplied,
+}
+
+impl OwedObligationState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Replied => "replied",
+            Self::ClosedUnreplied => "closed_unreplied",
+        }
+    }
+}
+
+/// View of a tracked Type-2 request obligation (`callyard owed`, `M4-04`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwedObligationView {
+    pub msg_id: String,
+    pub short_id: String,
+    pub sender_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_conv_id: Option<String>,
+    pub recipient_name: String,
+    pub recipient_conv_id: String,
+    pub recipient_epoch: i64,
+    pub state: OwedObligationState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_short_id: Option<String>,
+    pub body_preview: String,
+    pub delivery_status: DeliveryStatus,
+    pub holds: HoldFlags,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminder_due_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminder_sent_at: Option<i64>,
+    pub created_at: i64,
+}
+
+/// View of a recorded human alert notification (`M4-02` / `M4-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertRecordView {
+    pub alert_id: String,
+    pub sender_name: String,
+    pub urgency: String,
+    pub message: String,
+    pub route_taken: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressed_reason: Option<String>,
+    pub coalesced_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_resume_cmd: Option<String>,
+    pub created_at: i64,
+}
+
+/// Full operator-only snapshot backing `callyard watch` (`M4-05`).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchSnapshot {
+    pub machine_id: String,
+    pub daemon_gen: i64,
+    pub guardrails_mode: GuardrailMode,
+    pub persisted_guardrails_mode: GuardrailMode,
+    pub process_yolo_override: bool,
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<String>,
+    pub alerts_muted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alerts_muted_until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_hours: Option<String>,
+    pub quiet_hours_active: bool,
+    pub urgent_sound: String,
+    pub members: Vec<MemberSummary>,
+    #[serde(default)]
+    pub total_members: usize,
+    #[serde(default)]
+    pub members_truncated: bool,
+    pub open_owed: Vec<OwedObligationView>,
+    #[serde(default)]
+    pub total_open_owed: usize,
+    #[serde(default)]
+    pub open_owed_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_brb: Option<BrbRunView>,
+    pub recent_alerts: Vec<AlertRecordView>,
+    pub recent_events: Vec<EventLogEntry>,
+    pub latest_seq: i64,
 }
 
 /// Per-member status inside a `brb` run (`M3-03`).

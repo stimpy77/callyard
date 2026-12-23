@@ -158,9 +158,23 @@ struct RecordingNotifier {
 }
 
 impl NotifierBackend for RecordingNotifier {
-    fn send_alert(&self, alert: &BasicAlert) -> Result<(), callyard_notify::NotifyError> {
+    fn send_alert(&self, alert: &BasicAlert) -> callyard_notify::NotifyDispatchOutcome {
         self.alerts.lock().expect("alerts").push(alert.clone());
-        Ok(())
+        callyard_notify::NotifyDispatchOutcome::Submitted {
+            route: "test:recording".to_string(),
+            detail: None,
+        }
+    }
+
+    fn send_os_normal_fallback(
+        &self,
+        alert: &BasicAlert,
+    ) -> callyard_notify::NotifyDispatchOutcome {
+        self.alerts.lock().expect("alerts").push(alert.clone());
+        callyard_notify::NotifyDispatchOutcome::Submitted {
+            route: "os_fallback:test".to_string(),
+            detail: None,
+        }
     }
 
     fn prompt_confirmation(&self, _notice: &ConfirmationNotice) -> ConfirmationOutcome {
@@ -3184,10 +3198,25 @@ struct SlowNotifier {
 }
 
 impl NotifierBackend for SlowNotifier {
-    fn send_alert(&self, _alert: &BasicAlert) -> Result<(), callyard_notify::NotifyError> {
+    fn send_alert(&self, _alert: &BasicAlert) -> callyard_notify::NotifyDispatchOutcome {
         thread::sleep(self.delay);
         self.called.store(true, Ordering::SeqCst);
-        Ok(())
+        callyard_notify::NotifyDispatchOutcome::Submitted {
+            route: "test:slow".to_string(),
+            detail: None,
+        }
+    }
+
+    fn send_os_normal_fallback(
+        &self,
+        _alert: &BasicAlert,
+    ) -> callyard_notify::NotifyDispatchOutcome {
+        thread::sleep(self.delay);
+        self.called.store(true, Ordering::SeqCst);
+        callyard_notify::NotifyDispatchOutcome::Submitted {
+            route: "os_fallback:slow".to_string(),
+            detail: None,
+        }
     }
 
     fn prompt_confirmation(&self, _notice: &ConfirmationNotice) -> ConfirmationOutcome {
@@ -8845,15 +8874,27 @@ fn m3_brb_round9_audit_regressions_lock_retry_whatever_session_end_and_clamp() {
         thread::sleep(Duration::from_millis(150));
         drop(stdin_a);
     });
-    let engine_b2 = RestartEngine::new(clock.now_secs(), clock.awake_secs())
-        .with_host_runner(mock_all_alive_runner());
-    let start_b2 = engine_b2.on_daemon_start_fast(&broker);
+    // Call `store.record_boot_transition` DIRECTLY while the 150ms cross-process write lock is
+    // held so `set_meta` cannot absorb the lock wait (`R10-#2`)!
+    let t_lock_start = Instant::now();
+    let (rebooted_a, _) = store
+        .record_boot_transition(
+            &clock.boot_id(),
+            clock.boot_epoch_secs(),
+            clock.awake_secs(),
+            clock.now_secs(),
+        )
+        .expect("`BEGIN IMMEDIATE` MUST wait for transient write lock (`R9-#1`, `R10-#2`)");
+    let lock_elapsed = t_lock_start.elapsed();
     release_thread.join().expect("release thread");
     let _ = holder_a.wait();
-    assert_eq!(
-        start_b2.restart_cause,
-        Some(RestartCause::MachineReboot),
+    assert!(
+        rebooted_a,
         "`BEGIN IMMEDIATE` MUST wait for transient write lock and classify reboot (`R9-#1`)"
+    );
+    assert!(
+        lock_elapsed >= Duration::from_millis(100),
+        "record_boot_transition must have genuinely waited on the cross-process write lock (`R10-#2`, `L1`), elapsed={lock_elapsed:?}"
     );
     assert_eq!(
         store.get_meta("last_boot_id").unwrap().as_deref(),
@@ -9121,22 +9162,31 @@ fn m3_brb_round9_audit_regressions_lock_retry_whatever_session_end_and_clamp() {
             .expect("delib session end");
         delib_cids.push((cid, reason));
     }
-    let (clamp_cid, _) = register_and_join(
+    // R9-#5 + R10-#2: End a session with `other` at T0, keep daemon heartbeats going for 1 hour
+    // (NO other table writes!), then step `boot_epoch_secs` slightly backward below `last_daemon_alive_at`:
+    // clamping `prev_alive_meta` to `stepped_boot_epoch` MUST keep the 1h-old `other` exit excluded
+    // (whereas discarding `prev_alive_meta` would fall back to `max_activity = T0` and falsely fire!).
+    let (old_other_cid, _) = register_and_join(
         &broker,
         9001,
         "claude",
-        "sid-r9-clamp",
+        "sid-r9-clamp-old",
         9130,
-        "r9clamp",
+        "r9clampold",
         serde_json::json!({"host_kind": "plain", "root_pid_start_time": clock.now_secs()}),
     );
     let _ = store
-        .record_session_end("claude", "sid-r9-clamp", "other", 9130, clock.now_secs())
-        .expect("clamp session end");
-    // R9-#5: Simulate a small backward clock step where `last_daemon_alive_at` is 10s AFTER
-    // `boot_epoch_secs` -> MUST clamp to `boot_epoch_secs` (not discard)!
-    let stepped_boot_epoch = clock.now_secs() + 5;
-    let _ = store.record_daemon_heartbeat(stepped_boot_epoch + 10);
+        .record_session_end(
+            "claude",
+            "sid-r9-clamp-old",
+            "other",
+            9130,
+            clock.now_secs(),
+        )
+        .expect("old other session end");
+    clock.advance_awake(3600);
+    let stepped_boot_epoch = clock.now_secs() - 10;
+    let _ = store.record_daemon_heartbeat(clock.now_secs());
 
     clock.simulate_reboot("boot-r9-5", stepped_boot_epoch, 10);
     let _ = store
@@ -9156,11 +9206,8 @@ fn m3_brb_round9_audit_regressions_lock_retry_whatever_session_end_and_clamp() {
         );
     }
     assert_eq!(
-        store
-            .get_pending_restart_cause(&clamp_cid)
-            .unwrap()
-            .as_deref(),
-        Some("machine_reboot"),
-        "clamped `shutdown_anchor` across minor backward clock step MUST still classify pre-shutdown `other` exit as `machine_reboot` (`R9-#5`)"
+        store.get_pending_restart_cause(&old_other_cid).unwrap(),
+        None,
+        "clamped `shutdown_anchor` across minor backward clock step MUST NOT fall back to 1h-old `max_activity` (`R9-#5`, `R10-#2`)"
     );
 }

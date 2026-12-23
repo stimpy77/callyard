@@ -17,6 +17,12 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod quiet_hours;
+pub mod router;
+
+pub use quiet_hours::{QuietHoursSpec, local_tz_offset_mins, parse_human_duration_secs};
+pub use router::{RoutedAlertOutcome, RoutedAlertRequest, route_human_alert};
+
 /// Alert urgency levels supported by `callyard alert`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +49,22 @@ pub enum AlertSoundPolicy {
 }
 
 impl AlertSoundPolicy {
+    /// Parses a configured sound specification (`alerts.urgent_sound`, `ADR-0011`):
+    /// `"default"` / empty -> `SystemDefault`, `"none"` / `"silent"` -> `Silent`,
+    /// leading `/` -> `CustomPath`, otherwise `Named`.
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            Self::SystemDefault
+        } else if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("silent") {
+            Self::Silent
+        } else if trimmed.starts_with('/') {
+            Self::CustomPath(PathBuf::from(trimmed))
+        } else {
+            Self::Named(trimmed.to_string())
+        }
+    }
+
     /// Renders the exact `--sound` argument passed to `CallyardNotifier`.
     pub fn as_cli_arg(&self) -> String {
         match self {
@@ -64,7 +86,7 @@ pub struct ConfirmationNotice {
     pub timeout_secs: u64,
 }
 
-/// Basic human notification payload (`M2b-01`, expanded with Focus/quiet-hours/click-to-focus in `M4`).
+/// Basic human notification payload (`M2b-01`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BasicAlert {
     pub alert_id: String,
@@ -72,6 +94,38 @@ pub struct BasicAlert {
     pub body: String,
     pub urgency: AlertUrgency,
     pub sound: AlertSoundPolicy,
+}
+
+/// Full M4 clickable human notification payload carrying stale-surface-safe click-to-focus
+/// metadata and explicit opt-in paired audio fallback (`M4-01`, `M4-02`, `ADR-0011`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RichAlert {
+    pub alert_id: String,
+    pub title: String,
+    pub body: String,
+    pub urgency: AlertUrgency,
+    pub sound: AlertSoundPolicy,
+    #[serde(default)]
+    pub paired_audio_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_bin: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_runtime_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_cmd: Option<String>,
+}
+
+impl RichAlert {
+    /// Projects into a [`BasicAlert`] for minimal/mock backends.
+    pub fn to_basic(&self) -> BasicAlert {
+        BasicAlert {
+            alert_id: self.alert_id.clone(),
+            title: self.title.clone(),
+            body: self.body.clone(),
+            urgency: self.urgency,
+            sound: self.sound.clone(),
+        }
+    }
 }
 
 /// Outcome returned by an interactive OOB confirmation prompt.
@@ -154,27 +208,108 @@ pub fn validate_non_temp_bundle_path(path: &Path) -> Result<(), NotifyError> {
     Ok(())
 }
 
-/// Pluggable local notifier backend trait (`M2b-01` minimal; expanded in `M4`).
+/// Explicit notification dispatch outcome distinguishing confirmed submission, unavailable
+/// backend, definite pre-delivery rejection, and ambiguous/uncertain submission (`H5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum NotifyDispatchOutcome {
+    /// Backend definitively accepted and correlated the notification.
+    Submitted {
+        route: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// Backend is not configured, missing, or disabled on this host.
+    Unavailable { reason: String },
+    /// Backend definitively rejected the notification before delivery (`addError != "none"` or non-zero exit).
+    Rejected { reason: String },
+    /// Submission status is ambiguous (e.g. subprocess timeout or uncorrelated output); NEVER auto-resubmit!
+    Uncertain { reason: String },
+}
+
+impl NotifyDispatchOutcome {
+    pub const fn is_submitted(&self) -> bool {
+        matches!(self, Self::Submitted { .. })
+    }
+
+    pub const fn is_uncertain(&self) -> bool {
+        matches!(self, Self::Uncertain { .. })
+    }
+
+    pub fn failure_reason(&self) -> Option<&str> {
+        match self {
+            Self::Submitted { .. } => None,
+            Self::Unavailable { reason }
+            | Self::Rejected { reason }
+            | Self::Uncertain { reason } => Some(reason.as_str()),
+        }
+    }
+}
+
+/// Pluggable local notifier backend trait (`M2b-01`, expanded in `M4`, hardened in `H5`/`M1`).
 pub trait NotifierBackend: Send + Sync {
-    /// Sends a basic human alert notification.
-    fn send_alert(&self, alert: &BasicAlert) -> Result<(), NotifyError>;
+    /// Sends a basic human alert notification via the primary notifier backend.
+    fn send_alert(&self, alert: &BasicAlert) -> NotifyDispatchOutcome;
+
+    /// Sends a full M4 clickable alert with optional opt-in paired audio fallback (reserved for
+    /// `--urgent` alerts and OOB confirmations on macOS per `ADR-0011`).
+    fn send_rich_alert(&self, alert: &RichAlert) -> NotifyDispatchOutcome {
+        self.send_alert(&alert.to_basic())
+    }
+
+    /// Sends a Focus-respecting plain OS normal notification (used for non-urgent fallback and
+    /// quiet-hours silent alerts without touching the Focus-allowed `dev.callyard.notifier` app,
+    /// `ADR-0011`, `H5`, `M1`).
+    fn send_os_normal_fallback(&self, _alert: &BasicAlert) -> NotifyDispatchOutcome {
+        NotifyDispatchOutcome::Unavailable {
+            reason: "no Focus-respecting OS normal fallback configured".to_string(),
+        }
+    }
 
     /// Presents an interactive OOB confirmation prompt bound to `notice.binding_sha256`.
     fn prompt_confirmation(&self, notice: &ConfirmationNotice) -> ConfirmationOutcome;
 }
 
-/// Default no-op notifier used in headless tests or when `CallyardNotifier.app` is not installed.
+/// Default no-op notifier used in headless tests or when no local notifier is configured.
+/// Honestly reports `Unavailable` so failed/unconfigured alerts are NEVER falsely reported as
+/// delivered or allowed to burn coalesce/rate-cap capacity (`H5`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoopNotifier;
 
 impl NotifierBackend for NoopNotifier {
-    fn send_alert(&self, _alert: &BasicAlert) -> Result<(), NotifyError> {
-        Ok(())
+    fn send_alert(&self, _alert: &BasicAlert) -> NotifyDispatchOutcome {
+        NotifyDispatchOutcome::Unavailable {
+            reason: "no local GUI notifier configured".to_string(),
+        }
     }
 
     fn prompt_confirmation(&self, _notice: &ConfirmationNotice) -> ConfirmationOutcome {
         ConfirmationOutcome::Unavailable(
             "no local GUI notifier configured; run `callyard confirm <id>` from an outside operator terminal".to_string(),
+        )
+    }
+}
+
+/// Focus-respecting macOS `/usr/bin/osascript` fallback-only backend used when
+/// `CallyardNotifier.app` is absent: reports `Unavailable` for urgent Swift delivery while
+/// still executing Focus-respecting plain OS notifications via pure `argv` (`ADR-0011`, `H5`, `M1`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MacOsOsFallbackOnlyNotifier;
+
+impl NotifierBackend for MacOsOsFallbackOnlyNotifier {
+    fn send_alert(&self, _alert: &BasicAlert) -> NotifyDispatchOutcome {
+        NotifyDispatchOutcome::Unavailable {
+            reason: "CallyardNotifier.app is not installed".to_string(),
+        }
+    }
+
+    fn send_os_normal_fallback(&self, alert: &BasicAlert) -> NotifyDispatchOutcome {
+        dispatch_macos_osascript_normal(alert)
+    }
+
+    fn prompt_confirmation(&self, _notice: &ConfirmationNotice) -> ConfirmationOutcome {
+        ConfirmationOutcome::Unavailable(
+            "CallyardNotifier.app is not installed; run `callyard confirm <id>` from an outside operator terminal".to_string(),
         )
     }
 }
@@ -216,6 +351,8 @@ impl MacOsSwiftNotifier {
             "notify".to_string(),
             "--id".to_string(),
             alert.alert_id.clone(),
+            "--alert-id".to_string(),
+            alert.alert_id.clone(),
             "--title".to_string(),
             alert.title.clone(),
             "--body".to_string(),
@@ -225,6 +362,92 @@ impl MacOsSwiftNotifier {
             "--sound".to_string(),
             alert.sound.as_cli_arg(),
         ]
+    }
+
+    /// Builds the fixed `execve` argument vector for a clickable M4 alert (never passed through a shell).
+    /// Always supplies `--keep` and `--wait-sec 0.25` so delivered notifications remain clickable in
+    /// macOS Notification Center until clicked or dismissed (`H7`).
+    pub fn build_rich_alert_argv(&self, alert: &RichAlert) -> Vec<String> {
+        let mut argv = self.build_alert_argv(&alert.to_basic());
+        argv.push("--keep".to_string());
+        argv.push("--wait-sec".to_string());
+        argv.push("0.25".to_string());
+        if let Some(ref bin) = alert.focus_bin {
+            argv.push("--focus-bin".to_string());
+            argv.push(bin.to_string_lossy().into_owned());
+        }
+        if let Some(ref rt) = alert.focus_runtime_dir {
+            argv.push("--focus-runtime-dir".to_string());
+            argv.push(rt.to_string_lossy().into_owned());
+        }
+        if let Some(ref rcmd) = alert.resume_cmd
+            && !rcmd.trim().is_empty()
+        {
+            argv.push("--resume-cmd".to_string());
+            argv.push(rcmd.clone());
+        }
+        if alert.paired_audio_fallback {
+            argv.push("--paired-audio-fallback".to_string());
+        }
+        argv
+    }
+
+    /// Parses and validates the correlated JSON response returned by `CallyardNotifier notify` (`H5`).
+    pub fn parse_notify_response(
+        raw_stdout: &str,
+        expected_alert_id: &str,
+        route_label: &str,
+    ) -> NotifyDispatchOutcome {
+        #[derive(Deserialize)]
+        struct NotifyJson {
+            mode: Option<String>,
+            #[serde(rename = "requestedId")]
+            requested_id: Option<String>,
+            #[serde(rename = "addError")]
+            add_error: Option<String>,
+            error: Option<String>,
+        }
+
+        let trimmed = raw_stdout.trim();
+        if trimmed.is_empty() {
+            return NotifyDispatchOutcome::Uncertain {
+                reason: "CallyardNotifier returned empty stdout (ambiguous submission)".to_string(),
+            };
+        }
+        let Ok(parsed) = serde_json::from_str::<NotifyJson>(trimmed) else {
+            return NotifyDispatchOutcome::Uncertain {
+                reason: "CallyardNotifier returned malformed JSON (ambiguous submission)"
+                    .to_string(),
+            };
+        };
+        if let Some(err) = parsed.error.filter(|s| !s.trim().is_empty()) {
+            return NotifyDispatchOutcome::Rejected { reason: err };
+        }
+        if parsed.mode.as_deref() != Some("notify") {
+            return NotifyDispatchOutcome::Uncertain {
+                reason: format!("unexpected CallyardNotifier mode: {:?}", parsed.mode),
+            };
+        }
+        if parsed.requested_id.as_deref() != Some(expected_alert_id) {
+            return NotifyDispatchOutcome::Uncertain {
+                reason: format!(
+                    "CallyardNotifier requestedId mismatch: expected `{expected_alert_id}`, got {:?}",
+                    parsed.requested_id
+                ),
+            };
+        }
+        match parsed.add_error.as_deref() {
+            Some("none") => NotifyDispatchOutcome::Submitted {
+                route: route_label.to_string(),
+                detail: None,
+            },
+            Some(err) if !err.trim().is_empty() => NotifyDispatchOutcome::Rejected {
+                reason: format!("UNUserNotificationCenter addError: {err}"),
+            },
+            _ => NotifyDispatchOutcome::Uncertain {
+                reason: "CallyardNotifier omitted addError field".to_string(),
+            },
+        }
     }
 
     /// Builds the fixed `execve` argument vector for an OOB confirmation prompt.
@@ -304,129 +527,11 @@ impl MacOsSwiftNotifier {
         argv: &[String],
         hard_timeout: Duration,
     ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), NotifyExecFailure> {
-        const MAX_NOTIFY_OUTPUT_BYTES: usize = 64 * 1024;
-        const MAX_IO_PER_TICK: usize = 16 * 1024;
-
         if let Err(err) = validate_non_temp_bundle_path(&self.app_bundle_path) {
             return Err(NotifyExecFailure::Error(err));
         }
         let exe = self.executable_path();
-        if !exe.is_file() {
-            return Err(NotifyExecFailure::Error(NotifyError::MissingExecutable(
-                exe.to_string_lossy().into_owned(),
-            )));
-        }
-        let mut cmd = Command::new(&exe);
-        cmd.args(argv)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        cmd.process_group(0);
-
-        let mut child = cmd.spawn().map_err(|e| {
-            NotifyExecFailure::Error(NotifyError::ExecutionFailed(format!(
-                "failed to spawn CallyardNotifier: {e}"
-            )))
-        })?;
-        let child_pid = child.id();
-
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
-        #[cfg(unix)]
-        {
-            if let Some(ref s) = stdout_pipe
-                && !set_fd_nonblocking(s.as_raw_fd())
-            {
-                kill_notify_group(child_pid);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(NotifyExecFailure::Error(NotifyError::ExecutionFailed(
-                    "failed setting non-blocking stdout pipe for CallyardNotifier".to_string(),
-                )));
-            }
-            if let Some(ref s) = stderr_pipe
-                && !set_fd_nonblocking(s.as_raw_fd())
-            {
-                kill_notify_group(child_pid);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(NotifyExecFailure::Error(NotifyError::ExecutionFailed(
-                    "failed setting non-blocking stderr pipe for CallyardNotifier".to_string(),
-                )));
-            }
-        }
-
-        let hard_deadline = Instant::now() + hard_timeout;
-        let mut stdout_bytes = Vec::new();
-        let mut stderr_bytes = Vec::new();
-        let mut timed_out = false;
-
-        let exit_status = loop {
-            drain_notify_pipes(
-                &mut stdout_pipe,
-                &mut stdout_bytes,
-                &mut stderr_pipe,
-                &mut stderr_bytes,
-                MAX_NOTIFY_OUTPUT_BYTES,
-                MAX_IO_PER_TICK,
-                hard_deadline,
-                hard_deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(20)),
-            );
-            match child.try_wait() {
-                Ok(Some(st)) => break Some(st),
-                Ok(None) => {
-                    if Instant::now() >= hard_deadline {
-                        timed_out = true;
-                        break None;
-                    }
-                }
-                Err(_) => break None,
-            }
-        };
-
-        kill_notify_group(child_pid);
-        if timed_out {
-            let _ = child.kill();
-            let _ = child.wait();
-            drop(stdout_pipe);
-            drop(stderr_pipe);
-            return Err(NotifyExecFailure::TimedOut);
-        }
-        let Some(status) = exit_status else {
-            let _ = child.kill();
-            let _ = child.wait();
-            drop(stdout_pipe);
-            drop(stderr_pipe);
-            return Err(NotifyExecFailure::Error(NotifyError::ExecutionFailed(
-                "failed waiting for CallyardNotifier exit".to_string(),
-            )));
-        };
-
-        // Short bounded grace drain (<= 50 ms) after exit so normal JSON finishes flushing while
-        // inherited stdout/stderr FDs in a detached descendant can NEVER block (`R4-M5`)!
-        let grace_deadline = hard_deadline.min(Instant::now() + Duration::from_millis(50));
-        while (stdout_pipe.is_some() || stderr_pipe.is_some()) && Instant::now() < grace_deadline {
-            let rem = grace_deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(10));
-            drain_notify_pipes(
-                &mut stdout_pipe,
-                &mut stdout_bytes,
-                &mut stderr_pipe,
-                &mut stderr_bytes,
-                MAX_NOTIFY_OUTPUT_BYTES,
-                MAX_IO_PER_TICK,
-                grace_deadline,
-                rem,
-            );
-        }
-        drop(stdout_pipe);
-        drop(stderr_pipe);
-
-        Ok((status, stdout_bytes, stderr_bytes))
+        run_bounded_command(&exe, argv, hard_timeout)
     }
 
     /// Runs an OOB confirmation prompt bounded by an explicit hard Rust-side subprocess timeout
@@ -455,6 +560,188 @@ impl MacOsSwiftNotifier {
 enum NotifyExecFailure {
     TimedOut,
     Error(NotifyError),
+}
+
+/// Runs an arbitrary local executable via direct `execve` (zero shell interpolation) with
+/// process-group isolation, non-blocking stdout/stderr drain, and a hard wall-clock ceiling.
+#[allow(unsafe_code, clippy::too_many_lines)]
+fn run_bounded_command(
+    exe: &Path,
+    argv: &[String],
+    hard_timeout: Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), NotifyExecFailure> {
+    const MAX_NOTIFY_OUTPUT_BYTES: usize = 64 * 1024;
+    const MAX_IO_PER_TICK: usize = 16 * 1024;
+
+    if !exe.is_file() {
+        return Err(NotifyExecFailure::Error(NotifyError::MissingExecutable(
+            exe.to_string_lossy().into_owned(),
+        )));
+    }
+    let mut cmd = Command::new(exe);
+    cmd.args(argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        NotifyExecFailure::Error(NotifyError::ExecutionFailed(format!(
+            "failed to spawn {}: {e}",
+            exe.display()
+        )))
+    })?;
+    let child_pid = child.id();
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    #[cfg(unix)]
+    {
+        if let Some(ref s) = stdout_pipe
+            && !set_fd_nonblocking(s.as_raw_fd())
+        {
+            kill_notify_group(child_pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(NotifyExecFailure::Error(NotifyError::ExecutionFailed(
+                "failed setting non-blocking stdout pipe".to_string(),
+            )));
+        }
+        if let Some(ref s) = stderr_pipe
+            && !set_fd_nonblocking(s.as_raw_fd())
+        {
+            kill_notify_group(child_pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(NotifyExecFailure::Error(NotifyError::ExecutionFailed(
+                "failed setting non-blocking stderr pipe".to_string(),
+            )));
+        }
+    }
+
+    let hard_deadline = Instant::now() + hard_timeout;
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    let mut timed_out = false;
+
+    let exit_status = loop {
+        drain_notify_pipes(
+            &mut stdout_pipe,
+            &mut stdout_bytes,
+            &mut stderr_pipe,
+            &mut stderr_bytes,
+            MAX_NOTIFY_OUTPUT_BYTES,
+            MAX_IO_PER_TICK,
+            hard_deadline,
+            hard_deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(20)),
+        );
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= hard_deadline {
+                    timed_out = true;
+                    break None;
+                }
+            }
+            Err(_) => break None,
+        }
+    };
+
+    kill_notify_group(child_pid);
+    if timed_out {
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(stdout_pipe);
+        drop(stderr_pipe);
+        return Err(NotifyExecFailure::TimedOut);
+    }
+    let Some(status) = exit_status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(stdout_pipe);
+        drop(stderr_pipe);
+        return Err(NotifyExecFailure::Error(NotifyError::ExecutionFailed(
+            "failed waiting for notifier exit".to_string(),
+        )));
+    };
+
+    let grace_deadline = hard_deadline.min(Instant::now() + Duration::from_millis(50));
+    while (stdout_pipe.is_some() || stderr_pipe.is_some()) && Instant::now() < grace_deadline {
+        let rem = grace_deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(10));
+        drain_notify_pipes(
+            &mut stdout_pipe,
+            &mut stdout_bytes,
+            &mut stderr_pipe,
+            &mut stderr_bytes,
+            MAX_NOTIFY_OUTPUT_BYTES,
+            MAX_IO_PER_TICK,
+            grace_deadline,
+            rem,
+        );
+    }
+    drop(stdout_pipe);
+    drop(stderr_pipe);
+
+    Ok((status, stdout_bytes, stderr_bytes))
+}
+
+/// Builds the pure-argv `/usr/bin/osascript` command vector for Focus-respecting normal or
+/// silent quiet-hours macOS notifications (ZERO string interpolation, `ADR-0011`, `H5`, `M1`).
+pub fn build_macos_osascript_normal_argv(alert: &BasicAlert) -> Vec<String> {
+    let display_stmt = if alert.sound == AlertSoundPolicy::Silent {
+        "display notification (item 1 of argv) with title (item 2 of argv)".to_string()
+    } else {
+        "display notification (item 1 of argv) with title (item 2 of argv) sound name \"default\""
+            .to_string()
+    };
+    vec![
+        "-e".to_string(),
+        "on run argv".to_string(),
+        "-e".to_string(),
+        display_stmt,
+        "-e".to_string(),
+        "end run".to_string(),
+        "--".to_string(),
+        alert.body.clone(),
+        alert.title.clone(),
+    ]
+}
+
+fn dispatch_macos_osascript_normal(alert: &BasicAlert) -> NotifyDispatchOutcome {
+    let exe = Path::new("/usr/bin/osascript");
+    let argv = build_macos_osascript_normal_argv(alert);
+    let route = if alert.sound == AlertSoundPolicy::Silent {
+        "os_fallback:osascript_silent"
+    } else {
+        "os_fallback:osascript"
+    };
+    match run_bounded_command(exe, &argv, Duration::from_secs(4)) {
+        Ok((status, _, _)) if status.success() => NotifyDispatchOutcome::Submitted {
+            route: route.to_string(),
+            detail: None,
+        },
+        Ok((status, _, stderr_bytes)) => NotifyDispatchOutcome::Rejected {
+            reason: format!(
+                "osascript exited {:?}: {}",
+                status.code(),
+                String::from_utf8_lossy(&stderr_bytes).trim()
+            ),
+        },
+        Err(NotifyExecFailure::TimedOut) => NotifyDispatchOutcome::Uncertain {
+            reason: "osascript normal notification timed out after 4s".to_string(),
+        },
+        Err(NotifyExecFailure::Error(NotifyError::MissingExecutable(msg))) => {
+            NotifyDispatchOutcome::Unavailable { reason: msg }
+        }
+        Err(NotifyExecFailure::Error(err)) => NotifyDispatchOutcome::Rejected {
+            reason: err.to_string(),
+        },
+    }
 }
 
 #[cfg(unix)]
@@ -580,22 +867,99 @@ fn drain_single_notify_pipe<R: Read>(
 }
 
 impl NotifierBackend for MacOsSwiftNotifier {
-    fn send_alert(&self, alert: &BasicAlert) -> Result<(), NotifyError> {
+    fn send_alert(&self, alert: &BasicAlert) -> NotifyDispatchOutcome {
         let argv = self.build_alert_argv(alert);
+        let route = match alert.urgency {
+            AlertUrgency::Urgent => "swift_notifier:urgent",
+            AlertUrgency::Normal => "swift_notifier:normal",
+        };
         match self.run_bounded_exec(&argv, Duration::from_secs(10)) {
-            Ok((status, _, stderr_bytes)) => {
+            Ok((status, stdout_bytes, stderr_bytes)) => {
+                let stdout_str = String::from_utf8_lossy(&stdout_bytes);
+                let parsed = Self::parse_notify_response(&stdout_str, &alert.alert_id, route);
                 if !status.success() {
-                    return Err(NotifyError::ExecutionFailed(
-                        String::from_utf8_lossy(&stderr_bytes).trim().to_string(),
-                    ));
+                    // Only treat a non-zero exit as `Rejected` when stdout carries correlated
+                    // JSON explicitly proving pre-submission rejection (`H5`). Any unproven
+                    // post-spawn crash/error MUST remain `Uncertain` so callers never auto-retry!
+                    if let NotifyDispatchOutcome::Rejected { reason } = parsed {
+                        return NotifyDispatchOutcome::Rejected { reason };
+                    }
+                    let err_txt = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+                    return NotifyDispatchOutcome::Uncertain {
+                        reason: if err_txt.is_empty() {
+                            format!(
+                                "CallyardNotifier exited {:?} without correlated rejection JSON",
+                                status.code()
+                            )
+                        } else {
+                            format!(
+                                "CallyardNotifier exited {:?} without correlated rejection JSON: {err_txt}",
+                                status.code()
+                            )
+                        },
+                    };
                 }
-                Ok(())
+                parsed
             }
-            Err(NotifyExecFailure::TimedOut) => Err(NotifyError::ExecutionFailed(
-                "CallyardNotifier alert subprocess timed out after 10s".to_string(),
-            )),
-            Err(NotifyExecFailure::Error(err)) => Err(err),
+            Err(NotifyExecFailure::TimedOut) => NotifyDispatchOutcome::Uncertain {
+                reason: "CallyardNotifier alert subprocess timed out after 10s".to_string(),
+            },
+            Err(NotifyExecFailure::Error(
+                NotifyError::MissingExecutable(msg) | NotifyError::UnsafeTempBundlePath(msg),
+            )) => NotifyDispatchOutcome::Unavailable { reason: msg },
+            Err(NotifyExecFailure::Error(err)) => NotifyDispatchOutcome::Uncertain {
+                reason: err.to_string(),
+            },
         }
+    }
+
+    fn send_rich_alert(&self, alert: &RichAlert) -> NotifyDispatchOutcome {
+        let argv = self.build_rich_alert_argv(alert);
+        let route = match alert.urgency {
+            AlertUrgency::Urgent => "swift_notifier:urgent",
+            AlertUrgency::Normal => "swift_notifier:normal",
+        };
+        match self.run_bounded_exec(&argv, Duration::from_secs(12)) {
+            Ok((status, stdout_bytes, stderr_bytes)) => {
+                let stdout_str = String::from_utf8_lossy(&stdout_bytes);
+                let parsed = Self::parse_notify_response(&stdout_str, &alert.alert_id, route);
+                if !status.success() {
+                    // Preserve `Uncertain` on unproven post-spawn failures so `router.rs` never
+                    // retries an already-submitted urgent notification via OS fallback (`H5`).
+                    if let NotifyDispatchOutcome::Rejected { reason } = parsed {
+                        return NotifyDispatchOutcome::Rejected { reason };
+                    }
+                    let err_txt = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+                    return NotifyDispatchOutcome::Uncertain {
+                        reason: if err_txt.is_empty() {
+                            format!(
+                                "CallyardNotifier exited {:?} without correlated rejection JSON",
+                                status.code()
+                            )
+                        } else {
+                            format!(
+                                "CallyardNotifier exited {:?} without correlated rejection JSON: {err_txt}",
+                                status.code()
+                            )
+                        },
+                    };
+                }
+                parsed
+            }
+            Err(NotifyExecFailure::TimedOut) => NotifyDispatchOutcome::Uncertain {
+                reason: "CallyardNotifier rich alert subprocess timed out after 12s".to_string(),
+            },
+            Err(NotifyExecFailure::Error(
+                NotifyError::MissingExecutable(msg) | NotifyError::UnsafeTempBundlePath(msg),
+            )) => NotifyDispatchOutcome::Unavailable { reason: msg },
+            Err(NotifyExecFailure::Error(err)) => NotifyDispatchOutcome::Uncertain {
+                reason: err.to_string(),
+            },
+        }
+    }
+
+    fn send_os_normal_fallback(&self, alert: &BasicAlert) -> NotifyDispatchOutcome {
+        dispatch_macos_osascript_normal(alert)
     }
 
     fn prompt_confirmation(&self, notice: &ConfirmationNotice) -> ConfirmationOutcome {
@@ -789,5 +1153,371 @@ mod tests {
                 .status();
         }
         let _ = std::fs::remove_dir_all(&fake_root);
+    }
+
+    #[test]
+    fn quiet_hours_parses_overnight_same_day_and_rejects_invalid_specs() {
+        let overnight = QuietHoursSpec::parse("22:00-07:00").expect("overnight");
+        assert_eq!(overnight.to_string(), "22:00-07:00");
+        // UTC midnight = 00:00 -> active at UTC+0; at UTC-7 (17:00 local) -> inactive!
+        assert!(overnight.is_active_at(0, 0));
+        assert!(!overnight.is_active_at(0, -420));
+        // 21:59 UTC -> inactive; 22:00 UTC -> active; 06:59 UTC -> active; 07:00 UTC -> inactive!
+        assert!(!overnight.is_active_at(21 * 3600 + 59 * 60, 0));
+        assert!(overnight.is_active_at(22 * 3600, 0));
+        assert!(overnight.is_active_at(6 * 3600 + 59 * 60, 0));
+        assert!(!overnight.is_active_at(7 * 3600, 0));
+
+        let midday = QuietHoursSpec::parse("13:00-14:30").expect("midday");
+        assert!(!midday.is_active_at(12 * 3600 + 59 * 60, 0));
+        assert!(midday.is_active_at(13 * 3600, 0));
+        assert!(midday.is_active_at(14 * 3600 + 29 * 60, 0));
+        assert!(!midday.is_active_at(14 * 3600 + 30 * 60, 0));
+
+        for bad in [
+            "",
+            "22:00",
+            "25:00-07:00",
+            "22:60-07:00",
+            "22:00-22:00",
+            "abc-def",
+        ] {
+            assert!(
+                QuietHoursSpec::parse(bad).is_err(),
+                "invalid quiet-hours `{bad}` must be rejected"
+            );
+        }
+
+        assert_eq!(parse_human_duration_secs("30m").unwrap(), 1800);
+        assert_eq!(parse_human_duration_secs("2h").unwrap(), 7200);
+        assert_eq!(parse_human_duration_secs("1h30m").unwrap(), 5400);
+        assert_eq!(parse_human_duration_secs("45s").unwrap(), 45);
+        assert!(parse_human_duration_secs("0m").is_err());
+        assert!(parse_human_duration_secs("abc").is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn routes_normal_host_first_urgent_swift_first_and_silences_quiet_hours() {
+        use std::sync::Mutex;
+
+        use callyard_hosts::{
+            FocusOutcome, HostError, HostLifecycleEvent, HostSurfaceLocation, NotifyNormalOutcome,
+            OsWindowMeta, SurfaceValidity, TerminalHost, TerminalHostKind,
+        };
+
+        struct FakeHost {
+            kind: TerminalHostKind,
+            deliver_normal: bool,
+            normal_calls: Mutex<usize>,
+        }
+
+        impl TerminalHost for FakeHost {
+            fn kind(&self) -> TerminalHostKind {
+                self.kind
+            }
+            fn locate_from_env(
+                &self,
+                _env: &std::collections::HashMap<String, String>,
+                _root_pid: u32,
+                _tty: Option<&str>,
+                _cwd: Option<&str>,
+                _resume_cmd: Option<&str>,
+            ) -> Result<Option<HostSurfaceLocation>, HostError> {
+                Ok(None)
+            }
+            fn validate(
+                &self,
+                surface: &HostSurfaceLocation,
+            ) -> Result<SurfaceValidity, HostError> {
+                Ok(SurfaceValidity::Live(Box::new(surface.clone())))
+            }
+            fn focus(&self, _surface: &HostSurfaceLocation) -> Result<FocusOutcome, HostError> {
+                Ok(FocusOutcome::Focused)
+            }
+            fn notify_normal(
+                &self,
+                _surface: &HostSurfaceLocation,
+                _title: &str,
+                _body: &str,
+            ) -> Result<NotifyNormalOutcome, HostError> {
+                *self.normal_calls.lock().unwrap() += 1;
+                if self.deliver_normal {
+                    Ok(NotifyNormalOutcome::Delivered)
+                } else {
+                    Ok(NotifyNormalOutcome::FallbackRequired {
+                        reason: "host has no native notify".to_string(),
+                    })
+                }
+            }
+            fn probe_lifecycle(
+                &self,
+                _host_instance: &str,
+                _surfaces: &[HostSurfaceLocation],
+            ) -> Result<Vec<HostLifecycleEvent>, HostError> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct FakeNotifier {
+            sent_rich: Mutex<Vec<RichAlert>>,
+            sent_os_fallback: Mutex<Vec<BasicAlert>>,
+            rich_outcome: Mutex<Option<NotifyDispatchOutcome>>,
+            os_fallback_outcome: Mutex<Option<NotifyDispatchOutcome>>,
+        }
+        impl NotifierBackend for FakeNotifier {
+            fn send_alert(&self, alert: &BasicAlert) -> NotifyDispatchOutcome {
+                NotifyDispatchOutcome::Submitted {
+                    route: format!("fake:{}", alert.alert_id),
+                    detail: None,
+                }
+            }
+            fn send_rich_alert(&self, alert: &RichAlert) -> NotifyDispatchOutcome {
+                self.sent_rich.lock().unwrap().push(alert.clone());
+                if let Some(custom) = self.rich_outcome.lock().unwrap().clone() {
+                    return custom;
+                }
+                NotifyDispatchOutcome::Submitted {
+                    route: "swift_notifier:urgent".to_string(),
+                    detail: None,
+                }
+            }
+            fn send_os_normal_fallback(&self, alert: &BasicAlert) -> NotifyDispatchOutcome {
+                self.sent_os_fallback.lock().unwrap().push(alert.clone());
+                if let Some(custom) = self.os_fallback_outcome.lock().unwrap().clone() {
+                    return custom;
+                }
+                NotifyDispatchOutcome::Submitted {
+                    route: if alert.sound == AlertSoundPolicy::Silent {
+                        "os_fallback:osascript_silent".to_string()
+                    } else {
+                        "os_fallback:osascript".to_string()
+                    },
+                    detail: None,
+                }
+            }
+            fn prompt_confirmation(&self, _notice: &ConfirmationNotice) -> ConfirmationOutcome {
+                ConfirmationOutcome::Denied
+            }
+        }
+
+        let surf_cmux = HostSurfaceLocation {
+            host_kind: TerminalHostKind::Cmux2,
+            host_instance: "cmux-1".to_string(),
+            surface_id: "term_1".to_string(),
+            socket_path: None,
+            workspace_id: None,
+            pane_id: None,
+            tab_id: None,
+            tty: None,
+            cwd: None,
+            resume_cmd: Some("claude --resume s1".to_string()),
+            os_window: OsWindowMeta::default(),
+        };
+        let cmux_host = FakeHost {
+            kind: TerminalHostKind::Cmux2,
+            deliver_normal: true,
+            normal_calls: Mutex::new(0),
+        };
+        let rex_host = FakeHost {
+            kind: TerminalHostKind::Rex,
+            deliver_normal: false,
+            normal_calls: Mutex::new(0),
+        };
+        let notifier = FakeNotifier {
+            sent_rich: Mutex::new(Vec::new()),
+            sent_os_fallback: Mutex::new(Vec::new()),
+            rich_outcome: Mutex::new(None),
+            os_fallback_outcome: Mutex::new(None),
+        };
+
+        // 1. Normal alert on cmux2 -> delivered via host:cmux2 (Swift notifier NOT called!).
+        let req_norm = RoutedAlertRequest {
+            alert_id: "alrt-1".to_string(),
+            sender_name: "backend".to_string(),
+            title: "Callyard @backend".to_string(),
+            body: "migration ready".to_string(),
+            urgency: AlertUrgency::Normal,
+            configured_urgent_sound: AlertSoundPolicy::Named("Glass.aiff".to_string()),
+            paired_audio_fallback_opt_in: true,
+            quiet_hours_active: false,
+            focus_bin: Some(PathBuf::from("/usr/local/bin/callyard")),
+            focus_runtime_dir: None,
+            resume_cmd: Some("claude --resume s1".to_string()),
+            host_surface: Some(surf_cmux.clone()),
+        };
+        let r1 = route_human_alert(&req_norm, Some(&cmux_host), &notifier);
+        assert_eq!(r1.route_taken, "host:cmux2");
+        assert!(r1.delivered);
+        assert!(notifier.sent_rich.lock().unwrap().is_empty());
+        assert!(notifier.sent_os_fallback.lock().unwrap().is_empty());
+
+        // 2. Normal alert on rex (FallbackRequired) -> Focus-respecting OS normal fallback,
+        //    NEVER touching the Focus-allowed `dev.callyard.notifier` Swift app (`ADR-0011`, `M1`)!
+        let mut req_rex = req_norm.clone();
+        req_rex.alert_id = "alrt-2".to_string();
+        let r2 = route_human_alert(&req_rex, Some(&rex_host), &notifier);
+        assert_eq!(r2.route_taken, "os_fallback:osascript");
+        assert!(r2.delivered);
+        assert!(notifier.sent_rich.lock().unwrap().is_empty());
+        assert_eq!(notifier.sent_os_fallback.lock().unwrap().len(), 1);
+        assert_eq!(
+            notifier.sent_os_fallback.lock().unwrap()[0].urgency,
+            AlertUrgency::Normal
+        );
+
+        // 3. Urgent alert on cmux2 -> SKIPS cmux notify, goes straight to Swift notifier with configured sound!
+        let mut req_urg = req_norm.clone();
+        req_urg.alert_id = "alrt-3".to_string();
+        req_urg.urgency = AlertUrgency::Urgent;
+        let r3 = route_human_alert(&req_urg, Some(&cmux_host), &notifier);
+        assert_eq!(r3.route_taken, "swift_notifier:urgent");
+        assert!(r3.delivered);
+        assert!(r3.paired_audio_fallback_used);
+        assert_eq!(*cmux_host.normal_calls.lock().unwrap(), 1);
+        let last = notifier.sent_rich.lock().unwrap().last().unwrap().clone();
+        assert_eq!(last.urgency, AlertUrgency::Urgent);
+        assert_eq!(
+            last.sound,
+            AlertSoundPolicy::Named("Glass.aiff".to_string())
+        );
+        assert!(last.paired_audio_fallback);
+
+        // 4. Urgent alert during QUIET HOURS -> silenced & downgraded to Focus-respecting silent
+        //    OS notification, ZERO Swift Focus-allowed calls, ZERO paired audio (`M1`)!
+        let mut req_qh = req_urg.clone();
+        req_qh.alert_id = "alrt-4".to_string();
+        req_qh.quiet_hours_active = true;
+        let r4 = route_human_alert(&req_qh, Some(&rex_host), &notifier);
+        assert_eq!(r4.route_taken, "os_fallback:osascript_silent");
+        assert!(r4.delivered);
+        assert!(r4.quiet_hours_silenced);
+        assert_eq!(r4.effective_urgency, AlertUrgency::Normal);
+        assert_eq!(r4.effective_sound, AlertSoundPolicy::Silent);
+        assert!(!r4.paired_audio_fallback_used);
+        assert_eq!(notifier.sent_rich.lock().unwrap().len(), 1);
+        let last_qh = notifier
+            .sent_os_fallback
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(last_qh.sound, AlertSoundPolicy::Silent);
+
+        // 5. `NoopNotifier` honestly reports `Unavailable` (delivered=false, suppressed_reason set, `H5`)!
+        let r_noop = route_human_alert(&req_urg, None, &NoopNotifier);
+        assert!(!r_noop.delivered);
+        assert_eq!(
+            r_noop.suppressed_reason.as_deref(),
+            Some("notifier_unavailable")
+        );
+
+        // 6. Uncertain Swift submission MUST NOT auto-resubmit to OS fallback (`H5`)!
+        *notifier.rich_outcome.lock().unwrap() = Some(NotifyDispatchOutcome::Uncertain {
+            reason: "timed out after spawn".to_string(),
+        });
+        let before_fb = notifier.sent_os_fallback.lock().unwrap().len();
+        let r_unc = route_human_alert(&req_urg, None, &notifier);
+        assert!(!r_unc.delivered);
+        assert!(r_unc.uncertain);
+        assert_eq!(r_unc.route_taken, "swift_notifier:uncertain");
+        assert_eq!(notifier.sent_os_fallback.lock().unwrap().len(), before_fb);
+
+        // 7. Swift definite `Rejected` (`addError != "none"`) falls back to Focus-respecting OS normal!
+        *notifier.rich_outcome.lock().unwrap() = Some(NotifyDispatchOutcome::Rejected {
+            reason: "UNUserNotificationCenter addError: denied".to_string(),
+        });
+        let r_rej = route_human_alert(&req_urg, None, &notifier);
+        assert!(r_rej.delivered);
+        assert_eq!(r_rej.route_taken, "os_fallback:osascript");
+        assert_eq!(
+            notifier.sent_os_fallback.lock().unwrap().len(),
+            before_fb + 1
+        );
+
+        // 8. `parse_notify_response` rejects `addError != "none"` and mismatched `requestedId` (`H5`)!
+        let bad_add = r#"{"mode":"notify","requestedId":"alrt-3","addError":"Notifications are not allowed"}"#;
+        assert!(matches!(
+            MacOsSwiftNotifier::parse_notify_response(bad_add, "alrt-3", "swift_notifier:urgent"),
+            NotifyDispatchOutcome::Rejected { .. }
+        ));
+        let good_add = r#"{"mode":"notify","requestedId":"alrt-3","addError":"none"}"#;
+        assert!(matches!(
+            MacOsSwiftNotifier::parse_notify_response(good_add, "alrt-3", "swift_notifier:urgent"),
+            NotifyDispatchOutcome::Submitted { .. }
+        ));
+
+        // 9. `build_rich_alert_argv` includes `--keep`, `--wait-sec`, click-to-focus & paired-audio flags (`H7`)!
+        let sw = MacOsSwiftNotifier::new(
+            PathBuf::from("/Users/example/.local/share/callyard/CallyardNotifier.app"),
+            AlertSoundPolicy::Named("Glass.aiff".to_string()),
+        )
+        .unwrap();
+        let rargv = sw.build_rich_alert_argv(&last);
+        assert!(rargv.contains(&"--keep".to_string()));
+        assert!(rargv.contains(&"--wait-sec".to_string()));
+        assert!(rargv.contains(&"--alert-id".to_string()));
+        assert!(rargv.contains(&"--focus-bin".to_string()));
+        assert!(rargv.contains(&"--resume-cmd".to_string()));
+        assert!(rargv.contains(&"--paired-audio-fallback".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swift_notifier_unproven_nonzero_exit_remains_uncertain_while_correlated_error_rejects() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Place test fake `.app` under `CARGO_TARGET_TMPDIR` or workspace target dir (never `/tmp`,
+        // since `MacOsSwiftNotifier` rejects `/tmp` bundle paths per `ADR-0011`!).
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-swift-uncertain")
+            .join(format!("pid-{}", std::process::id()));
+        let app_unc = base.join("Uncertain.app");
+        let exe_unc = app_unc.join("Contents/MacOS/CallyardNotifier");
+        std::fs::create_dir_all(exe_unc.parent().unwrap()).unwrap();
+        std::fs::write(&exe_unc, "#!/bin/sh\necho 'boom' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&exe_unc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sw_unc = MacOsSwiftNotifier::new(app_unc, AlertSoundPolicy::SystemDefault).unwrap();
+        let rich = RichAlert {
+            alert_id: "alrt-unc-1".to_string(),
+            title: "T".to_string(),
+            body: "B".to_string(),
+            urgency: AlertUrgency::Urgent,
+            sound: AlertSoundPolicy::SystemDefault,
+            paired_audio_fallback: false,
+            focus_bin: None,
+            focus_runtime_dir: None,
+            resume_cmd: None,
+        };
+        assert!(
+            matches!(
+                sw_unc.send_rich_alert(&rich),
+                NotifyDispatchOutcome::Uncertain { .. }
+            ),
+            "unproven non-zero exit without correlated rejection JSON MUST remain Uncertain (`H5`)"
+        );
+
+        let app_rej = base.join("Rejected.app");
+        let exe_rej = app_rej.join("Contents/MacOS/CallyardNotifier");
+        std::fs::create_dir_all(exe_rej.parent().unwrap()).unwrap();
+        std::fs::write(
+            &exe_rej,
+            "#!/bin/sh\nprintf '{\"mode\":\"notify\",\"requestedId\":\"alrt-unc-1\",\"addError\":\"denied\"}\\n'\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe_rej, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sw_rej = MacOsSwiftNotifier::new(app_rej, AlertSoundPolicy::SystemDefault).unwrap();
+        assert!(
+            matches!(
+                sw_rej.send_rich_alert(&rich),
+                NotifyDispatchOutcome::Rejected { .. }
+            ),
+            "correlated non-none addError JSON MUST return Rejected (`H5`)"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

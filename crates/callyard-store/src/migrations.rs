@@ -26,9 +26,10 @@ use uuid::Uuid;
 
 use crate::error::StoreError;
 
-/// Current Callyard SQLite schema version (`M3`: v3 adds `brb_runs`, `brb_responses`,
-/// attachment process start times + OS window metadata, and restart-cause tracking).
-pub const SCHEMA_VERSION: i64 = 3;
+/// Current Callyard SQLite schema version (`M4`: v4 adds sleep-aware `request_obligations`
+/// reminder tracking & historical `closed_reason`, plus durable `alerts` audit/coalescing/
+/// rate-cap/click-to-focus records and alert/quiet-hours defaults).
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Default plaintext history retention window in days (`ADR-0004`).
 pub const DEFAULT_RETENTION_DAYS: u32 = 30;
@@ -152,6 +153,9 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     }
     if current < 3 {
         apply_v3(&tx)?;
+    }
+    if current < 4 {
+        apply_v4(&tx)?;
     }
 
     tx.commit()?;
@@ -560,6 +564,66 @@ fn apply_v3(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
     }
     tx.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '3')",
+        [],
+    )?;
+    Ok(())
+}
+
+const V4_SCHEMA_SQL: &str = "
+ALTER TABLE request_obligations ADD COLUMN delivered_at INTEGER;
+ALTER TABLE request_obligations ADD COLUMN reminder_due_at INTEGER;
+ALTER TABLE request_obligations ADD COLUMN reminder_msg_id TEXT;
+ALTER TABLE request_obligations ADD COLUMN closed_reason TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_request_obligations_due
+    ON request_obligations(state, reminder_sent_at, reminder_due_at);
+CREATE INDEX IF NOT EXISTS idx_request_obligations_reminder_msg
+    ON request_obligations(reminder_msg_id);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    alert_id TEXT PRIMARY KEY,
+    sender_conv_id TEXT,
+    sender_epoch INTEGER,
+    sender_name TEXT NOT NULL,
+    urgency TEXT NOT NULL CHECK (urgency IN ('normal', 'urgent')),
+    message TEXT NOT NULL,
+    target_attachment_id TEXT,
+    target_attachment_gen INTEGER,
+    target_host_kind TEXT,
+    target_host_instance TEXT,
+    target_host_surface TEXT,
+    target_resume_cmd TEXT,
+    route_taken TEXT NOT NULL,
+    suppressed_reason TEXT,
+    dispatch_payload_json TEXT,
+    coalesced_count INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts(created_at);
+CREATE INDEX IF NOT EXISTS idx_alerts_sender ON alerts(sender_conv_id, urgency, created_at);
+CREATE INDEX IF NOT EXISTS idx_alerts_route ON alerts(route_taken, created_at);
+";
+
+fn apply_v4(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute_batch(V4_SCHEMA_SQL)?;
+    let defaults: &[(&str, &str)] = &[
+        ("alerts_muted", "0"),
+        ("alerts_muted_until", ""),
+        ("alerts_urgent_sound", "default"),
+        ("alerts_paired_audio_fallback", "0"),
+        ("quiet_hours_spec", ""),
+        ("quiet_hours_tz_offset_mins", ""),
+        ("owed_reminder_secs", "1800"),
+    ];
+    for (k, v) in defaults {
+        tx.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES (?1, ?2)",
+            [k, v],
+        )?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '4')",
         [],
     )?;
     Ok(())

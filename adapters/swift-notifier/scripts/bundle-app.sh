@@ -59,29 +59,68 @@ with open(sys.argv[1], "rb") as fh:
   fi
 fi
 
+VERSION_FILE="$PKG_DIR/VERSION"
+if [[ ! -f "$VERSION_FILE" ]]; then
+  echo "FAIL: missing notifier VERSION file at $VERSION_FILE" >&2
+  exit 1
+fi
+NOTIFIER_VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
+if [[ -z "$NOTIFIER_VERSION" ]]; then
+  echo "FAIL: empty notifier VERSION file at $VERSION_FILE" >&2
+  exit 1
+fi
+
 (cd "$PKG_DIR" && swift build -c release)
 BIN_PATH="$PKG_DIR/.build/release/CallyardNotifier"
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "FAIL: built executable missing at $BIN_PATH" >&2
   exit 1
 fi
+RAW_RELEASE_SHA="$(shasum -a 256 "$BIN_PATH" | awk '{print $1}')"
 
 PARENT_DIR="$(dirname "$RESOLVED_DEST")"
 mkdir -p "$PARENT_DIR"
 STAGING_APP="${RESOLVED_DEST}.staging.$$"
 BACKUP_APP="${RESOLVED_DEST}.prev.$$"
+MANIFEST_PATH="${RESOLVED_DEST}.manifest.json"
+STAGING_MANIFEST="${MANIFEST_PATH}.staging.$$"
 cleanup_staging() {
-  rm -rf "$STAGING_APP"
+  rm -rf "$STAGING_APP" "$STAGING_MANIFEST"
 }
 trap cleanup_staging EXIT
 
-rm -rf "$STAGING_APP"
+rm -rf "$STAGING_APP" "$STAGING_MANIFEST"
 mkdir -p "$STAGING_APP/Contents/MacOS" "$STAGING_APP/Contents/Resources"
 cp "$BIN_PATH" "$STAGING_APP/Contents/MacOS/CallyardNotifier"
 chmod 0755 "$STAGING_APP/Contents/MacOS/CallyardNotifier"
-cp "$PKG_DIR/Resources/Info.plist.template" "$STAGING_APP/Contents/Info.plist"
+python3 - "$PKG_DIR/Resources/Info.plist.template" "$STAGING_APP/Contents/Info.plist" "$NOTIFIER_VERSION" <<'PY'
+import sys
+from pathlib import Path
+src, dst, ver = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+text = src.read_text(encoding="utf-8").replace("__CALLYARD_NOTIFIER_VERSION__", ver)
+dst.write_text(text, encoding="utf-8")
+PY
 codesign --force --sign - "$STAGING_APP"
 codesign --verify --deep --strict "$STAGING_APP"
+
+SIGNED_INSTALLED_SHA="$(shasum -a 256 "$STAGING_APP/Contents/MacOS/CallyardNotifier" | awk '{print $1}')"
+ENTITLEMENTS_BYTES="$(codesign -d --entitlements :- "$STAGING_APP" 2>/dev/null | wc -c | tr -d '[:space:]')"
+
+python3 - "$STAGING_MANIFEST" "$NOTIFIER_VERSION" "$EXPECTED_BUNDLE_ID" "$RAW_RELEASE_SHA" "$SIGNED_INSTALLED_SHA" "$ENTITLEMENTS_BYTES" <<'PY'
+import json, sys
+from datetime import datetime, timezone
+from pathlib import Path
+dst, ver, bid, raw_sha, signed_sha, ent_bytes = sys.argv[1:7]
+doc = {
+    "version": ver,
+    "bundle_identifier": bid,
+    "raw_release_bin_sha256": raw_sha,
+    "signed_installed_bin_sha256": signed_sha,
+    "entitlements_bytes": int(ent_bytes),
+    "built_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}
+Path(dst).write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+PY
 
 # Atomic staged swap: only remove previous installation AFTER new signed bundle is in place (`R4-H3`).
 if [[ -e "$RESOLVED_DEST" ]]; then
@@ -96,6 +135,7 @@ if [[ -e "$RESOLVED_DEST" ]]; then
 else
   mv "$STAGING_APP" "$RESOLVED_DEST"
 fi
+mv "$STAGING_MANIFEST" "$MANIFEST_PATH"
 
 codesign --verify --deep --strict "$RESOLVED_DEST"
-echo "Assembled and ad-hoc signed: $RESOLVED_DEST"
+echo "Assembled and ad-hoc signed: $RESOLVED_DEST (version=$NOTIFIER_VERSION raw=$RAW_RELEASE_SHA signed=$SIGNED_INSTALLED_SHA)"

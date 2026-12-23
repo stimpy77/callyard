@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 use callyard_harnesses::codex::CodexDeliverer;
 use callyard_harnesses::{DeliveryAttemptOutcome, DeliveryDispatch, HarnessDeliverer};
 use callyard_hosts::CommandRunner;
-use callyard_notify::{AlertSoundPolicy, MacOsSwiftNotifier, NotifierBackend};
+use callyard_notify::{
+    AlertSoundPolicy, MacOsOsFallbackOnlyNotifier, MacOsSwiftNotifier, NotifierBackend,
+};
 use callyard_protocol::{
     ErrorCode, EventStreamPacket, RpcError, RpcMethod, RpcRequest, RpcResponse, RpcResult,
     read_frame, write_frame,
@@ -127,32 +129,44 @@ impl DaemonServer {
         let mut broker_raw = Broker::new(Arc::clone(&store), cfg.broker_config)
             .map_err(|e| io::Error::other(format!("broker init failed: {e}")))?
             .with_event_hub(event_hub)
-            .with_event_runner(Arc::clone(&event_runner));
+            .with_event_runner(Arc::clone(&event_runner))
+            .with_focus_context(env::current_exe().ok(), Some(cfg.runtime_dir.clone()));
 
         if let Some(notifier) = cfg.notifier {
             broker_raw = broker_raw.with_notifier(notifier);
-        } else if let Ok(app_path) = env::var("CALLYARD_NOTIFIER_APP")
-            && !app_path.trim().is_empty()
-        {
-            let sound_policy = env::var("CALLYARD_URGENT_SOUND")
+        } else {
+            let discovered_app = env::var("CALLYARD_NOTIFIER_APP")
                 .ok()
-                .map(|raw| {
-                    let s = raw.trim();
-                    if s.is_empty() || s.eq_ignore_ascii_case("default") {
-                        AlertSoundPolicy::SystemDefault
-                    } else if s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("silent") {
-                        AlertSoundPolicy::Silent
-                    } else if s.contains('/') {
-                        AlertSoundPolicy::CustomPath(PathBuf::from(s))
-                    } else {
-                        AlertSoundPolicy::Named(s.to_string())
-                    }
-                })
-                .unwrap_or_default();
-            if let Ok(swift_notifier) =
-                MacOsSwiftNotifier::new(PathBuf::from(app_path), sound_policy)
-            {
-                broker_raw = broker_raw.with_notifier(Arc::new(swift_notifier));
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    env::var("HOME")
+                        .ok()
+                        .map(|h| {
+                            PathBuf::from(h).join(".local/share/callyard/CallyardNotifier.app")
+                        })
+                        .filter(|p| p.exists())
+                });
+            if let Some(app_path) = discovered_app {
+                let sound_policy = env::var("CALLYARD_URGENT_SOUND")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|raw| AlertSoundPolicy::parse(&raw))
+                    .or_else(|| {
+                        store
+                            .get_alert_config(broker_raw.now_secs())
+                            .ok()
+                            .map(|ac| AlertSoundPolicy::parse(&ac.urgent_sound))
+                    })
+                    .unwrap_or_default();
+                if let Ok(swift_notifier) = MacOsSwiftNotifier::new(app_path, sound_policy) {
+                    broker_raw = broker_raw.with_notifier(Arc::new(swift_notifier));
+                } else if cfg!(target_os = "macos") {
+                    broker_raw = broker_raw.with_notifier(Arc::new(MacOsOsFallbackOnlyNotifier));
+                }
+            } else if cfg!(target_os = "macos") {
+                broker_raw = broker_raw.with_notifier(Arc::new(MacOsOsFallbackOnlyNotifier));
             }
         }
         if let Some(engine) = cfg.restart_engine {
@@ -248,8 +262,10 @@ impl DaemonServer {
             })
         });
 
-        // Thread 4: Dedicated `operator_priority` (Type-5) worker (`H3` — never blocked by peer mail!).
+        // Thread 4: Dedicated `operator_priority` (Type-5) worker (`H3`, `H4` — never blocked by
+        // peer mail and reconciles sleep offsets before any expiry/claim/commit!).
         {
+            let broker_rec = Arc::clone(&broker);
             let worker = DeliveryWorker::new(
                 Arc::clone(broker.store()),
                 Arc::clone(broker.barrier()),
@@ -259,6 +275,9 @@ impl DaemonServer {
             )
             .with_clock(Arc::clone(broker.clock()))
             .with_probe(Arc::clone(broker.probe()))
+            .with_sleep_reconciler(Arc::new(move || {
+                broker_rec.ensure_sleep_reconciled().map(|_| ())
+            }))
             .with_lane_filter(Some(DeliveryLane::OperatorPriority));
             let broker_c = Arc::clone(&broker);
             let shut = Arc::clone(&shutdown);
@@ -274,8 +293,9 @@ impl DaemonServer {
             }));
         }
 
-        // Thread 5: `peer` lane worker + periodic retention sweep (`H3`, `H-B` — NEVER runs Codex reconcile!).
+        // Thread 5: `peer` lane worker + periodic retention sweep (`H3`, `H4`, `H-B`).
         {
+            let broker_rec = Arc::clone(&broker);
             let worker = DeliveryWorker::new(
                 Arc::clone(broker.store()),
                 Arc::clone(broker.barrier()),
@@ -285,6 +305,9 @@ impl DaemonServer {
             )
             .with_clock(Arc::clone(broker.clock()))
             .with_probe(Arc::clone(broker.probe()))
+            .with_sleep_reconciler(Arc::new(move || {
+                broker_rec.ensure_sleep_reconciled().map(|_| ())
+            }))
             .with_lane_filter(Some(DeliveryLane::Peer));
             let broker_c = Arc::clone(&broker);
             let shut = Arc::clone(&shutdown);
@@ -298,7 +321,9 @@ impl DaemonServer {
                         Ok(StepOutcome::Idle) | Err(_) => thread::sleep(poll),
                         Ok(_) => {}
                     }
-                    if last_sweep.elapsed() >= sweep_every {
+                    if last_sweep.elapsed() >= sweep_every
+                        && broker_c.ensure_sleep_reconciled().is_ok()
+                    {
                         let sweep_now = broker_c.now_secs();
                         let _ = broker_c.store().sweep_retention(sweep_now);
                         let _ = broker_c.store().sweep_gone_members(sweep_now);
@@ -343,6 +368,10 @@ impl DaemonServer {
             }));
         }
 
+        // Start durable alert dispatcher so any recovered `'queued'` alerts left by a prior crash
+        // are dispatched automatically with the production notifier/host runner (`Add-H2`).
+        broker.start_alert_dispatcher();
+
         Ok(Self {
             runtime_dir: cfg.runtime_dir,
             broker_sock,
@@ -381,15 +410,18 @@ impl DaemonServer {
         &self.plugin_hub
     }
 
-    /// Signals shutdown, joins background threads, and removes socket files cleanly.
+    /// Signals shutdown, joins RPC/worker producers FIRST (stopping new alert admission), then
+    /// drains the durable alert dispatcher cleanly before removing socket files (`Add-H2`).
     pub fn shutdown(mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.plugin_hub.signal_shutdown();
         self.broker.event_hub().signal_shutdown();
-        self.event_runner.shutdown();
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
+        self.broker
+            .shutdown_alert_dispatches(Duration::from_secs(5));
+        self.event_runner.shutdown();
         let _ = fs::remove_file(&self.broker_sock);
         let _ = fs::remove_file(&self.hook_sock);
         let _ = fs::remove_file(&self.plugin_sock);
@@ -401,10 +433,12 @@ impl Drop for DaemonServer {
         self.shutdown.store(true, Ordering::SeqCst);
         self.plugin_hub.signal_shutdown();
         self.broker.event_hub().signal_shutdown();
-        self.event_runner.shutdown();
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
+        self.broker
+            .shutdown_alert_dispatches(Duration::from_secs(5));
+        self.event_runner.shutdown();
         let _ = fs::remove_file(&self.broker_sock);
         let _ = fs::remove_file(&self.hook_sock);
         let _ = fs::remove_file(&self.plugin_sock);

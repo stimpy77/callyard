@@ -14,7 +14,7 @@ use callyard_hosts::{
 use callyard_notify::{AlertSoundPolicy, AlertUrgency, BasicAlert};
 use callyard_protocol::RestartCause;
 use callyard_store::{
-    DEFAULT_POST_BOOT_MONITOR_SECS, HostAttachmentRecord, PostBootOperatorSummary,
+    DEFAULT_POST_BOOT_MONITOR_SECS, HostAttachmentRecord, PostBootOperatorSummary, StoreError,
 };
 use uuid::Uuid;
 
@@ -32,6 +32,7 @@ const HOST_CLI_PROBE_INTERVAL_AWAKE_SECS: i64 = 5;
 struct ClockSample {
     wall: i64,
     awake: i64,
+    pending_post_boot_awake: i64,
     host_cli_probe_awake: Option<i64>,
     last_heartbeat_wall: Option<i64>,
 }
@@ -106,6 +107,7 @@ impl RestartEngine {
             sample: Mutex::new(ClockSample {
                 wall: initial_wall,
                 awake: initial_awake,
+                pending_post_boot_awake: 0,
                 host_cli_probe_awake: None,
                 last_heartbeat_wall: None,
             }),
@@ -203,6 +205,7 @@ impl RestartEngine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             s.wall = now;
             s.awake = awake;
+            s.pending_post_boot_awake = 0;
         }
 
         let daemon_uuid = Uuid::now_v7().to_string();
@@ -242,9 +245,85 @@ impl RestartEngine {
         self.tick_with_options(broker, false)
     }
 
+    /// Ensures the startup boot transition has succeeded before accepting a session registration
+    /// (`R10-#1`): if startup failed transiently due to SQLite lock contention, retries immediately
+    /// and returns `false` if the DB is still unavailable so the caller can reject `RegisterSession`
+    /// rather than registering onto a stale boot that a later tick would detach!
+    pub fn ensure_boot_transition_recorded(&self, broker: &Broker) -> bool {
+        if self.boot_transition_recorded.load(Ordering::SeqCst) {
+            return true;
+        }
+        let now = broker.clock().now_secs();
+        let awake = broker.clock().awake_secs();
+        let boot_id = broker.clock().boot_id();
+        let boot_epoch = broker.clock().boot_epoch_secs();
+        let _ = self.try_record_boot_transition(broker, &boot_id, boot_epoch, awake, now);
+        self.boot_transition_recorded.load(Ordering::SeqCst)
+    }
+
     /// Explicit restart probe (forces host CLI check immediately, used by `ProbeRestarts` RPC).
     pub fn probe_now(&self, broker: &Broker) -> RestartProbeSummary {
         self.tick_with_options(broker, true)
+    }
+
+    /// Serialized wake-reconciliation boundary (`H4`, `M2`):
+    /// - Holds `self.sample` across clock delta check, `apply_sleep_offset`, and sample
+    ///   advancement so concurrent `tick()`, `probe_now()`, workers, and deadline-sensitive RPCs
+    ///   can NEVER apply a sleep interval twice or expire deliveries/DND/mute before wake
+    ///   extension completes!
+    /// - Accumulates `pending_post_boot_awake` once per sample advance so transient SQLite
+    ///   errors can NEVER double-count elapsed awake time in post-boot monitors (`M2`).
+    ///
+    /// Lock ordering invariant: `RestartEngine::sample -> Store` (never acquires `DispatchBarrier`
+    /// or `EventStreamHub` while holding `self.sample`).
+    pub fn reconcile_sleep_if_needed(&self, broker: &Broker) -> Result<i64, StoreError> {
+        let mut wake_event_payload: Option<(i64, i64, i64, i64)> = None;
+        let sleep_gap = {
+            let mut s = self
+                .sample
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = broker.clock().now_secs();
+            let awake = broker.clock().awake_secs();
+            let wall_delta = now.saturating_sub(s.wall);
+            let awake_delta = awake.saturating_sub(s.awake).max(0);
+
+            if wall_delta > awake_delta.saturating_add(SLEEP_DETECT_THRESHOLD_SECS) {
+                let gap = wall_delta.saturating_sub(awake_delta);
+                // Keep `s` locked across `apply_sleep_offset` so no concurrent caller observes
+                // the same sleep jump (`M2`) and on error `s` remains untouched for retry!
+                broker.store().apply_sleep_offset(gap, now)?;
+                s.wall = now;
+                s.awake = awake;
+                s.pending_post_boot_awake = s.pending_post_boot_awake.saturating_add(awake_delta);
+                wake_event_payload = Some((gap, wall_delta, awake_delta, now));
+                gap
+            } else {
+                // Only advance `s.wall`/`s.awake` when awake time actually moved (or clock stepped
+                // backward), preserving small sub-threshold wall-only jumps until awake moves or
+                // the sleep threshold is crossed.
+                if awake_delta > 0 || now < s.wall {
+                    s.wall = now;
+                    s.awake = awake;
+                    s.pending_post_boot_awake =
+                        s.pending_post_boot_awake.saturating_add(awake_delta);
+                }
+                0
+            }
+        };
+
+        if let Some((gap, wall_delta, awake_delta, now)) = wake_event_payload {
+            broker.emit_event(
+                "system_wake_detected",
+                serde_json::json!({
+                    "sleep_gap_secs": gap,
+                    "wall_delta_secs": wall_delta,
+                    "awake_delta_secs": awake_delta,
+                }),
+                now,
+            );
+        }
+        Ok(sleep_gap)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -274,52 +353,79 @@ impl RestartEngine {
             }
         }
 
-        let (wall_delta, awake_delta, cli_interval_due, heartbeat_due) = {
+        // Serialized sleep-offset reconciliation FIRST (`H4`, `M2`): if `apply_sleep_offset`
+        // fails transiently, skip ALL deadline-dependent expiry, heartbeat, and awake-delta
+        // updates so the sleep gap is retried cleanly on the next tick!
+        let (woke_from_sleep, sleep_offset_failed) = match self.reconcile_sleep_if_needed(broker) {
+            Ok(gap) => {
+                summary.sleep_gap_secs = gap;
+                (gap > 0, false)
+            }
+            Err(err) => {
+                eprintln!(
+                    "callyard-daemon: apply_sleep_offset failed (will retry on next tick): {err}"
+                );
+                (true, true)
+            }
+        };
+
+        let now = broker.clock().now_secs();
+        let awake = broker.clock().awake_secs();
+
+        let (cli_interval_due, heartbeat_due) = {
             let mut s = self
                 .sample
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let wd = now.saturating_sub(s.wall);
-            let ad = awake.saturating_sub(s.awake).max(0);
             let due = s.host_cli_probe_awake.is_none_or(|prev| {
                 awake.saturating_sub(prev) >= HOST_CLI_PROBE_INTERVAL_AWAKE_SECS
             });
-            // Persist `last_daemon_alive_at` every 30s (well within the 120s shutdown window
-            // without forcing excessive idle FULLFSYNC writes, `R9-#4`).
-            let hb_due = s
-                .last_heartbeat_wall
-                .is_none_or(|prev| now.saturating_sub(prev) >= 30);
+            let hb_due = !sleep_offset_failed
+                && s.last_heartbeat_wall
+                    .is_none_or(|prev| now.saturating_sub(prev) >= 30);
             if hb_due {
                 s.last_heartbeat_wall = Some(now);
             }
-            s.wall = now;
-            s.awake = awake;
-            (wd, ad, due, hb_due)
+            (due, hb_due)
         };
         if heartbeat_due {
             let _ = broker.store().record_daemon_heartbeat(now);
         }
 
-        let mut woke_from_sleep = false;
-        if wall_delta > awake_delta.saturating_add(SLEEP_DETECT_THRESHOLD_SECS) {
-            let sleep_gap = wall_delta.saturating_sub(awake_delta);
-            if broker.store().apply_sleep_offset(sleep_gap, now).is_ok() {
-                woke_from_sleep = true;
-                summary.sleep_gap_secs = sleep_gap;
-                broker.emit_event(
-                    "system_wake_detected",
-                    serde_json::json!({
-                        "sleep_gap_secs": sleep_gap,
-                        "wall_delta_secs": wall_delta,
-                        "awake_delta_secs": awake_delta,
-                    }),
-                    now,
-                );
+        // Expire timed-out `brb` runs, timed per-member DND holds, and due sleep-aware Type-2
+        // reminders ONLY when wake sleep-offset reconciliation succeeded (`H4`, `M4-03`, `M4-04`)!
+        if !sleep_offset_failed {
+            let _ = broker.store().expire_timed_out_brb_runs(now);
+
+            if let Ok(expired_dnd) = broker.store().expire_dnd_members(now) {
+                for outcome in expired_dnd {
+                    broker.emit_event(
+                        "member_dnd_expired",
+                        serde_json::json!({
+                            "member": outcome.member_name,
+                            "conversation_id": outcome.conversation_id,
+                            "released_count": outcome.released_count,
+                            "expired_count": outcome.expired_count,
+                            "paused_preserved_count": outcome.paused_preserved_count,
+                        }),
+                        now,
+                    );
+                }
+            }
+            if let Ok(fired) = broker.store().fire_due_owed_reminders(now) {
+                for rem in fired {
+                    broker.emit_event(
+                        "owed_reminder_enqueued",
+                        serde_json::json!({
+                            "parent_short_id": rem.parent_short_id,
+                            "reminder_short_id": rem.reminder_short_id,
+                            "recipient": rem.recipient_name,
+                        }),
+                        now,
+                    );
+                }
             }
         }
-
-        // Expire timed-out `active` `brb` countdowns so stale runs don't stay `active` (`M4`).
-        let _ = broker.store().expire_timed_out_brb_runs(now);
 
         // Transition any `launching_then` run whose claiming terminal PID exited OR was reused (`M6`, `L4`).
         if let Ok(launching) = broker.store().list_launching_then_runs() {
@@ -369,7 +475,28 @@ impl RestartEngine {
             };
         }
 
-        summary.operator_summaries_sent = self.check_post_boot_monitors(broker, awake_delta, now);
+        if !sleep_offset_failed {
+            let consumed_awake = {
+                let mut s = self
+                    .sample
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let delta = s.pending_post_boot_awake;
+                s.pending_post_boot_awake = 0;
+                delta
+            };
+            if let Ok(sent) = self.try_check_post_boot_monitors(broker, consumed_awake, now) {
+                summary.operator_summaries_sent = sent;
+            } else {
+                // Restore unconsumed awake delta so retry accounts for it once (`M2`).
+                let mut s = self
+                    .sample
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                s.pending_post_boot_awake =
+                    s.pending_post_boot_awake.saturating_add(consumed_awake);
+            }
+        }
         summary
     }
 
@@ -616,20 +743,28 @@ impl RestartEngine {
     }
 
     fn check_post_boot_monitors(&self, broker: &Broker, awake_delta: i64, now: i64) -> usize {
-        let Ok(summaries) =
-            broker
-                .store()
-                .advance_post_boot_monitors(awake_delta, self.post_boot_window_secs, now)
-        else {
-            return 0;
-        };
+        self.try_check_post_boot_monitors(broker, awake_delta, now)
+            .unwrap_or(0)
+    }
+
+    fn try_check_post_boot_monitors(
+        &self,
+        broker: &Broker,
+        awake_delta: i64,
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        let summaries = broker.store().advance_post_boot_monitors(
+            awake_delta,
+            self.post_boot_window_secs,
+            now,
+        )?;
 
         let mut sent = 0usize;
         for summary in summaries {
             Self::dispatch_operator_summary(broker, &summary, now);
             sent += 1;
         }
-        sent
+        Ok(sent)
     }
 
     fn dispatch_operator_summary(broker: &Broker, summary: &PostBootOperatorSummary, now: i64) {
@@ -685,21 +820,43 @@ impl RestartEngine {
             now,
         );
 
-        // Dispatch the desktop alert on a background thread so `RegisterSession` NEVER blocks
-        // waiting up to 10s on `CallyardNotifier` (`M11`), and record the alert outcome in
-        // `event_log` (`L2`).
+        // Dispatch the normal post-boot summary on a background thread through `route_human_alert`
+        // (NEVER directly invoking Focus-allowed `dev.callyard.notifier` for non-urgent summaries,
+        // `ADR-0011`, `M1`), and record the alert outcome in `event_log` (`L2`).
         let notifier = Arc::clone(broker.notifier());
         let store = Arc::clone(broker.store());
         let event_hub = Arc::clone(broker.event_hub());
         let clock = Arc::clone(broker.clock());
         let run_id = summary.run_id.clone();
         let short_id = summary.short_id.clone();
+        let alert_id = alert.alert_id;
+        let alert_title = alert.title;
+        let alert_body = alert.body;
         std::thread::spawn(move || {
-            let outcome = notifier.send_alert(&alert);
+            let req = callyard_notify::RoutedAlertRequest {
+                alert_id,
+                sender_name: "operator".to_string(),
+                title: alert_title,
+                body: alert_body,
+                urgency: AlertUrgency::Normal,
+                configured_urgent_sound: AlertSoundPolicy::SystemDefault,
+                paired_audio_fallback_opt_in: false,
+                quiet_hours_active: false,
+                focus_bin: None,
+                focus_runtime_dir: None,
+                resume_cmd: None,
+                host_surface: None,
+            };
+            let routed = callyard_notify::route_human_alert(&req, None, notifier.as_ref());
             let done_now = clock.now_secs();
-            let (alert_ok, alert_error) = match outcome {
-                Ok(()) => (true, None),
-                Err(err) => (false, Some(err.to_string())),
+            let alert_ok = routed.delivered;
+            let alert_error = if routed.delivered {
+                None
+            } else {
+                routed
+                    .fallback_reason
+                    .or(routed.suppressed_reason)
+                    .or_else(|| Some(routed.route_taken.clone()))
             };
             let _ = event_hub.append_and_publish(
                 &store,
@@ -707,6 +864,7 @@ impl RestartEngine {
                 serde_json::json!({
                     "run_id": run_id,
                     "short_id": short_id,
+                    "route": routed.route_taken,
                     "alert_ok": alert_ok,
                     "alert_error": alert_error,
                 }),

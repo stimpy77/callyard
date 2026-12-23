@@ -208,6 +208,12 @@ pub trait OperatorProbe: Send + Sync {
     fn pid_start_time(&self, pid: u32) -> Option<i64> {
         process_start_time_secs(pid)
     }
+
+    /// Verifies that `pid` is a genuine `callyard` click-to-focus callback spawned directly by
+    /// `CallyardNotifier.app` outside `/tmp` with zero coding-agent ancestors (`M4-02`).
+    fn is_notifier_callback(&self, pid: u32) -> bool {
+        is_pid_notifier_callback(pid)
+    }
 }
 
 /// Production macOS/POSIX operator-terminal and process-ancestry probe.
@@ -244,6 +250,10 @@ impl OperatorProbe for OsOperatorProbe {
 
     fn pid_start_time(&self, pid: u32) -> Option<i64> {
         process_start_time_secs(pid)
+    }
+
+    fn is_notifier_callback(&self, pid: u32) -> bool {
+        is_pid_notifier_callback(pid)
     }
 }
 
@@ -1297,6 +1307,44 @@ pub fn is_pid_self_callyard_binary(pid: u32) -> bool {
         .ok()
         .zip(fs::canonicalize(&self_path).ok())
         .is_some_and(|(a, b)| a == b)
+}
+
+/// Verifies that `pid` is the genuine `callyard` binary spawned directly by a permanent
+/// `CallyardNotifier.app` bundle (outside `/tmp` and `/var/folders`) with zero coding-agent
+/// ancestors in its process chain (`M4-02`, `ADR-0011`).
+pub fn is_pid_notifier_callback(pid: u32) -> bool {
+    if !is_pid_self_callyard_binary(pid) {
+        return false;
+    }
+    let Ok(nodes) = collect_ancestry_nodes(pid) else {
+        return false;
+    };
+    if nodes.len() < 2 {
+        return false;
+    }
+    for node in &nodes {
+        if classify_agent_process_path_and_args(
+            node.exe_path.as_deref(),
+            &node.comm,
+            node.args.as_deref(),
+        )
+        .is_some()
+        {
+            return false;
+        }
+    }
+    let Some(parent_exe) = nodes[1].exe_path.as_deref() else {
+        return false;
+    };
+    let s = parent_exe.to_string_lossy();
+    if s.starts_with("/tmp/")
+        || s.starts_with("/private/tmp/")
+        || s.starts_with("/var/folders/")
+        || s.starts_with("/private/var/folders/")
+    {
+        return false;
+    }
+    s.ends_with("/CallyardNotifier.app/Contents/MacOS/CallyardNotifier")
 }
 
 /// Walks parent PIDs using sub-millisecond kernel syscalls (zero `ps` subprocesses) to locate

@@ -562,7 +562,7 @@ impl Store {
         now: i64,
     ) -> Result<usize, StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let revoked = Self::apply_guardrails_mode_in_tx(&tx, new_mode, consume_confirm, now)?;
         tx.commit()?;
         Ok(revoked)
@@ -599,7 +599,7 @@ impl Store {
         now: i64,
     ) -> Result<(), StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         Self::set_retention_days_in_tx(&tx, days, consume_confirm, now)?;
         tx.commit()?;
         Ok(())
@@ -661,7 +661,7 @@ impl Store {
         F: FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
     {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         if let Some(op_key) = op_id {
             let existing: Option<(String, String)> = tx
@@ -755,7 +755,7 @@ impl Store {
         allow_takeover: bool,
     ) -> Result<RegisteredAttachment, StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let existing_conv: Option<String> = tx
             .query_row(
@@ -1252,7 +1252,7 @@ impl Store {
         now: i64,
     ) -> Result<SessionEndOutcome, StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let conv_id: Option<String> = tx
             .query_row(
@@ -1509,7 +1509,7 @@ impl Store {
     /// if no other active attachment exists (`H3`).
     pub fn mark_attachment_offline(&self, attachment_id: &str, now: i64) -> Result<(), StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let conv_id: Option<String> = tx
             .query_row(
                 "SELECT conversation_id FROM attachments WHERE attachment_id = ?1",
@@ -1709,7 +1709,7 @@ impl Store {
         now: i64,
     ) -> Result<MembershipRecord, StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let rec = join_conversation_tx(&tx, conversation_id, name, description, reclaim, now)?;
         tx.commit()?;
         Ok(rec)
@@ -1974,12 +1974,21 @@ impl Store {
             [],
         )?;
 
+        // 0. Normalize expired timed DND (`dnd_until <= now`) INSIDE this transaction BEFORE
+        //    applying the pause/DND hold matrix so expired DND never preserves mail during
+        //    `resume --drop-held` (`Add-H1`), preserving any TTL expirations performed during
+        //    DND normalization in `ResumeOutcome.expired_count`.
+        let dnd_expired_count: usize = crate::m4_store::normalize_expired_dnd_tx(tx, now)?
+            .iter()
+            .map(|o| o.expired_count)
+            .sum();
+
         // 1. Expire any held deliveries (including `claimed` rows marked held during pause, `M9`)
         //    whose parent message TTL has elapsed.
         let expired_count = tx.execute(
             "UPDATE deliveries
-             SET status = 'expired', held_paused = 0, claim_owner = NULL, daemon_gen = NULL,
-                 expected_attachment_gen = NULL, updated_at = ?1
+             SET status = 'expired', held_paused = 0, held_dnd = 0, claim_owner = NULL,
+                 daemon_gen = NULL, expected_attachment_gen = NULL, updated_at = ?1
              WHERE lane = 'peer'
                AND status IN ('stored', 'claimed', 'failed_retryable')
                AND (held_paused = 1 OR (?2 = 1 AND held_dnd = 1))
@@ -1993,8 +2002,8 @@ impl Store {
         // 2. Drop any held deliveries whose recipient membership is no longer live.
         let departed_dropped = tx.execute(
             "UPDATE deliveries
-             SET status = 'dropped', held_paused = 0, claim_owner = NULL, daemon_gen = NULL,
-                 expected_attachment_gen = NULL, updated_at = ?1
+             SET status = 'dropped', held_paused = 0, held_dnd = 0, claim_owner = NULL,
+                 daemon_gen = NULL, expected_attachment_gen = NULL, updated_at = ?1
              WHERE lane = 'peer'
                AND status IN ('stored', 'claimed', 'failed_retryable')
                AND (held_paused = 1 OR (?2 = 1 AND held_dnd = 1))
@@ -2039,10 +2048,11 @@ impl Store {
                        AND held_dnd = 1",
                     [now],
                 )?;
+                let _ = crate::m4_store::sync_closed_request_obligations_tx(tx, now)?;
                 return Ok(ResumeOutcome {
                     released_count: 0,
                     dropped_count: departed_dropped + d,
-                    expired_count,
+                    expired_count: dnd_expired_count + expired_count,
                     dnd_preserved_count: preserved,
                 });
             };
@@ -2069,10 +2079,12 @@ impl Store {
             (released, departed_dropped, preserved)
         };
 
+        let _ = crate::m4_store::sync_closed_request_obligations_tx(tx, now)?;
+
         Ok(ResumeOutcome {
             released_count,
             dropped_count,
-            expired_count,
+            expired_count: dnd_expired_count + expired_count,
             dnd_preserved_count,
         })
     }
@@ -2082,7 +2094,7 @@ impl Store {
     /// or displacing a new owner (`SPEC.md` L117, `M2b-02`).
     pub fn sweep_gone_members(&self, now: i64) -> Result<usize, StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let cutoff = now.saturating_sub(DEFAULT_GONE_AFTER_DAYS.saturating_mul(86_400));
 
         let mut stmt = tx.prepare(
@@ -2119,7 +2131,10 @@ impl Store {
             // Close open obligations for 30-day-gone recipients so old bodies aren't pinned forever (`Low #2`).
             tx.execute(
                 "UPDATE request_obligations
-                 SET state = 'closed_unreplied', updated_at = ?1
+                 SET state = 'closed_unreplied',
+                     closed_reason = COALESCE(closed_reason, 'member_gone'),
+                     reminder_due_at = NULL,
+                     updated_at = ?1
                  WHERE recipient_conv_id = ?2 AND recipient_epoch = ?3 AND state = 'open'",
                 params![now, cid, epoch],
             )?;
@@ -2136,7 +2151,7 @@ impl Store {
         now: i64,
     ) -> Result<MembershipRecord, StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let rec = leave_conversation_tx(&tx, conversation_id, now)?;
         tx.commit()?;
         Ok(rec)
@@ -2194,14 +2209,20 @@ impl Store {
 
     /// Lists all active and offline members with full `SPEC.md` directory fields & isolation classification.
     pub fn list_members(&self) -> Result<Vec<MemberSummary>, StoreError> {
-        let conn = self.lock()?;
-        let machine_id: String = conn
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        Self::list_members_tx(&tx)
+    }
+
+    /// Lists all active and offline members inside an existing SQLite transaction (`M4`).
+    pub(crate) fn list_members_tx(tx: &Transaction<'_>) -> Result<Vec<MemberSummary>, StoreError> {
+        let machine_id: String = tx
             .query_row("SELECT value FROM meta WHERE key = 'machine_id'", [], |r| {
                 r.get(0)
             })
             .optional()?
             .unwrap_or_default();
-        let mut stmt = conn.prepare(
+        let mut stmt = tx.prepare(
             "SELECT m.name, m.description, m.status, c.harness,
                     COALESCE(a.harness_version, 'unknown'),
                     COALESCE(a.sandbox_mode, 'default'),
@@ -2211,7 +2232,9 @@ impl Store {
                     c.model, c.git_branch,
                     COALESCE(a.state, CASE WHEN m.status = 'offline' THEN 'offline' ELSE 'idle' END),
                     m.joined_at,
-                    COALESCE(a.updated_at, c.updated_at, m.joined_at)
+                    COALESCE(a.updated_at, c.updated_at, m.joined_at),
+                    m.dnd_until,
+                    m.urgent_allowed
              FROM memberships m
              JOIN conversations c ON c.conversation_id = m.conversation_id
              LEFT JOIN attachments a ON a.conversation_id = m.conversation_id AND a.active = 1
@@ -2245,6 +2268,8 @@ impl Store {
                     attachment_state: r.get(14)?,
                     joined_at: r.get(15)?,
                     last_seen_at: r.get(16)?,
+                    dnd_until: r.get(17)?,
+                    urgent_allowed: r.get::<_, i64>(18)? != 0,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2288,7 +2313,7 @@ impl Store {
     /// Increments `compaction_epoch` for a joined conversation (`ADR-0009`).
     pub fn record_compaction(&self, conversation_id: &str) -> Result<i64, StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let updated = tx.execute(
             "UPDATE memberships
              SET compaction_epoch = compaction_epoch + 1
@@ -2333,7 +2358,7 @@ impl Store {
     /// Advances `guidance_delivered_epoch` monotonically after post-compaction guidance delivery.
     pub fn ack_guidance(&self, conversation_id: &str, epoch: i64) -> Result<i64, StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE memberships
              SET guidance_delivered_epoch = MAX(guidance_delivered_epoch, ?1)
@@ -3117,12 +3142,12 @@ impl Store {
         };
 
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        // Expire any stale undelivered rows for this recipient before listing inbox (`M10`).
-        tx.execute(
+        // Expire any stale undelivered rows for this recipient before listing inbox (`M10`, `M3`).
+        let expired_inbox = tx.execute(
             "UPDATE deliveries
-             SET status = 'expired', updated_at = ?1
+             SET status = 'expired', held_paused = 0, held_dnd = 0, updated_at = ?1
              WHERE recipient_conv_id = ?2
                AND recipient_epoch = ?3
                AND status IN ('stored', 'failed_retryable')
@@ -3132,6 +3157,14 @@ impl Store {
                )",
             params![now, conv_id, epoch],
         )?;
+        if expired_inbox > 0 {
+            let _ = crate::m4_store::sync_closed_request_obligations_tx(&tx, now)?;
+        }
+
+        // Auto-drop any unsubmitted stale Type-2 owed reminders whose parent request was already
+        // replied, closed, or expired so `callyard inbox` never serves obsolete reminders (`H2`).
+        let _ =
+            crate::m4_store::drop_stale_owed_reminders_for_recipient_tx(&tx, conv_id, epoch, now)?;
 
         let total_matching = usize::try_from(tx.query_row(
             "WITH ranked AS (
@@ -3391,7 +3424,7 @@ impl Store {
         now: i64,
     ) -> Result<RecoveryReport, StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let reclaimed_to_stored = tx.execute(
             "UPDATE deliveries
@@ -3417,6 +3450,10 @@ impl Store {
                AND (daemon_gen IS NULL OR daemon_gen < ?2)",
             params![now, new_daemon_gen],
         )?;
+
+        // Also mark any in-flight `'dispatching'` alerts as `'dispatch_uncertain'` on crash
+        // recovery so external OS/host notifications are never auto-replayed (`Add-H2`).
+        let _ = Self::recover_alerts_on_startup_tx(&tx, now)?;
 
         tx.commit()?;
         Ok(RecoveryReport {
@@ -3445,10 +3482,10 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let lane_param = lane_filter.map(DeliveryLane::as_str);
 
-        // Expire any stale un-claimed deliveries whose message TTL has elapsed (`SPEC.md` L36/L45, `M10`).
+        // Expire any stale un-claimed deliveries whose message TTL has elapsed (`SPEC.md` L36/L45, `M10`, `M3`).
         let expired_now = tx.execute(
             "UPDATE deliveries
-             SET status = 'expired', updated_at = ?1
+             SET status = 'expired', held_paused = 0, held_dnd = 0, updated_at = ?1
              WHERE status IN ('stored', 'failed_retryable')
                AND EXISTS (
                    SELECT 1 FROM messages m
@@ -3456,6 +3493,9 @@ impl Store {
                )",
             [now],
         )?;
+        if expired_now > 0 {
+            let _ = crate::m4_store::sync_closed_request_obligations_tx(&tx, now)?;
+        }
 
         let yard_paused: bool = tx
             .query_row("SELECT value FROM meta WHERE key = 'paused'", [], |r| {
@@ -3471,7 +3511,8 @@ impl Store {
 
         // Find the first eligible unheld, non-inbox-fetched delivery for an active membership with
         // an active attachment, prioritizing `operator_priority` and fresh/least-recently-tried mail.
-        // Peer deliveries are blocked whenever `yard_paused == true`, while `operator_priority` bypasses pause!
+        // Peer deliveries are blocked whenever `yard_paused == true` OR `m.dnd_until > now`,
+        // while `operator_priority` bypasses both pause and DND (`H1`)!
         let candidate: Option<(String, String, i64, String, i64, i64, String, i64, i64)> = tx
             .query_row(
                 "SELECT d.delivery_id, d.recipient_conv_id, d.recipient_epoch, d.lane,
@@ -3485,7 +3526,7 @@ impl Store {
                    AND d.held_paused = 0
                    AND d.held_dnd = 0
                    AND d.inbox_fetched_at IS NULL
-                   AND (d.lane = 'operator_priority' OR ?3 = 0)
+                   AND (d.lane = 'operator_priority' OR (?3 = 0 AND (m.dnd_until IS NULL OR m.dnd_until <= ?1)))
                    AND (?2 IS NULL OR d.lane = ?2)
                    AND (
                        d.status = 'stored'
@@ -3703,7 +3744,7 @@ impl Store {
     ) -> Result<bool, StoreError> {
         type AttemptingRow = (String, i64, String, String, String, i64, i64, Option<i64>);
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let row: Option<AttemptingRow> = tx
             .query_row(
@@ -3746,7 +3787,7 @@ impl Store {
             return Ok(false);
         }
 
-        // Fence out expired deliveries before native submission (`M2b`).
+        // Fence out expired deliveries before native submission (`M2b`, `M3`).
         let expired: bool = tx
             .query_row(
                 "SELECT expires_at <= ?1 FROM messages WHERE msg_id = ?2",
@@ -3757,11 +3798,20 @@ impl Store {
         if expired {
             tx.execute(
                 "UPDATE deliveries
-                 SET status = 'expired', claim_owner = NULL, daemon_gen = NULL,
-                     expected_attachment_gen = NULL, updated_at = ?1
+                 SET status = 'expired', held_paused = 0, held_dnd = 0, claim_owner = NULL,
+                     daemon_gen = NULL, expected_attachment_gen = NULL, updated_at = ?1
                  WHERE delivery_id = ?2 AND status = 'claimed'",
                 params![now, delivery_id],
             )?;
+            let _ = crate::m4_store::sync_closed_request_obligations_tx(&tx, now)?;
+            tx.commit()?;
+            return Ok(false);
+        }
+
+        // Atomic pre-submission guard for Type-2 owed reminders INSIDE the same IMMEDIATE tx as
+        // `commit_attempting` so a concurrent reply can NEVER commit between the check and
+        // `status = 'attempting'` (`H2`, `M4-04`)!
+        if crate::m4_store::drop_if_stale_owed_reminder_tx(&tx, delivery_id, &msg_id, now)? {
             tx.commit()?;
             return Ok(false);
         }
@@ -3774,24 +3824,36 @@ impl Store {
                 .optional()?
                 .as_deref()
                 == Some("1");
+        let member_dnd_active = lane_str == "peer"
+            && tx
+                .query_row(
+                    "SELECT m.dnd_until FROM memberships m
+                     WHERE m.conversation_id = ?1 AND m.epoch = ?2",
+                    params![conv_id, epoch],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten()
+                .is_some_and(|u| u > now);
 
-        // If paused, held, or fetched via inbox after claim, cleanly revert `claimed -> stored` (`M1`, `M2`, `M2b-04`, `M9`).
-        // If `yard_paused` is FALSE while `held_paused` was left stale on a `claimed` row, clear `held_paused` (`M9`)!
+        // Revalidate BOTH live `yard_paused` and live `memberships.dnd_until > now` inside
+        // `commit_attempting` (`H1`, `M1`, `M2`, `M2b-04`, `M9`).
         let effective_held_paused = i64::from(yard_paused);
-        if yard_paused || held_dnd != 0 || inbox_fetched_at.is_some() {
+        let effective_held_dnd = i64::from(member_dnd_active);
+        if yard_paused || member_dnd_active || inbox_fetched_at.is_some() {
             tx.execute(
                 "UPDATE deliveries
-                 SET status = 'stored', held_paused = ?1, claim_owner = NULL, daemon_gen = NULL,
-                     expected_attachment_gen = NULL, updated_at = ?2
-                 WHERE delivery_id = ?3 AND status = 'claimed'",
-                params![effective_held_paused, now, delivery_id],
+                 SET status = 'stored', held_paused = ?1, held_dnd = ?2, claim_owner = NULL,
+                     daemon_gen = NULL, expected_attachment_gen = NULL, updated_at = ?3
+                 WHERE delivery_id = ?4 AND status = 'claimed'",
+                params![effective_held_paused, effective_held_dnd, now, delivery_id],
             )?;
             tx.commit()?;
             return Ok(false);
         }
-        if held_paused != 0 {
+        if held_paused != 0 || held_dnd != 0 {
             tx.execute(
-                "UPDATE deliveries SET held_paused = 0, updated_at = ?1
+                "UPDATE deliveries SET held_paused = 0, held_dnd = 0, updated_at = ?1
                  WHERE delivery_id = ?2 AND status = 'claimed'",
                 params![now, delivery_id],
             )?;
@@ -3891,7 +3953,7 @@ impl Store {
         now: i64,
     ) -> Result<DeliveryStatus, StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let cur: Option<String> = tx
             .query_row(
@@ -3914,6 +3976,7 @@ impl Store {
                  WHERE delivery_id = ?3",
                 params![native_corr_id, now, delivery_id],
             )?;
+            let _ = crate::m4_store::start_owed_reminder_clock_tx(&tx, delivery_id, now)?;
             tx.commit()?;
             return Ok(DeliveryStatus::Accepted);
         }
@@ -3950,11 +4013,13 @@ impl Store {
                 "delivery `{delivery_id}` was not in `attempting` for attempt `{attempt_id}` (status={cur_status:?})"
             )));
         }
+        let _ = crate::m4_store::start_owed_reminder_clock_tx(&tx, delivery_id, now)?;
         tx.commit()?;
         Ok(DeliveryStatus::Accepted)
     }
 
     /// Records a retryable pre-submission error (`Attempting -> FailedRetryable`), never overwriting `Replied`.
+    #[allow(clippy::too_many_lines)]
     pub fn record_attempt_retryable(
         &self,
         delivery_id: &str,
@@ -3964,7 +4029,7 @@ impl Store {
         now: i64,
     ) -> Result<DeliveryStatus, StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let row: Option<(String, String, i64)> = tx
             .query_row(
@@ -4015,10 +4080,11 @@ impl Store {
             (DeliveryStatus::FailedRetryable, "failed_retryable")
         };
 
-        // If the yard is currently paused and this is a peer delivery, mark `held_paused = 1`
-        // so `resume --drop-held` catches failed in-flight retries (`Low #4`).
-        let mark_held_paused: i64 = if recipient_left {
-            0
+        // Recompute BOTH orthogonal hold flags (`held_paused`, `held_dnd`) from current global
+        // pause state and live `memberships.dnd_until > now` so enabling DND or pause between
+        // native handoff and a retryable NACK NEVER loses holds (`H1`, `Low #4`)!
+        let (mark_held_paused, mark_held_dnd): (i64, i64) = if recipient_left {
+            (0, 0)
         } else {
             let is_peer_and_paused: bool = tx
                 .query_row(
@@ -4028,13 +4094,29 @@ impl Store {
                     |r| r.get(0),
                 )
                 .unwrap_or(false);
-            i64::from(is_peer_and_paused)
+            let is_peer_and_dnd: bool = tx
+                .query_row(
+                    "SELECT d.lane = 'peer' AND EXISTS(
+                         SELECT 1 FROM memberships m
+                         WHERE m.conversation_id = d.recipient_conv_id
+                           AND m.epoch = d.recipient_epoch
+                           AND m.status IN ('active', 'offline')
+                           AND m.dnd_until IS NOT NULL
+                           AND m.dnd_until > ?2
+                     )
+                     FROM deliveries d WHERE d.delivery_id = ?1",
+                    params![delivery_id, now],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            (i64::from(is_peer_and_paused), i64::from(is_peer_and_dnd))
         };
 
         let updated = tx.execute(
             "UPDATE deliveries
              SET status = ?1,
-                 held_paused = CASE WHEN ?7 = 1 THEN 1 ELSE held_paused END,
+                 held_paused = ?7,
+                 held_dnd = ?8,
                  claim_owner = NULL,
                  next_retry_at = ?2,
                  last_error = ?3,
@@ -4053,13 +4135,17 @@ impl Store {
                 now,
                 delivery_id,
                 attempt_id,
-                mark_held_paused
+                mark_held_paused,
+                mark_held_dnd
             ],
         )?;
         if updated != 1 {
             return Err(StoreError::InvalidState(format!(
                 "delivery `{delivery_id}` was not in `attempting` for attempt `{attempt_id}` (status={cur_status:?})"
             )));
+        }
+        if recipient_left {
+            let _ = crate::m4_store::sync_closed_request_obligations_tx(&tx, now)?;
         }
         tx.commit()?;
         Ok(target_status)
@@ -4075,7 +4161,7 @@ impl Store {
         now: i64,
     ) -> Result<DeliveryStatus, StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let cur: Option<String> = tx
             .query_row(
@@ -4092,7 +4178,8 @@ impl Store {
         if cur_status == DeliveryStatus::Accepted {
             // A late `/ack` or `UserPromptSubmit` (`ObservePrompt`) already proved acceptance
             // in the window between worker timeout and `record_attempt_unknown` (`Medium 9`):
-            // preserve `Accepted` while still recording `uncertain_attempt_id`!
+            // preserve `Accepted` while recording `uncertain_attempt_id`, AND immediately disarm
+            // any open Type-2 reminder + drop any unsubmitted reminder delivery (`H3`)!
             tx.execute(
                 "UPDATE deliveries
                  SET uncertain_attempt_id = COALESCE(uncertain_attempt_id, ?1),
@@ -4101,6 +4188,11 @@ impl Store {
                      updated_at = ?2
                  WHERE delivery_id = ?3",
                 params![attempt_id, now, delivery_id],
+            )?;
+            let _ = crate::m4_store::disarm_owed_reminder_for_uncertain_delivery_tx(
+                &tx,
+                delivery_id,
+                now,
             )?;
             tx.commit()?;
             return Ok(DeliveryStatus::Accepted);
@@ -4140,6 +4232,9 @@ impl Store {
                 "delivery `{delivery_id}` was not in `attempting` for attempt `{attempt_id}` (status={cur_status:?})"
             )));
         }
+        crate::m4_store::suppress_owed_reminder_on_unknown_tx(&tx, delivery_id, now)?;
+        let _ =
+            crate::m4_store::disarm_owed_reminder_for_uncertain_delivery_tx(&tx, delivery_id, now)?;
         tx.commit()?;
         Ok(DeliveryStatus::Unknown)
     }
@@ -4149,7 +4244,11 @@ impl Store {
     ///
     /// Rejects any observation that does not match the exact `(delivery_id, attempt_id,
     /// recipient_conv_id, recipient_epoch, rendered_envelope_sha256)`.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::type_complexity
+    )]
     pub fn observe_delivery_attempt(
         &self,
         delivery_id: &str,
@@ -4168,7 +4267,7 @@ impl Store {
         }
 
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let row: Option<(
             String,
@@ -4262,6 +4361,16 @@ impl Store {
                 delivery_id
             ],
         )?;
+        // If live `UserPromptSubmit` (`ObservePrompt`) proved delivery BEFORE the plugin HTTP `/ack`
+        // arrived (`Attempting -> Accepted` with `uncertain_attempt_id IS NULL`), start the Type-2
+        // reminder clock cleanly; `Unknown -> Accepted` NEVER starts it (`start_owed_reminder_clock_tx`
+        // enforces `uncertain_attempt_id IS NULL`).
+        if cur_status == DeliveryStatus::Attempting
+            && next_status == DeliveryStatus::Accepted
+            && uncertain_attempt_id.is_none()
+        {
+            let _ = crate::m4_store::start_owed_reminder_clock_tx(&tx, delivery_id, now)?;
+        }
 
         tx.commit()?;
         Ok((next_status, uncertain_attempt_id))
@@ -4349,7 +4458,7 @@ impl Store {
         const MAX_PENDING_PER_KIND: usize = 8;
 
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         tx.execute(
             "UPDATE pending_confirmations SET status = 'expired'
@@ -4530,7 +4639,7 @@ impl Store {
         now: i64,
     ) -> Result<(String, String), StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let res = Self::confirm_pending_tx(&tx, confirmation_id, operator_pid, now)?;
         tx.commit()?;
         Ok(res)
@@ -4598,7 +4707,7 @@ impl Store {
         now: i64,
     ) -> Result<(), StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         Self::consume_confirmation_tx(&tx, confirmation_id, action_kind, binding_sha256, now)?;
         tx.commit()?;
         Ok(())
@@ -4677,7 +4786,7 @@ impl Store {
     /// when returning to `standard` guardrails (`ADR-0004`).
     pub fn revoke_non_standard_grants(&self, now: i64) -> Result<usize, StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let passes = tx.execute(
             "UPDATE operator_passes
              SET revoked_at = ?1
@@ -4798,17 +4907,27 @@ impl Store {
         after_seq: i64,
         limit: usize,
     ) -> Result<(Vec<EventLogEntry>, i64, usize), StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        Self::poll_event_log_tx(&tx, after_seq, limit)
+    }
+
+    /// Polls persisted monotonic `event_log` entries inside an existing transaction (`M4`).
+    pub(crate) fn poll_event_log_tx(
+        tx: &Transaction<'_>,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<(Vec<EventLogEntry>, i64, usize), StoreError> {
         const MAX_EVENT_POLL_PAGE_BYTES: usize = 512 * 1024;
         const MAX_SINGLE_EVENT_PAYLOAD_BYTES: usize = 64 * 1024;
 
-        let conn = self.lock()?;
         let capped_limit = i64::try_from(limit.clamp(1, 500)).unwrap_or(500);
-        let max_row_seq: i64 = conn
+        let max_row_seq: i64 = tx
             .query_row("SELECT COALESCE(MAX(seq), 0) FROM event_log", [], |r| {
                 r.get(0)
             })
             .unwrap_or(0);
-        let sqlite_seq_ever: i64 = conn
+        let sqlite_seq_ever: i64 = tx
             .query_row(
                 "SELECT seq FROM sqlite_sequence WHERE name = 'event_log'",
                 [],
@@ -4819,14 +4938,14 @@ impl Store {
             .flatten()
             .unwrap_or(0);
         let latest_seq = max_row_seq.max(sqlite_seq_ever);
-        let min_seq: Option<i64> = conn
+        let min_seq: Option<i64> = tx
             .query_row("SELECT MIN(seq) FROM event_log", [], |r| r.get(0))
             .optional()?
             .flatten();
 
         let gap_dropped = match min_seq {
-            Some(min_s) if after_seq > 0 && min_s > after_seq + 1 => {
-                usize::try_from(min_s - (after_seq + 1)).unwrap_or(usize::MAX)
+            Some(min_s) if after_seq > 0 && min_s > after_seq.saturating_add(1) => {
+                usize::try_from(min_s - after_seq.saturating_add(1)).unwrap_or(usize::MAX)
             }
             None if after_seq > 0 && latest_seq > after_seq => {
                 usize::try_from(latest_seq - after_seq).unwrap_or(usize::MAX)
@@ -4834,7 +4953,7 @@ impl Store {
             _ => 0,
         };
 
-        let mut stmt = conn.prepare(
+        let mut stmt = tx.prepare(
             "SELECT seq, event_kind, payload_json, created_at
              FROM event_log
              WHERE seq > ?1
@@ -5008,7 +5127,7 @@ impl Store {
         now_epoch_secs: i64,
     ) -> Result<RetentionSweepSummary, StoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let retention_days: u32 = tx
             .query_row(
@@ -5099,6 +5218,8 @@ impl Store {
             "DELETE FROM pending_clear_lineage WHERE ended_at <= ?1",
             [now_epoch_secs.saturating_sub(3600)],
         )?;
+        let _ = tx.execute("DELETE FROM alerts WHERE created_at < ?1", [cutoff])?;
+        let _ = crate::m4_store::sync_closed_request_obligations_tx(&tx, now_epoch_secs)?;
         let event_log_deleted =
             tx.execute("DELETE FROM event_log WHERE created_at < ?1", [cutoff])?;
         // Purge old `registry_events.payload_json` and old `brb_responses.resume_note` under the
@@ -5660,7 +5781,10 @@ fn leave_conversation_tx(
     // Close open request obligations as `closed_unreplied` when recipient departs.
     tx.execute(
         "UPDATE request_obligations
-         SET state = 'closed_unreplied', updated_at = ?1
+         SET state = 'closed_unreplied',
+             closed_reason = COALESCE(closed_reason, 'member_left'),
+             reminder_due_at = NULL,
+             updated_at = ?1
          WHERE recipient_conv_id = ?2 AND recipient_epoch = ?3 AND state = 'open'",
         params![now, conversation_id, rec.epoch],
     )?;

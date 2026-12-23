@@ -2366,17 +2366,363 @@ check_m3() {
   check_evidence_redacted
 }
 
+validate_m4_live_results_json() {
+  local json_path="${1:-docs/evidence/M4/live-results.json}"
+  local ev_dir="${2:-docs/evidence/M4}"
+  local enforce_bin_sha="${3:-1}"
+  local target_ms="${4:-${MILESTONE:-m4}}"
+  local notifier_bin_arg="${5:-$HOME/.local/share/callyard/CallyardNotifier.app/Contents/MacOS/CallyardNotifier}"
+  local manifest_override="${6:-}"
+  validate_live_results_json "$json_path" "$ev_dir" 4
+  python3 - "$json_path" "$ev_dir" "$enforce_bin_sha" "$target_ms" "$notifier_bin_arg" "$manifest_override" <<'PY' || fail "M4 typed live-results.json verification failed for $json_path"
+import hashlib, json, os, platform, re, sys
+from pathlib import Path
+
+path, ev_dir_str, enforce_bin_sha, target_ms, notifier_bin_str, manifest_override = sys.argv[1:7]
+ev_dir = Path(ev_dir_str)
+with open(path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+by_id = {rec["case_id"]: rec for rec in data}
+
+required_bool_obs = {
+    "m4-live-swift-notifier-and-focus-policy": (
+        "adhoc_codesign_verified",
+        "entitlement_zero_restricted_bytes",
+        "separated_qualification_fields",
+        "configurable_sound_non_sosumi_verified",
+        "focus_off_delivered",
+        "focus_on_allowed_delivered",
+        "focus_on_denied_banner_suppressed",
+        "focus_on_denied_paired_audio_verified",
+        "focus_on_denied_policy_verified",
+    ),
+    "m4-live-alerts-routing-controls-and-stale-click-safety": (
+        "configurable_sound_set_non_sosumi",
+        "cmux2_normal_alert_bypassed_pause_and_dnd",
+        "urgent_acl_oob_confirmed_in_standard",
+        "per_conversation_10s_coalescing_verified",
+        "mute_suppressed_and_restored",
+        "quiet_hours_silenced_urgent",
+        "live_click_to_focus_verified",
+        "offline_click_refused_with_resume_cmd",
+        "reused_same_surface_click_refused_zero_wrong_focus",
+        "notifier_callback_exec_verified",
+    ),
+    "m4-live-dnd-four-way-and-owed-single-reminder": (
+        "resume_preserved_dnd_held_mail",
+        "paused_only_released_while_dnd_remained_held",
+        "dnd_off_released_held_mail",
+        "resume_drop_held_and_include_dnd_verified",
+        "owed_single_reminder_fired_once_for_accepted_only",
+        "owed_reminder_delivered_to_recipient",
+    ),
+    "m4-live-watch-cmux2-dock-plain-tty-and-peer-acl": (
+        "cmux2_narrow_dock_watch_rendered_yolo_and_state",
+        "narrow_stacked_layout_rendered",
+        "live_event_updated_watch_frame",
+        "plain_wide_terminal_watch_rendered",
+        "joined_peer_watch_denied",
+    ),
+}
+
+def die(msg):
+    print(f"FAIL: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+def is_sha256(val):
+    return isinstance(val, str) and len(val) == 64 and all(c in "0123456789abcdef" for c in val)
+
+missing_cases = sorted(set(required_bool_obs) - set(by_id))
+if missing_cases:
+    die(f"missing required M4 live cases: {missing_cases}")
+
+for cid, bool_keys in required_bool_obs.items():
+    obs = by_id[cid].get("observations")
+    if not isinstance(obs, dict):
+        die(f"case '{cid}' requires non-empty observations object")
+    for k in bool_keys:
+        if obs.get(k) is not True:
+            die(f"case '{cid}' requires observations.{k} === true (got {obs.get(k)!r})")
+
+# Case 3 strict integer invariants (`M6`): reminder count == 1 & fresh non-vacuous drop-held counts!
+c3_obs = by_id["m4-live-dnd-four-way-and-owed-single-reminder"]["observations"]
+rem_cnt = c3_obs.get("owed_reminder_rows_count")
+if type(rem_cnt) is not int or rem_cnt != 1:
+    die(f"case 3 requires strict integer observations.owed_reminder_rows_count == 1 (got {rem_cnt!r})")
+for k, min_val, exact_zero in (
+    ("drop_held_dropped_count", 1, False),
+    ("drop_held_dnd_preserved_count", 1, False),
+    ("drop_include_dnd_dropped_count", 1, False),
+    ("drop_include_dnd_dnd_preserved_count", 0, True),
+):
+    val = c3_obs.get(k)
+    if type(val) is not int or (exact_zero and val != 0) or (not exact_zero and val < min_val):
+        die(f"case 3 requires valid integer observations.{k} (got {val!r})")
+
+# Case 4 strict narrow cmux 2 Dock column bounds (`M5`: 36..=48 cols, never wide 124-col capture)!
+c4_obs = by_id["m4-live-watch-cmux2-dock-plain-tty-and-peer-acl"]["observations"]
+dock_cols = c4_obs.get("cmux2_dock_cols")
+if type(dock_cols) is not int or not (36 <= dock_cols <= 48):
+    die(f"case 4 requires strict integer observations.cmux2_dock_cols in 36..=48 (got {dock_cols!r})")
+
+if os.environ.get("CALLYARD_SKIP_BIN_SHA_MATCH"):
+    die("CALLYARD_SKIP_BIN_SHA_MATCH env bypass is forbidden")
+
+# Require consistent triple SHA-256 provenance across ALL 4 cases (`H8`)!
+ref_callyard_sha = by_id["m4-live-swift-notifier-and-focus-policy"]["observations"].get("callyard_bin_sha256")
+ref_notifier_sha = by_id["m4-live-swift-notifier-and-focus-policy"]["observations"].get("notifier_bin_sha256")
+ref_probe_sha = by_id["m4-live-swift-notifier-and-focus-policy"]["observations"].get("probe_script_sha256")
+for name, sha in (
+    ("callyard_bin_sha256", ref_callyard_sha),
+    ("notifier_bin_sha256", ref_notifier_sha),
+    ("probe_script_sha256", ref_probe_sha),
+):
+    if not is_sha256(sha):
+        die(f"case 1 requires 64-hex observations.{name} (got {sha!r})")
+
+for cid in required_bool_obs:
+    obs = by_id[cid]["observations"]
+    for name, expected in (
+        ("callyard_bin_sha256", ref_callyard_sha),
+        ("notifier_bin_sha256", ref_notifier_sha),
+        ("probe_script_sha256", ref_probe_sha),
+    ):
+        val = obs.get(name)
+        if not is_sha256(val):
+            die(f"{cid} requires 64-hex observations.{name} (got {val!r})")
+        if val != expected:
+            die(f"{cid} observations.{name} ({val}) disagrees with case 1 ({expected}); mixed-build evidence forbidden (H8)")
+
+# Independent phase provenance & trace preservation checks (`H8`)!
+auto_phase_path = ev_dir / "automated-phase.json"
+focus_phase_path = ev_dir / "focus-phase.json"
+for pname, ppath in (("automated-phase.json", auto_phase_path), ("focus-phase.json", focus_phase_path)):
+    if not ppath.is_file():
+        die(f"missing required M4 phase provenance file: {ppath} (H8)")
+    pdoc = json.loads(ppath.read_text(encoding="utf-8"))
+    prov = pdoc.get("provenance") if isinstance(pdoc, dict) else None
+    if not isinstance(prov, dict):
+        die(f"{pname} missing provenance object (H8)")
+    for key, expected in (
+        ("callyard_bin_sha256", ref_callyard_sha),
+        ("notifier_bin_sha256", ref_notifier_sha),
+        ("probe_script_sha256", ref_probe_sha),
+    ):
+        if prov.get(key) != expected:
+            die(f"{pname} provenance.{key} ({prov.get(key)}) does not match live-results.json ({expected}); mixed-build phases forbidden (H8)")
+
+auto_doc = json.loads(auto_phase_path.read_text(encoding="utf-8"))
+c1_auto = auto_doc.get("case1_automated")
+if not isinstance(c1_auto, dict) or c1_auto.get("all_passed") is not True:
+    die("automated-phase.json case1_automated.all_passed must be true (H8)")
+for k in (
+    "signing_ok",
+    "codesign_adhoc_present",
+    "entitlement_zero_restricted_bytes",
+    "separated_qualification_fields",
+    "configurable_sound_non_sosumi_verified",
+):
+    if c1_auto.get(k) is not True:
+        die(f"automated-phase.json case1_automated.{k} must be true (got {c1_auto.get(k)!r}) (H8)")
+if c1_auto.get("codesign_entitlements_rc") != 0:
+    die(f"automated-phase.json case1_automated.codesign_entitlements_rc must be 0 (got {c1_auto.get('codesign_entitlements_rc')!r}) (H8)")
+if c1_auto.get("notifier_bin_sha256") != ref_notifier_sha:
+    die("automated-phase.json case1_automated.notifier_bin_sha256 diverges from live-results.json (H8)")
+
+# Complete structured equality between recorded automated Cases 2-4 and merged live-results.json (`H8`)!
+auto_cases_234 = auto_doc.get("cases_2_3_4")
+if not isinstance(auto_cases_234, list) or len(auto_cases_234) != 3:
+    die("automated-phase.json must contain exact 3 recorded cases in cases_2_3_4 (H8)")
+auto_by_id = {c.get("case_id"): c for c in auto_cases_234 if isinstance(c, dict)}
+for cid_234 in (
+    "m4-live-alerts-routing-controls-and-stale-click-safety",
+    "m4-live-dnd-four-way-and-owed-single-reminder",
+    "m4-live-watch-cmux2-dock-plain-tty-and-peer-acl",
+):
+    if auto_by_id.get(cid_234) != by_id.get(cid_234):
+        die(f"automated-phase.json case '{cid_234}' diverges from merged live-results.json (H8)")
+
+auto_trace = auto_doc.get("trace")
+if not isinstance(auto_trace, dict) or not auto_trace:
+    die("automated-phase.json missing non-empty automated trace (H8)")
+
+# Require verified `ClaudeConfigGuard` restoration in automated trace (`L2`)!
+cg = auto_trace.get("claude_config_guard")
+if not isinstance(cg, dict) or cg.get("claude_json_verified_clean") is not True or cg.get("settings_json_unchanged") is not True:
+    die(f"automated-phase.json trace.claude_config_guard must verify clean restoration (got {cg!r}) (L2)")
+
+# Unconditional narrow cmux 2 Dock before/after frame & explicit PTY width validation (`M5`)!
+pty_cols = auto_trace.get("watch_dock_pty_measured_cols")
+cmux_cols = auto_trace.get("watch_dock_cmux_reported_cols")
+if type(pty_cols) is not int or not (36 <= pty_cols <= 48) or pty_cols != dock_cols:
+    die(f"automated-phase.json trace requires explicit integer watch_dock_pty_measured_cols matching observations.cmux2_dock_cols ({dock_cols}), got {pty_cols!r} (M5)")
+if type(cmux_cols) is not int or cmux_cols != pty_cols:
+    die(f"automated-phase.json trace watch_dock_cmux_reported_cols ({cmux_cols!r}) must match watch_dock_pty_measured_cols ({pty_cols}) (M5)")
+dock_screen_before = auto_trace.get("watch_dock_screen")
+dock_screen_after = auto_trace.get("watch_dock_screen_after_mute_off")
+if not isinstance(dock_screen_before, str) or not dock_screen_before.strip():
+    die("automated-phase.json missing required non-empty trace.watch_dock_screen (M5)")
+if (
+    "Owed Requests (" in dock_screen_before
+    or not re.search(r"Owed\(\d+\)\s*/\s*Alerts\(\d+\)", dock_screen_before)
+    or "[GUARDRAILS: YOLO]" not in dock_screen_before
+    or "[PAUSED]" not in dock_screen_before
+    or "[MUTED]" not in dock_screen_before
+):
+    die("automated-phase.json trace.watch_dock_screen must show narrow stacked `Owed(n) / Alerts(n)` layout with [GUARDRAILS: YOLO], [PAUSED], and [MUTED], not wide `Owed Requests (` (M5)")
+if not isinstance(dock_screen_after, str) or not dock_screen_after.strip():
+    die("automated-phase.json missing required non-empty trace.watch_dock_screen_after_mute_off (M5)")
+if (
+    "Owed Requests (" in dock_screen_after
+    or not re.search(r"Owed\(\d+\)\s*/\s*Alerts\(\d+\)", dock_screen_after)
+    or "[GUARDRAILS: YOLO]" not in dock_screen_after
+    or "[PAUSED]" not in dock_screen_after
+    or "[MUTED]" in dock_screen_after
+):
+    die("automated-phase.json trace.watch_dock_screen_after_mute_off must prove live [MUTED] removal in narrow stacked layout (M5)")
+m_seq_before = re.search(r"seq:(\d+)", dock_screen_before)
+m_seq_after = re.search(r"seq:(\d+)", dock_screen_after)
+if not (m_seq_before and m_seq_after and int(m_seq_after.group(1)) > int(m_seq_before.group(1))):
+    die("automated-phase.json narrow Dock before/after frames must prove strictly advancing live seq counter (M5)")
+
+focus_doc = json.loads(focus_phase_path.read_text(encoding="utf-8"))
+fman = focus_doc.get("focus_manual")
+focus_bool_keys = (
+    "focus_off_delivered",
+    "focus_on_allowed_delivered",
+    "focus_on_denied_banner_suppressed",
+    "focus_on_denied_paired_audio_verified",
+    "focus_on_denied_policy_verified",
+)
+if not isinstance(fman, dict) or not all(fman.get(k) is True for k in focus_bool_keys):
+    die("focus-phase.json missing confirmed manual Focus observations (H8)")
+c1_obs = by_id["m4-live-swift-notifier-and-focus-policy"]["observations"]
+for k in focus_bool_keys:
+    if c1_obs.get(k) != fman.get(k):
+        die(f"focus-phase.json focus_manual.{k} diverges from live-results.json case 1 (H8)")
+# Cross-check raw Focus telemetry sub-records so contradictory `addError` or paired-audio failures
+# cannot pass alongside spoofed `true` booleans (`M6`, `H8`)!
+for raw_k in ("focus_off_raw", "focus_on_allowed_raw", "focus_on_denied_raw"):
+    sub = fman.get(raw_k)
+    if not isinstance(sub, dict) or sub.get("addError") != "none":
+        die(f"focus-phase.json focus_manual.{raw_k} must record addError == 'none' (got {sub!r}) (H8)")
+deny_audio = fman["focus_on_denied_raw"].get("audio")
+if (
+    not isinstance(deny_audio, dict)
+    or deny_audio.get("pairedFallbackStarted") is not True
+    or deny_audio.get("pairedFallbackClean") is not True
+):
+    die(f"focus-phase.json focus_manual.focus_on_denied_raw.audio must verify pairedFallbackStarted and pairedFallbackClean === true (got {deny_audio!r}) (H8)")
+
+md_path = ev_dir / "live-alerts-watch-dnd-owed.md"
+if not md_path.is_file():
+    die(f"missing M4 evidence report: {md_path}")
+md_text = md_path.read_text(encoding="utf-8", errors="replace")
+# Parse the embedded fenced JSON telemetry block in Markdown and assert structured equality (`H8`)!
+md_json_blocks = re.findall(r"```json\s*\n(.*?)\n```", md_text, flags=re.DOTALL)
+if not md_json_blocks:
+    die("live-alerts-watch-dnd-owed.md missing fenced JSON telemetry block (H8)")
+try:
+    md_details = json.loads(md_json_blocks[-1])
+except Exception as exc:
+    die(f"live-alerts-watch-dnd-owed.md fenced JSON telemetry block is invalid JSON: {exc} (H8)")
+if not isinstance(md_details, dict):
+    die("live-alerts-watch-dnd-owed.md telemetry block must be a JSON object (H8)")
+if md_details.get("operator_configs_untouched") is not True:
+    die("live-alerts-watch-dnd-owed.md must record operator_configs_untouched === true (L2)")
+if md_details.get("claude_config_guard_restored") is not True:
+    die("live-alerts-watch-dnd-owed.md must record claude_config_guard_restored === true (L2)")
+if md_details.get("automated_trace") != auto_trace:
+    die("live-alerts-watch-dnd-owed.md automated_trace does not match automated-phase.json trace (H8)")
+if md_details.get("focus_manual") != fman:
+    die("live-alerts-watch-dnd-owed.md focus_manual does not match focus-phase.json focus_manual (H8)")
+
+if enforce_bin_sha == "1":
+    bin_path = Path("target/debug/callyard")
+    if not bin_path.is_file():
+        die(f"built binary missing at {bin_path} for M4 binary SHA-256 verification")
+    built_bin_sha = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+    if ref_callyard_sha != built_bin_sha:
+        die(
+            f"observations.callyard_bin_sha256 ({ref_callyard_sha}) does not match built target/debug/callyard ({built_bin_sha}); re-run M4 live verification on the final binary"
+        )
+
+    probe_path = Path("probes/m4/live-alerts-watch-dnd-owed.py")
+    if not probe_path.is_file():
+        die(f"missing M4 live probe script at {probe_path}; cannot verify probe provenance (H8)")
+    cur_probe_sha = hashlib.sha256(probe_path.read_bytes()).hexdigest()
+    if ref_probe_sha != cur_probe_sha:
+        die(
+            f"observations.probe_script_sha256 ({ref_probe_sha}) does not match probes/m4/live-alerts-watch-dnd-owed.py ({cur_probe_sha}); re-run M4 live verification (H8)"
+        )
+
+    if platform.system() == "Darwin":
+        notif_path = Path(notifier_bin_str)
+        if not notif_path.is_file():
+            die(f"installed CallyardNotifier binary missing at {notif_path} (H8)")
+        installed_notif_sha = hashlib.sha256(notif_path.read_bytes()).hexdigest()
+        if ref_notifier_sha != installed_notif_sha:
+            die(
+                f"observations.notifier_bin_sha256 ({ref_notifier_sha}) does not match installed CallyardNotifier ({installed_notif_sha}); re-run bundle-app.sh and M4 verification (H8)"
+            )
+
+        # Verify bundle build manifest linking pre-signing raw release executable to the
+        # ad-hoc signed installed executable (`bundle-app.sh` ad-hoc re-signs on copy, so raw != signed, `H8`)!
+        if manifest_override:
+            manifest_path = Path(manifest_override)
+        elif len(notif_path.parents) >= 3 and notif_path.parents[2].name.endswith(".app"):
+            manifest_path = Path(str(notif_path.parents[2]) + ".manifest.json")
+        else:
+            manifest_path = notif_path.parent / "CallyardNotifier.app.manifest.json"
+        if not manifest_path.is_file():
+            die(f"missing CallyardNotifier build manifest at {manifest_path}; re-run bundle-app.sh (H8)")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("bundle_identifier") != "dev.callyard.notifier":
+            die(f"notifier manifest unexpected bundle_identifier: {manifest.get('bundle_identifier')!r} (H8)")
+        if manifest.get("entitlements_bytes") != 0:
+            die(f"notifier manifest entitlements_bytes must be 0, got {manifest.get('entitlements_bytes')!r} (H8)")
+        if manifest.get("signed_installed_bin_sha256") != installed_notif_sha:
+            die(
+                f"notifier manifest signed_installed_bin_sha256 ({manifest.get('signed_installed_bin_sha256')}) does not match installed executable ({installed_notif_sha}); re-run bundle-app.sh (H8)"
+            )
+        rel_built = Path("adapters/swift-notifier/.build/release/CallyardNotifier")
+        if not rel_built.is_file():
+            die(f"missing raw Swift release executable at {rel_built}; build swift-notifier release first (H8)")
+        rel_sha = hashlib.sha256(rel_built.read_bytes()).hexdigest()
+        if manifest.get("raw_release_bin_sha256") != rel_sha:
+            die(
+                f"notifier manifest raw_release_bin_sha256 ({manifest.get('raw_release_bin_sha256')}) diverges from built release binary ({rel_sha}); re-run bundle-app.sh and M4 verification (H8)"
+            )
+
+    print(f"    M4 live triple provenance verified: callyard={built_bin_sha[:12]}.. notifier={ref_notifier_sha[:12]}.. probe={ref_probe_sha[:12]}..")
+else:
+    print(f"    M4 historical live triple provenance verified (target={target_ms}; disk binary match enforced on m4 only)")
+PY
+}
+
 check_m4() {
   echo "==> [M4] Full Swift notifier, watch panel, DND overlap & request_obligations (owed)"
   require_nonempty_file "adapters/swift-notifier/Package.swift"
   if [[ "$(uname -s)" == "Darwin" ]]; then
-    (cd adapters/swift-notifier && swift build)
+    (cd adapters/swift-notifier && swift build -c release)
   fi
-  require_executed_tests callyard-notify "" 2 "callyard-notify"
-  require_executed_tests callyard-watch "" 1 "callyard-watch"
-  require_executed_tests callyard-daemon "m4_dnd_" 1 "callyard-daemon::m4_dnd_"
-  require_executed_tests callyard-daemon "m4_owed_" 1 "callyard-daemon::m4_owed_"
-  validate_live_results_json "docs/evidence/M4/live-results.json" "docs/evidence/M4" 2
+  require_executed_tests callyard-notify "" 5 "callyard-notify"
+  require_executed_tests callyard-watch "" 4 "callyard-watch"
+  require_executed_tests callyard-daemon "m4_dnd_" 6 "callyard-daemon::m4_dnd_"
+  require_executed_tests callyard-daemon "m4_owed_" 7 "callyard-daemon::m4_owed_"
+  require_executed_tests callyard-daemon "m4_owed_observe_prompt_before_ack_starts_reminder_clock_while_unknown_suppresses" 1 "callyard-daemon::m4_owed_observe_prompt_before_ack"
+  require_executed_tests callyard-daemon "m4_owed_atomic_commit_vs_reply_and_inbox_stale_reminder_suppression" 1 "callyard-daemon::m4_owed_atomic_commit_vs_reply"
+  require_executed_tests callyard-daemon "m4_owed_production_approval_hook_arms_after_clear_and_keeps_unknown_excluded" 1 "callyard-daemon::m4_owed_production_approval_hook"
+  require_executed_tests callyard-daemon "m4_owed_claimed_stale_reminder_dropped_in_inbox_late_unknown_disarms_and_held_preview_hidden" 1 "callyard-daemon::m4_owed_claimed_stale_reminder"
+  require_executed_tests callyard-daemon "m4_alert_" 4 "callyard-daemon::m4_alert_"
+  require_executed_tests callyard-daemon "m4_watch_" 1 "callyard-daemon::m4_watch_"
+  local enforce_bin_sha="0"
+  if [[ "${MILESTONE:-m4}" == "m4" ]]; then
+    enforce_bin_sha="1"
+    cargo build -q -p callyard-cli
+  fi
+  validate_m4_live_results_json "docs/evidence/M4/live-results.json" "docs/evidence/M4" "$enforce_bin_sha" "${MILESTONE:-m4}"
   check_evidence_redacted
 }
 

@@ -37,11 +37,11 @@ run_verifier_fn() {
   )
 }
 
-echo "==> [1/7] Empty/uncompleted future gates must fail closed (isolated + cumulative)"
+echo "==> [1/8] Empty/uncompleted future gates must fail closed (isolated + cumulative)"
 EMPTY_FIX="$TMP_WORK/empty"
 mkdir -p "$EMPTY_FIX/scripts"
 cp scripts/verify-milestone.sh "$EMPTY_FIX/scripts/verify-milestone.sh"
-for fn in check_m1a check_m1b check_m2a check_m2b check_m3; do
+for fn in check_m1a check_m1b check_m2a check_m2b check_m3 check_m4; do
   if out="$(run_verifier_fn "$EMPTY_FIX" "$fn" 2>&1)"; then
     die "unexpected isolated pass on empty repo for $fn"
   fi
@@ -50,7 +50,7 @@ for fn in check_m1a check_m1b check_m2a check_m2b check_m3; do
   pass_msg "isolated fail [$fn on empty repo]: $fail_line"
 done
 
-for fn in check_m4 check_m5 check_m6 check_m7a check_m7b check_m7c check_m7d; do
+for fn in check_m5 check_m6 check_m7a check_m7b check_m7c check_m7d; do
   if out="$(run_verifier_fn "$ROOT_DIR" "$fn" 2>&1)"; then
     die "unexpected isolated pass on untouched repo for $fn"
   fi
@@ -59,12 +59,12 @@ for fn in check_m4 check_m5 check_m6 check_m7a check_m7b check_m7c check_m7d; do
   pass_msg "isolated fail [$fn]: $fail_line"
 done
 
-if out="$("${BASH:-/bin/bash}" ./scripts/verify-milestone.sh m4 2>&1)"; then
-  die "unexpected cumulative pass for ./scripts/verify-milestone.sh m4 on pre-M4 repo"
+if out="$("${BASH:-/bin/bash}" ./scripts/verify-milestone.sh m5 2>&1)"; then
+  die "unexpected cumulative pass for ./scripts/verify-milestone.sh m5 on pre-M5 repo"
 fi
 fail_line="$(printf '%s\n' "$out" | grep '^FAIL:' | tail -n 1 || true)"
-[[ -n "$fail_line" ]] || die "cumulative failure for m4 produced no FAIL: diagnostic (output was: $out)"
-pass_msg "cumulative fail [verify-milestone.sh m4]: $fail_line"
+[[ -n "$fail_line" ]] || die "cumulative failure for m5 produced no FAIL: diagnostic (output was: $out)"
+pass_msg "cumulative fail [verify-milestone.sh m5]: $fail_line"
 
 echo "==> [2/6] Building realistic non-stub M1a + M1b passing fixture in disposable temp dir"
 FIX="$TMP_WORK/fixture"
@@ -1520,5 +1520,304 @@ assert_m3_mutation_fails "missing-bin-sha256" \
   'import json; p="docs/evidence/M3/live-results.json"; d=json.load(open(p)); d[0]["observations"]["callyard_bin_sha256"]="not-a-sha"; json.dump(d,open(p,"w"))'
 assert_m3_mutation_fails "codex-brb-reply-false" \
   'import json; p="docs/evidence/M3/live-results.json"; d=json.load(open(p)); d[1]["observations"]["brb_codex_live_self_reply_accepted"]=False; json.dump(d,open(p,"w"))'
+
+echo "==> [8/8] M4 typed live-results.json & phase-provenance adversarial mutations"
+M4_FIX="$TMP_WORK/m4-fix"
+mkdir -p "$M4_FIX/docs/evidence/M4" "$M4_FIX/scripts" "$M4_FIX/probes/m4" "$M4_FIX/target/debug" \
+         "$M4_FIX/fake-notifier/CallyardNotifier.app/Contents/MacOS" \
+         "$M4_FIX/adapters/swift-notifier/.build/release"
+cp "$ROOT_DIR/scripts/verify-milestone.sh" "$M4_FIX/scripts/verify-milestone.sh"
+printf 'synthetic-callyard-m4-bin\n' > "$M4_FIX/target/debug/callyard"
+# Realistic distinct pre-signing raw release executable vs ad-hoc signed installed executable (`H8`)!
+printf 'synthetic-raw-release-notifier-bin\n' > "$M4_FIX/adapters/swift-notifier/.build/release/CallyardNotifier"
+printf 'synthetic-signed-installed-notifier-bin-with-adhoc-sig\n' > "$M4_FIX/fake-notifier/CallyardNotifier.app/Contents/MacOS/CallyardNotifier"
+printf '#!/usr/bin/env python3\n# synthetic probe\n' > "$M4_FIX/probes/m4/live-alerts-watch-dnd-owed.py"
+
+M4_BIN_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$M4_FIX/target/debug/callyard")"
+M4_RAW_NOTIF_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$M4_FIX/adapters/swift-notifier/.build/release/CallyardNotifier")"
+M4_NOTIF_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$M4_FIX/fake-notifier/CallyardNotifier.app/Contents/MacOS/CallyardNotifier")"
+M4_PROBE_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$M4_FIX/probes/m4/live-alerts-watch-dnd-owed.py")"
+
+cat > "$M4_FIX/fake-notifier/CallyardNotifier.app.manifest.json" <<JSON
+{
+  "version": "0.2.0",
+  "bundle_identifier": "dev.callyard.notifier",
+  "entitlements_bytes": 0,
+  "raw_release_bin_sha256": "$M4_RAW_NOTIF_SHA",
+  "signed_installed_bin_sha256": "$M4_NOTIF_SHA",
+  "built_at_utc": "2026-12-22T00:00:00Z"
+}
+JSON
+
+python3 - "$M4_FIX" "$M4_BIN_SHA" "$M4_NOTIF_SHA" "$M4_PROBE_SHA" <<'PY'
+import json, sys
+from pathlib import Path
+
+fix_dir, bin_sha, notif_sha, probe_sha = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+ev = fix_dir / "docs" / "evidence" / "M4"
+prov = {
+    "callyard_bin_sha256": bin_sha,
+    "notifier_bin_sha256": notif_sha,
+    "probe_script_sha256": probe_sha,
+    "recorded_at": "2026-12-22T00:00:00Z",
+}
+cases_234 = [
+    {
+        "case_id": "m4-live-alerts-routing-controls-and-stale-click-safety",
+        "version": "callyard=0.1.0-dev",
+        "status": "pass",
+        "evidence_file": "docs/evidence/M4/live-alerts-watch-dnd-owed.md",
+        "observations": {
+            "configurable_sound_set_non_sosumi": True,
+            "cmux2_normal_alert_bypassed_pause_and_dnd": True,
+            "urgent_acl_oob_confirmed_in_standard": True,
+            "per_conversation_10s_coalescing_verified": True,
+            "mute_suppressed_and_restored": True,
+            "quiet_hours_silenced_urgent": True,
+            "live_click_to_focus_verified": True,
+            "offline_click_refused_with_resume_cmd": True,
+            "reused_same_surface_click_refused_zero_wrong_focus": True,
+            "notifier_callback_exec_verified": True,
+            "notifier_bin_sha256": notif_sha,
+            "callyard_bin_sha256": bin_sha,
+            "probe_script_sha256": probe_sha,
+        },
+    },
+    {
+        "case_id": "m4-live-dnd-four-way-and-owed-single-reminder",
+        "version": "callyard=0.1.0-dev",
+        "status": "pass",
+        "evidence_file": "docs/evidence/M4/live-alerts-watch-dnd-owed.md",
+        "observations": {
+            "resume_preserved_dnd_held_mail": True,
+            "paused_only_released_while_dnd_remained_held": True,
+            "dnd_off_released_held_mail": True,
+            "resume_drop_held_and_include_dnd_verified": True,
+            "drop_held_dropped_count": 1,
+            "drop_held_dnd_preserved_count": 1,
+            "drop_include_dnd_dropped_count": 3,
+            "drop_include_dnd_dnd_preserved_count": 0,
+            "owed_single_reminder_fired_once_for_accepted_only": True,
+            "owed_reminder_delivered_to_recipient": True,
+            "owed_reminder_rows_count": 1,
+            "notifier_bin_sha256": notif_sha,
+            "callyard_bin_sha256": bin_sha,
+            "probe_script_sha256": probe_sha,
+        },
+    },
+    {
+        "case_id": "m4-live-watch-cmux2-dock-plain-tty-and-peer-acl",
+        "version": "callyard=0.1.0-dev",
+        "status": "pass",
+        "evidence_file": "docs/evidence/M4/live-alerts-watch-dnd-owed.md",
+        "observations": {
+            "cmux2_narrow_dock_watch_rendered_yolo_and_state": True,
+            "cmux2_dock_cols": 44,
+            "narrow_stacked_layout_rendered": True,
+            "live_event_updated_watch_frame": True,
+            "plain_wide_terminal_watch_rendered": True,
+            "joined_peer_watch_denied": True,
+            "notifier_bin_sha256": notif_sha,
+            "callyard_bin_sha256": bin_sha,
+            "probe_script_sha256": probe_sha,
+        },
+    },
+]
+case1 = {
+    "case_id": "m4-live-swift-notifier-and-focus-policy",
+    "version": "callyard=0.1.0-dev",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M4/live-alerts-watch-dnd-owed.md",
+    "observations": {
+        "adhoc_codesign_verified": True,
+        "entitlement_zero_restricted_bytes": True,
+        "separated_qualification_fields": True,
+        "configurable_sound_non_sosumi_verified": True,
+        "focus_off_delivered": True,
+        "focus_on_allowed_delivered": True,
+        "focus_on_denied_banner_suppressed": True,
+        "focus_on_denied_paired_audio_verified": True,
+        "focus_on_denied_policy_verified": True,
+        "notifier_bin_sha256": notif_sha,
+        "callyard_bin_sha256": bin_sha,
+        "probe_script_sha256": probe_sha,
+    },
+}
+trace = {
+    "watch_dock_cols": 44,
+    "watch_dock_pty_measured_cols": 44,
+    "watch_dock_cmux_reported_cols": 44,
+    "watch_dock_screen": "[GUARDRAILS: YOLO]\nCALLYARD [PAUSED] [MUTED] m:3 owed:1 seq:45\nOwed(1) / Alerts(1)\n@carol [DND] #k7q",
+    "watch_dock_screen_after_mute_off": "[GUARDRAILS: YOLO]\nCALLYARD [PAUSED] m:3 owed:1 seq:48\nOwed(1) / Alerts(1)\n@carol [DND] #k7q",
+    "claude_config_guard": {
+        "claude_json_verified_clean": True,
+        "settings_json_unchanged": True,
+        "restored_mode": "exact_snapshot_restored",
+    },
+}
+case1_automated = {
+    "all_passed": True,
+    "signing_ok": True,
+    "codesign_adhoc_present": True,
+    "codesign_entitlements_rc": 0,
+    "entitlement_zero_restricted_bytes": True,
+    "separated_qualification_fields": True,
+    "configurable_sound_non_sosumi_verified": True,
+    "notifier_bin_sha256": notif_sha,
+}
+focus_manual = {
+    "focus_off_delivered": True,
+    "focus_on_allowed_delivered": True,
+    "focus_on_denied_banner_suppressed": True,
+    "focus_on_denied_paired_audio_verified": True,
+    "focus_on_denied_policy_verified": True,
+    "focus_off_raw": {"mode": "notify", "addError": "none"},
+    "focus_on_allowed_raw": {"mode": "notify", "addError": "none"},
+    "focus_on_denied_raw": {
+        "mode": "notify",
+        "addError": "none",
+        "audio": {"pairedFallbackStarted": True, "pairedFallbackClean": True},
+    },
+}
+(ev / "automated-phase.json").write_text(
+    json.dumps({"provenance": prov, "case1_automated": case1_automated, "cases_2_3_4": cases_234, "trace": trace}, indent=2) + "\n",
+    encoding="utf-8",
+)
+(ev / "focus-phase.json").write_text(
+    json.dumps({"provenance": prov, "focus_manual": focus_manual}, indent=2) + "\n",
+    encoding="utf-8",
+)
+(ev / "live-results.json").write_text(
+    json.dumps([case1] + cases_234, indent=2) + "\n",
+    encoding="utf-8",
+)
+md_details = {
+    "provenance": prov,
+    "operator_configs_untouched": True,
+    "claude_config_guard_restored": True,
+    "automated_trace": trace,
+    "focus_manual": focus_manual,
+}
+(ev / "live-alerts-watch-dnd-owed.md").write_text(
+    "# synthetic M4 live evidence\n\n## Redacted Live Telemetry (`automated_trace` + `focus_manual`)\n\n```json\n"
+    + json.dumps(md_details, indent=2, sort_keys=True)
+    + "\n```\n",
+    encoding="utf-8",
+)
+PY
+
+M4_FAKE_NOTIF="fake-notifier/CallyardNotifier.app/Contents/MacOS/CallyardNotifier"
+run_verifier_fn "$M4_FIX" "validate_m4_live_results_json docs/evidence/M4/live-results.json docs/evidence/M4 0 m5 $M4_FAKE_NOTIF" >/dev/null \
+  || die "complete M4 live-results fixture (post-M4 historical mode) should have PASSED!"
+pass_msg "complete M4 live-results fixture PASSED (post-M4 historical mode)"
+
+out="$(run_verifier_fn "$M4_FIX" "validate_m4_live_results_json docs/evidence/M4/live-results.json docs/evidence/M4 1 m4 $M4_FAKE_NOTIF" 2>&1)" \
+  || die "M4 matching triple-provenance + signed-manifest fixture should have PASSED! Output: $out"
+echo "$out" | grep -Fq "M4 live triple provenance verified:" \
+  || die "M4 matching triple-provenance failed to print verified line! Output: $out"
+pass_msg "M4 matching triple provenance + distinct raw/signed manifest PASSED with visible verified SHA output"
+
+if out="$(CALLYARD_SKIP_BIN_SHA_MATCH=1 run_verifier_fn "$M4_FIX" "validate_m4_live_results_json docs/evidence/M4/live-results.json docs/evidence/M4 1 m4 $M4_FAKE_NOTIF" 2>&1)"; then
+  die "M4 CALLYARD_SKIP_BIN_SHA_MATCH env bypass UNEXPECTEDLY PASSED!"
+fi
+pass_msg "M4 env bypass rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
+
+assert_m4_mutation_fails() {
+  local name="$1"
+  local enforce_flag="$2"
+  local mut_py="$3"
+  local copy="$TMP_WORK/m4-mut-$name"
+  rm -rf "$copy"
+  cp -R "$M4_FIX" "$copy"
+  (cd "$copy" && python3 -c "$mut_py")
+  if out="$(run_verifier_fn "$copy" "validate_m4_live_results_json docs/evidence/M4/live-results.json docs/evidence/M4 $enforce_flag m4 $M4_FAKE_NOTIF" 2>&1)"; then
+    die "M4 MUTATION '$name' UNEXPECTEDLY PASSED!"
+  fi
+  local fail_line
+  fail_line="$(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1 || true)"
+  [[ -n "$fail_line" ]] || die "M4 MUTATION '$name' failed without FAIL: diagnostic (output was: $out)"
+  pass_msg "M4 mutation rejected [$name]: $fail_line"
+}
+
+assert_m4_mutation_fails "stale-callyard-bin-sha" 1 \
+  'open("target/debug/callyard","wb").write(b"rebuilt-callyard\n")'
+assert_m4_mutation_fails "mismatched-notifier-bin-sha" 1 \
+  'open("fake-notifier/CallyardNotifier.app/Contents/MacOS/CallyardNotifier","wb").write(b"rebuilt-notifier\n")'
+assert_m4_mutation_fails "stale-raw-release-notifier-sha" 1 \
+  'open("adapters/swift-notifier/.build/release/CallyardNotifier","wb").write(b"rebuilt-raw-without-rebundle\n")'
+assert_m4_mutation_fails "missing-notifier-manifest" 1 \
+  'import os; os.remove("fake-notifier/CallyardNotifier.app.manifest.json")'
+assert_m4_mutation_fails "mismatched-probe-script-sha" 1 \
+  'open("probes/m4/live-alerts-watch-dnd-owed.py","a").write("# modified\n")'
+assert_m4_mutation_fails "missing-probe-script" 1 \
+  'import os; os.remove("probes/m4/live-alerts-watch-dnd-owed.py")'
+assert_m4_mutation_fails "mixed-build-focus-phase" 0 \
+  'import json; p="docs/evidence/M4/focus-phase.json"; d=json.load(open(p)); d["provenance"]["callyard_bin_sha256"]="a"*64; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "automated-phase-case-mismatch" 0 \
+  'import json; p="docs/evidence/M4/automated-phase.json"; d=json.load(open(p)); d["cases_2_3_4"][0]["observations"]["mute_suppressed_and_restored"]=False; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "focus-phase-bool-mismatch" 0 \
+  'import json; p="docs/evidence/M4/focus-phase.json"; d=json.load(open(p)); d["focus_manual"]["focus_off_delivered"]=False; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "missing-automated-phase-file" 0 \
+  'import os; os.remove("docs/evidence/M4/automated-phase.json")'
+assert_m4_mutation_fails "failed-automated-case1" 0 \
+  'import json; p="docs/evidence/M4/automated-phase.json"; d=json.load(open(p)); d["case1_automated"]["all_passed"]=False; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "absent-automated-trace" 0 \
+  'import json; p="docs/evidence/M4/automated-phase.json"; d=json.load(open(p)); d["trace"]={}; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "missing-trace-in-md" 0 \
+  'open("docs/evidence/M4/live-alerts-watch-dnd-owed.md","w").write("# stripped report\n")'
+assert_m4_mutation_fails "md-string-only-spoof" 0 \
+  'open("docs/evidence/M4/live-alerts-watch-dnd-owed.md","w").write("# automated_trace and focus_manual in prose only\n")'
+assert_m4_mutation_fails "focus-on-allowed-false" 0 \
+  'import json; p="docs/evidence/M4/live-results.json"; d=json.load(open(p)); d[0]["observations"]["focus_on_allowed_delivered"]=False; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "focus-denied-paired-audio-false" 0 \
+  'import json; p="docs/evidence/M4/live-results.json"; d=json.load(open(p)); d[0]["observations"]["focus_on_denied_paired_audio_verified"]=False; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "configurable-sound-false" 0 \
+  'import json; p="docs/evidence/M4/live-results.json"; d=json.load(open(p)); d[0]["observations"]["configurable_sound_non_sosumi_verified"]=False; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "reused-surface-focus-false" 0 \
+  'import json; p="docs/evidence/M4/live-results.json"; d=json.load(open(p)); d[1]["observations"]["reused_same_surface_click_refused_zero_wrong_focus"]=False; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "notifier-callback-exec-false" 0 \
+  'import json; p="docs/evidence/M4/live-results.json"; d=json.load(open(p)); d[1]["observations"]["notifier_callback_exec_verified"]=False; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "owed-reminder-not-delivered" 0 \
+  'import json; p="docs/evidence/M4/live-results.json"; d=json.load(open(p)); d[2]["observations"]["owed_reminder_delivered_to_recipient"]=False; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "drop-held-vacuous-zero" 0 \
+  'import json; p="docs/evidence/M4/live-results.json"; d=json.load(open(p)); d[2]["observations"]["drop_held_dropped_count"]=0; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "owed-reminder-rows-2" 0 \
+  'import json; p="docs/evidence/M4/live-results.json"; d=json.load(open(p)); d[2]["observations"]["owed_reminder_rows_count"]=2; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "owed-reminder-rows-bool-true" 0 \
+  'import json; p="docs/evidence/M4/live-results.json"; d=json.load(open(p)); d[2]["observations"]["owed_reminder_rows_count"]=True; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "wide-124-col-dock-capture" 0 \
+  'import json; p="docs/evidence/M4/live-results.json"; d=json.load(open(p)); d[3]["observations"]["cmux2_dock_cols"]=124; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "wide-layout-screen-in-dock-trace" 0 \
+  'import json; p="docs/evidence/M4/automated-phase.json"; d=json.load(open(p)); d["trace"]["watch_dock_screen"]="CALLYARD WATCH\nOwed Requests (1)\nAlerts (1)"; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "missing-watch-after-frame" 0 \
+  'import json; p="docs/evidence/M4/automated-phase.json"; d=json.load(open(p)); d["trace"]["watch_dock_screen_after_mute_off"]=d["trace"]["watch_dock_screen"]; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "missing-pty-measured-cols" 0 \
+  'import json; p="docs/evidence/M4/automated-phase.json"; d=json.load(open(p)); d["trace"].pop("watch_dock_pty_measured_cols"); json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "contradictory-signing-record" 0 \
+  'import json; p="docs/evidence/M4/automated-phase.json"; d=json.load(open(p)); d["case1_automated"]["signing_ok"]=False; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "contradictory-focus-raw" 0 \
+  'import json; p="docs/evidence/M4/focus-phase.json"; d=json.load(open(p)); d["focus_manual"]["focus_on_denied_raw"]["audio"]["pairedFallbackClean"]=False; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "failed-claude-config-guard" 0 \
+  'import json; p="docs/evidence/M4/automated-phase.json"; d=json.load(open(p)); d["trace"]["claude_config_guard"]["claude_json_verified_clean"]=False; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "md-config-guard-false" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4/live-alerts-watch-dnd-owed.md"); p.write_text(p.read_text().replace("\"operator_configs_untouched\": true", "\"operator_configs_untouched\": false"))'
+assert_m4_mutation_fails "narrow-stacked-layout-false" 0 \
+  'import json; p="docs/evidence/M4/live-results.json"; d=json.load(open(p)); d[3]["observations"]["narrow_stacked_layout_rendered"]=False; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "live-event-watch-update-false" 0 \
+  'import json; p="docs/evidence/M4/live-results.json"; d=json.load(open(p)); d[3]["observations"]["live_event_updated_watch_frame"]=False; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "peer-watch-denied-false" 0 \
+  'import json; p="docs/evidence/M4/live-results.json"; d=json.load(open(p)); d[3]["observations"]["joined_peer_watch_denied"]=False; json.dump(d,open(p,"w"))'
+assert_m4_mutation_fails "missing-watch-case" 0 \
+  'import json; p="docs/evidence/M4/live-results.json"; d=json.load(open(p))[:-1]; json.dump(d,open(p,"w"))'
+
+# Representative M4 redaction leak fixture (`L2`)!
+M4_LEAK="$TMP_WORK/m4-redaction-leak"
+rm -rf "$M4_LEAK"
+cp -R "$M4_FIX" "$M4_LEAK"
+printf '\nleaked path: /Users/alice/private/settings.json\n' >> "$M4_LEAK/docs/evidence/M4/live-alerts-watch-dnd-owed.md"
+if out="$(run_verifier_fn "$M4_LEAK" "check_evidence_redacted" 2>&1)"; then
+  die "M4 unredacted personal path leak UNEXPECTEDLY PASSED!"
+fi
+pass_msg "M4 redaction leak rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
 
 echo "==> All verifier regression tests PASSED!"

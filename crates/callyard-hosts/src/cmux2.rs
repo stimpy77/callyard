@@ -329,7 +329,7 @@ impl TerminalHost for Cmux2Host {
 
     fn focus(&self, surface: &HostSurfaceLocation) -> Result<FocusOutcome, HostError> {
         let live = match self.validate(surface)? {
-            SurfaceValidity::Live(loc) => loc,
+            SurfaceValidity::Live(loc) => *loc,
             SurfaceValidity::Stale { reason } | SurfaceValidity::HostUnavailable { reason } => {
                 return Ok(FocusOutcome::StaleSurface {
                     reason,
@@ -337,7 +337,10 @@ impl TerminalHost for Cmux2Host {
                 });
             }
         };
+        self.focus_validated(&live)
+    }
 
+    fn focus_validated(&self, live: &HostSurfaceLocation) -> Result<FocusOutcome, HostError> {
         let bin = self.resolve_bin();
         let mut args = Self::base_args(live.socket_path.as_deref());
         if let Some(ref tab) = live.tab_id {
@@ -349,7 +352,7 @@ impl TerminalHost for Cmux2Host {
         } else {
             return Ok(FocusOutcome::UnsupportedWithHint {
                 location_summary: format!("cmux2 surface {}", live.surface_id),
-                resume_cmd: live.resume_cmd,
+                resume_cmd: live.resume_cmd.clone(),
             });
         }
 
@@ -359,7 +362,7 @@ impl TerminalHost for Cmux2Host {
         if out.exit_code != 0 {
             return Ok(FocusOutcome::StaleSurface {
                 reason: format!("cmux focus failed: {}", out.stderr.trim()),
-                resume_cmd: live.resume_cmd,
+                resume_cmd: live.resume_cmd.clone(),
             });
         }
         Ok(FocusOutcome::Focused)

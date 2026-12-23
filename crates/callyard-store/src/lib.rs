@@ -3,6 +3,7 @@
 
 pub mod brb_store;
 pub mod error;
+pub mod m4_store;
 pub mod migrations;
 pub mod store;
 
@@ -12,6 +13,12 @@ pub use brb_store::{
     ReconnectNoticeOutcome, parse_brb_reply_decision,
 };
 pub use error::StoreError;
+pub use m4_store::{
+    ALERT_COALESCE_WINDOW_SECS, AlertConfig, AlertPlanOutcome, AlertRecord, AlertRecoveryReport,
+    AttachmentStateUpdate, DEFAULT_OWED_REMINDER_SECS, DndOutcome, FiredOwedReminder,
+    GLOBAL_URGENT_RATE_CAP_PER_MIN, MAX_OWED_RESPONSE_BYTES, OwedListPage, OwedQueryScope,
+    PendingAlertDispatch, PlanAlertParams, WatchSnapshotData,
+};
 pub use migrations::{DEFAULT_RETENTION_DAYS, DurabilityReport, SCHEMA_VERSION, StoreConfig};
 pub use store::{
     AttachmentRecord, ClaimedDelivery, CreateMessageParams, CreatedMessage,

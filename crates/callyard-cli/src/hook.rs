@@ -368,7 +368,6 @@ fn handle_claude_hook_with_client(
             if let Some(prompt) = input.prompt.as_deref()
                 && let Some((short_id, envelope_sha256)) = extract_incoming_envelope_sha256(prompt)
             {
-                let client = BrokerClient::for_hook_from_env();
                 let req = RpcRequest::new(
                     None,
                     CallerClaim {
@@ -384,10 +383,94 @@ fn handle_claude_hook_with_client(
                         native_corr_id: format!("ups-{}", Uuid::now_v7().simple()),
                     },
                 );
-                let _ = client.call_within_deadline(&req, deadline);
+                let _ = hook_client.call_within_deadline(&req, deadline);
                 return ("prompt_observed", serde_json::json!({}));
             }
-            ("prompt_ignored", serde_json::json!({}))
+            // Normal user prompt submission indicates the session is actively working (not waiting
+            // for permission approval), arming any previously deferred Type-2 reminder clocks (`H3`).
+            let state_req = RpcRequest::new(
+                None,
+                CallerClaim {
+                    harness: Some("claude".to_string()),
+                    native_session_id: Some(sid.to_string()),
+                    ..CallerClaim::default()
+                },
+                RpcMethod::ReportAttachmentState {
+                    harness: "claude".to_string(),
+                    native_session_id: sid.to_string(),
+                    attachment_id: None,
+                    state: "working".to_string(),
+                    agent_id: input.agent_id.clone(),
+                },
+            );
+            let _ = hook_client.call_within_deadline(&state_req, deadline);
+            ("prompt_working", serde_json::json!({}))
+        }
+        "permission-request" => {
+            if input.is_subagent() {
+                return ("subagent_ignored", serde_json::json!({}));
+            }
+            let req = RpcRequest::new(
+                None,
+                CallerClaim {
+                    harness: Some("claude".to_string()),
+                    native_session_id: Some(sid.to_string()),
+                    ..CallerClaim::default()
+                },
+                RpcMethod::ReportAttachmentState {
+                    harness: "claude".to_string(),
+                    native_session_id: sid.to_string(),
+                    attachment_id: None,
+                    state: "waiting_approval".to_string(),
+                    agent_id: input.agent_id.clone(),
+                },
+            );
+            let _ = hook_client.call_within_deadline(&req, deadline);
+            ("waiting_approval", serde_json::json!({}))
+        }
+        "post-tool-use" => {
+            if input.is_subagent() {
+                return ("subagent_ignored", serde_json::json!({}));
+            }
+            let req = RpcRequest::new(
+                None,
+                CallerClaim {
+                    harness: Some("claude".to_string()),
+                    native_session_id: Some(sid.to_string()),
+                    ..CallerClaim::default()
+                },
+                RpcMethod::ReportAttachmentState {
+                    harness: "claude".to_string(),
+                    native_session_id: sid.to_string(),
+                    attachment_id: None,
+                    state: "working".to_string(),
+                    agent_id: input.agent_id.clone(),
+                },
+            );
+            let _ = hook_client.call_within_deadline(&req, deadline);
+            ("post_tool_working", serde_json::json!({}))
+        }
+        "stop" => {
+            if input.is_subagent() {
+                return ("subagent_ignored", serde_json::json!({}));
+            }
+            let req = RpcRequest::new(
+                None,
+                CallerClaim {
+                    harness: Some("claude".to_string()),
+                    native_session_id: Some(sid.to_string()),
+                    ..CallerClaim::default()
+                },
+                RpcMethod::ReportAttachmentState {
+                    harness: "claude".to_string(),
+                    native_session_id: sid.to_string(),
+                    attachment_id: None,
+                    state: "idle".to_string(),
+                    agent_id: input.agent_id.clone(),
+                },
+            );
+            let _ = hook_client.call_within_deadline(&req, deadline);
+            ("stop_idle", serde_json::json!({}))
         }
         "post-compact" => {
             if input.is_subagent() {

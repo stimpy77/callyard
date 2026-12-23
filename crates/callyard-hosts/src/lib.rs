@@ -247,6 +247,12 @@ pub trait TerminalHost: Send + Sync {
     /// Stale-safely focuses a recorded surface (or returns structured hint / stale fallback).
     fn focus(&self, surface: &HostSurfaceLocation) -> Result<FocusOutcome, HostError>;
 
+    /// Focuses an ALREADY-validated live surface without repeating `validate(...)`, closing any
+    /// second validation window between broker ownership verification and focus execution (`H7`).
+    fn focus_validated(&self, live: &HostSurfaceLocation) -> Result<FocusOutcome, HostError> {
+        self.focus(live)
+    }
+
     /// Delivers a normal (non-urgent) notification via the host when supported, or explicitly
     /// signals `FallbackRequired` so `callyard-notify` takes over.
     fn notify_normal(

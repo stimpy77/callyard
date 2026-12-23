@@ -1161,6 +1161,30 @@ impl Store {
         Ok(view)
     }
 
+    /// Reads the active `brb` run (if any) inside an existing transaction (`M4` atomic watch snapshot).
+    /// Pure read-only lookup of the active `brb` run (zero SQLite `UPDATE` statements — safe
+    /// inside `TransactionBehavior::Deferred` / `PRAGMA query_only=ON` read snapshots like
+    /// `read_watch_snapshot_data`, `M4`).
+    pub(crate) fn get_active_brb_view_readonly_tx(
+        tx: &Transaction<'_>,
+    ) -> Result<Option<BrbRunView>, StoreError> {
+        let active_id: Option<String> = tx
+            .query_row(
+                "SELECT run_id FROM brb_runs
+                 WHERE status IN ('active', 'awaiting_operator', 'launching_then', 'post_boot_monitoring')
+                 ORDER BY created_at DESC, run_id DESC
+                 LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(run_id) = active_id else {
+            return Ok(None);
+        };
+        let view = load_brb_view_tx(tx, &run_id, None, false)?;
+        Ok(Some(view))
+    }
+
     /// Checks whether `short_id` refers to a `brb` run (or a `brb` countdown notice message).
     pub fn resolve_brb_run_for_short_id(
         &self,
@@ -1877,6 +1901,43 @@ impl Store {
              WHERE status IN ('pending', 'confirmed') AND expires_at > ?2",
             params![sleep_gap_secs, pre_sleep_wall],
         )?;
+        // Extend finite per-member DND timers across laptop sleep (`M4-03`).
+        tx.execute(
+            "UPDATE memberships
+             SET dnd_until = dnd_until + ?1
+             WHERE status IN ('active', 'offline')
+               AND dnd_until IS NOT NULL
+               AND dnd_until > ?2
+               AND dnd_until < ?3",
+            params![sleep_gap_secs, pre_sleep_wall, i64::MAX / 2],
+        )?;
+        // Extend sleep-aware Type-2 owed reminder deadlines across laptop sleep (`M4-04`).
+        tx.execute(
+            "UPDATE request_obligations
+             SET reminder_due_at = reminder_due_at + ?1, updated_at = ?2
+             WHERE state = 'open'
+               AND reminder_sent_at IS NULL
+               AND reminder_due_at IS NOT NULL
+               AND reminder_due_at > ?3",
+            params![sleep_gap_secs, now, pre_sleep_wall],
+        )?;
+        // Extend timed alert mute across laptop sleep (`M4-02`).
+        if let Some(muted_until) = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'alerts_muted_until'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| s.parse::<i64>().ok())
+            && muted_until > pre_sleep_wall
+        {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('alerts_muted_until', ?1)",
+                [muted_until.saturating_add(sleep_gap_secs).to_string()],
+            )?;
+        }
 
         tx.commit()?;
         Ok(())

@@ -153,9 +153,12 @@ impl NotifierBackend for RecordingNotifier {
         ConfirmationOutcome::Unavailable("recorded in test".to_string())
     }
 
-    fn send_alert(&self, alert: &BasicAlert) -> Result<(), callyard_notify::NotifyError> {
+    fn send_alert(&self, alert: &BasicAlert) -> callyard_notify::NotifyDispatchOutcome {
         self.alerts.lock().expect("alerts lock").push(alert.clone());
-        Ok(())
+        callyard_notify::NotifyDispatchOutcome::Submitted {
+            route: "test:recording".to_string(),
+            detail: None,
+        }
     }
 }
 
@@ -4412,8 +4415,11 @@ fn m2b_acl_round1_audit_regressions_yolo_idempotency_confirm_dedup_paging_holds_
     {
         struct DenyingNotifier;
         impl NotifierBackend for DenyingNotifier {
-            fn send_alert(&self, _alert: &BasicAlert) -> Result<(), callyard_notify::NotifyError> {
-                Ok(())
+            fn send_alert(&self, _alert: &BasicAlert) -> callyard_notify::NotifyDispatchOutcome {
+                callyard_notify::NotifyDispatchOutcome::Submitted {
+                    route: "test:denying".to_string(),
+                    detail: None,
+                }
             }
             fn prompt_confirmation(&self, _notice: &ConfirmationNotice) -> ConfirmationOutcome {
                 ConfirmationOutcome::Denied
