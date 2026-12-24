@@ -266,6 +266,7 @@ impl DaemonServer {
         // peer mail and reconciles sleep offsets before any expiry/claim/commit!).
         {
             let broker_rec = Arc::clone(&broker);
+            let broker_ev = Arc::clone(&broker);
             let worker = DeliveryWorker::new(
                 Arc::clone(broker.store()),
                 Arc::clone(broker.barrier()),
@@ -277,6 +278,9 @@ impl DaemonServer {
             .with_probe(Arc::clone(broker.probe()))
             .with_sleep_reconciler(Arc::new(move || {
                 broker_rec.ensure_sleep_reconciled().map(|_| ())
+            }))
+            .with_event_notifier(Arc::new(move || {
+                broker_ev.drain_committed_events();
             }))
             .with_lane_filter(Some(DeliveryLane::OperatorPriority));
             let broker_c = Arc::clone(&broker);
@@ -296,6 +300,7 @@ impl DaemonServer {
         // Thread 5: `peer` lane worker + periodic retention sweep (`H3`, `H4`, `H-B`).
         {
             let broker_rec = Arc::clone(&broker);
+            let broker_ev = Arc::clone(&broker);
             let worker = DeliveryWorker::new(
                 Arc::clone(broker.store()),
                 Arc::clone(broker.barrier()),
@@ -307,6 +312,9 @@ impl DaemonServer {
             .with_probe(Arc::clone(broker.probe()))
             .with_sleep_reconciler(Arc::new(move || {
                 broker_rec.ensure_sleep_reconciled().map(|_| ())
+            }))
+            .with_event_notifier(Arc::new(move || {
+                broker_ev.drain_committed_events();
             }))
             .with_lane_filter(Some(DeliveryLane::Peer));
             let broker_c = Arc::clone(&broker);
@@ -357,7 +365,12 @@ impl DaemonServer {
                 let _ = broker_c.store().sweep_retention(startup_now);
                 let _ = broker_c.store().sweep_gone_members(startup_now);
                 let mut last_tick = Instant::now();
+                let mut last_event_drain = Instant::now();
                 while !shut.load(Ordering::SeqCst) {
+                    if last_event_drain.elapsed() >= Duration::from_millis(250) {
+                        last_event_drain = Instant::now();
+                        broker_c.drain_committed_events();
+                    }
                     if last_tick.elapsed() >= poll {
                         last_tick = Instant::now();
                         let _ = broker_c.restart_engine().tick(&broker_c);
@@ -589,6 +602,7 @@ fn run_codex_reconcile_loop(broker: &Arc<Broker>, shutdown: &Arc<AtomicBool>) {
                             .is_ok()
                     {
                         backoff_state.remove(&delivery_id);
+                        broker.drain_committed_events();
                     }
                 }
             }
@@ -729,18 +743,42 @@ fn handle_rpc_connection(
             let _ = write_frame(&mut stream, &resp);
             return;
         }
-        if let Err(err) = broker.authorize_operator_event_stream(peer, &req) {
-            let resp = RpcResponse::failure(req.op_id.clone(), err);
-            let _ = write_frame(&mut stream, &resp);
-            return;
-        }
+        let stream_principal = match broker.authorize_operator_event_stream(peer, &req) {
+            Ok(p) => p,
+            Err(err) => {
+                let resp = RpcResponse::failure(req.op_id.clone(), err);
+                let _ = write_frame(&mut stream, &resp);
+                return;
+            }
+        };
         let RpcMethod::StreamEvents { after_seq } = req.method else {
             unreachable!();
         };
 
         // Subscribe to the live hub BEFORE reading the catch-up window so zero events are missed
-        // across the catch-up -> live tail transition (`M4`).
-        let sub = broker.event_hub().subscribe();
+        // across the catch-up -> live tail transition (`M4`). Tag Companion streams so revoking
+        // Companion trust immediately terminates active streams (`ADR-0012` §4, `B1`).
+        let sub = broker
+            .event_hub()
+            .subscribe_with_kind(stream_principal.is_companion());
+
+        // `H4` revocation TOCTOU guard: re-verify enrolled Companion trust generation AFTER
+        // registering the subscription so a revoke/rotation that raced between auth and subscribe
+        // can NEVER leave a live stream surviving!
+        if let Some(auth_gen) = stream_principal.companion_trust_generation()
+            && !broker.is_companion_trust_still_valid(auth_gen)
+        {
+            let resp = RpcResponse::failure(
+                req.op_id.clone(),
+                RpcError::new(
+                    ErrorCode::Forbidden,
+                    "Companion trust was revoked or rotated before stream subscription completed",
+                ),
+            );
+            let _ = write_frame(&mut stream, &resp);
+            return;
+        }
+
         let (first_page, latest_seq, gap_dropped) =
             match broker.store().poll_event_log(after_seq, 100) {
                 Ok(v) => v,
@@ -775,6 +813,9 @@ fn handle_rpc_connection(
         let mut last_sent_seq = after_seq;
 
         if gap_dropped > 0 {
+            if sub.is_closed() || shutdown.load(Ordering::SeqCst) {
+                return;
+            }
             let first_missed = after_seq.saturating_add(1);
             let last_missed = first_page
                 .first()
@@ -792,13 +833,16 @@ fn handle_rpc_connection(
             }
         }
 
-        // Page through the entire persisted catch-up backlog in bounded chunks of 100 (`M4`, `M5`).
+        // Page through the entire persisted catch-up backlog in bounded chunks of 100 (`M4`, `M5`, `H4`).
         let mut page = first_page;
         loop {
-            if page.is_empty() || shutdown.load(Ordering::SeqCst) {
+            if page.is_empty() || shutdown.load(Ordering::SeqCst) || sub.is_closed() {
                 break;
             }
             for ev in page {
+                if sub.is_closed() || shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
                 if ev.seq > last_sent_seq {
                     last_sent_seq = ev.seq;
                     if write_frame(&mut stream, &EventStreamPacket::Event(ev)).is_err() {
@@ -806,7 +850,7 @@ fn handle_rpc_connection(
                     }
                 }
             }
-            if last_sent_seq >= latest_seq {
+            if last_sent_seq >= latest_seq || sub.is_closed() {
                 break;
             }
             match broker.store().poll_event_log(last_sent_seq, 100) {
@@ -815,8 +859,11 @@ fn handle_rpc_connection(
             }
         }
         let mut last_keepalive = Instant::now();
-        while !shutdown.load(Ordering::SeqCst) {
+        while !shutdown.load(Ordering::SeqCst) && !sub.is_closed() {
             if let Some(pkt) = sub.recv_timeout(Duration::from_millis(250)) {
+                if sub.is_closed() {
+                    return;
+                }
                 let to_send = match pkt {
                     EventStreamPacket::Event(ev) => {
                         if ev.seq <= last_sent_seq {
@@ -863,6 +910,8 @@ fn handle_rpc_connection(
                     }
                     last_keepalive = Instant::now();
                 }
+            } else if sub.is_closed() {
+                return;
             } else if last_keepalive.elapsed() >= Duration::from_secs(5) {
                 let ka = EventStreamPacket::Keepalive {
                     latest_seq: last_sent_seq,

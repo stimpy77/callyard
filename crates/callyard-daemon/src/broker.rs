@@ -3,6 +3,7 @@
 //! outside-terminal `confirm`, `joinas`/`leave`/`list`/`send`/`reply`/`show`/`op`/`inbox`/`config`,
 //! and retention sweeping (`ADR-0004`, `ADR-0007`, `ADR-0008`, `ADR-0009`).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -18,22 +19,26 @@ use callyard_notify::{
     QuietHoursSpec, RoutedAlertRequest, local_tz_offset_mins, route_human_alert,
 };
 use callyard_protocol::{
-    BrbInitiatorKind, ErrorCode, EventCmdPolicy, GuardrailMode, PROTOCOL_VERSION, RecipientTarget,
-    RpcError, RpcMethod, RpcRequest, RpcResponse, RpcResult, WatchSnapshot,
-    canonical_request_digest, classify_isolation, parse_recipient_token, parse_short_id,
-    sanitize_inline_text, sha256_hex, validate_member_name,
+    BrbInitiatorKind, CompanionTrustView, ConfirmationDecisionKind, ErrorCode, EventCmdPolicy,
+    GuardrailMode, PROTOCOL_VERSION, RecipientPreviewView, RecipientTarget,
+    ResolvedRecipientSummary, RpcError, RpcMethod, RpcRequest, RpcResponse, RpcResult,
+    WatchSnapshot, canonical_request_digest, classify_isolation, parse_recipient_token,
+    parse_short_id, sanitize_inline_text, sha256_hex, validate_group_name, validate_member_name,
 };
 use callyard_store::{
     AttachmentRecord, BrbReplyParams, BrbStartParams, CreateMessageParams, DEFAULT_BRB_WAIT_SECS,
     DEFAULT_BROADCAST_TTL_SECS, DEFAULT_CALL_TICKET_TTL_SECS, DEFAULT_CONFIRMATION_TTL_SECS,
     DEFAULT_IDEMPOTENCY_TTL_SECS, MAX_OWED_RESPONSE_BYTES, MembershipRecord, OwedQueryScope,
-    PendingAlertDispatch, PlanAlertParams, RateLimitPolicy, RegisterSessionParams, Store,
-    StoreError, TicketConsumeResult,
+    PendingAlertDispatch, PlanAlertParams, RateLimitPolicy, RegisterSessionParams, SenderPrincipal,
+    Store, StoreError, TicketConsumeResult, check_rate_limits_for_principal_tx,
+    resolve_recipients_with_groups_tx,
 };
 
 use crate::auth::{
-    ActionClass, AuthDecision, GuardrailState, OperatorSurface, Principal, authorize_control_action,
+    ActionClass, AuthDecision, GuardrailState, OperatorSurface, Principal,
+    authorize_control_action, companion_rpc_allowed,
 };
+use crate::companion_auth::{EnrolledCompanionTrust, default_companion_bundle_path};
 use crate::event_runner::{EventCommandRunner, EventStreamHub, validate_event_command_spec};
 use crate::restarts::{RestartEngine, RestartProbeSummary, host_surface_from_attachment};
 use crate::sys::{
@@ -159,7 +164,6 @@ struct AlertDispatcherCtx {
     notifier: Arc<dyn NotifierBackend>,
     host_runner: Arc<dyn CommandRunner>,
     event_hub: Arc<EventStreamHub>,
-    event_runner: Option<Arc<EventCommandRunner>>,
     clock: Arc<dyn Clock>,
     focus_bin: Option<PathBuf>,
     runtime_dir: Option<PathBuf>,
@@ -280,13 +284,9 @@ fn dispatch_claimed_alert(
         "fallback_reason": outcome.fallback_reason,
         "preview": sanitize_single_line_bounded(&pending.clean_body, 120),
     });
-    if let Some(entry) =
+    let _ =
         ctx.event_hub
-            .append_and_publish(&ctx.store, "alert_delivery_completed", payload, done_now)
-        && let Some(ref runner) = ctx.event_runner
-    {
-        runner.dispatch_event(&entry);
-    }
+            .append_and_publish(&ctx.store, "alert_delivery_completed", payload, done_now);
 }
 
 impl AlertDispatchPool {
@@ -461,6 +461,53 @@ impl Drop for AlertDispatchPool {
     }
 }
 
+/// Canonical sorted per-surface lock table (`ADR-0012` §8.1, `M10`).
+///
+/// Always acquires the table mutex briefly to clone/insert per-surface `Arc<Mutex<()>>` entries,
+/// releases the table mutex immediately, and locks entries in strictly sorted key order BEFORE
+/// `DispatchBarrier` so a slow `FocusMember` on surface A NEVER blocks hook registration on surface B!
+#[derive(Default)]
+struct SurfaceLockTable {
+    entries: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl SurfaceLockTable {
+    fn canonical_key(
+        host_kind: Option<&str>,
+        host_instance: Option<&str>,
+        host_surface: Option<&str>,
+        fallback: &str,
+    ) -> String {
+        match (host_kind, host_instance, host_surface) {
+            (Some(k), Some(i), Some(s)) if !k.is_empty() && !i.is_empty() && !s.is_empty() => {
+                format!("{k}:{i}:{s}")
+            }
+            _ => format!("fallback:{fallback}"),
+        }
+    }
+
+    fn sorted_mutexes(&self, raw_keys: &[String]) -> Vec<Arc<Mutex<()>>> {
+        let mut keys: Vec<&str> = raw_keys.iter().map(String::as_str).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let mut map = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() > 256 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        keys.into_iter()
+            .map(|k| {
+                Arc::clone(
+                    map.entry(k.to_string())
+                        .or_insert_with(|| Arc::new(Mutex::new(()))),
+                )
+            })
+            .collect()
+    }
+}
+
 /// Thread-safe Callyard broker core shared by the UDS JSON-RPC servers (`broker.sock` +
 /// `hook.sock`), the Claude HTTP-over-UDS server (`plugin.sock`), the background delivery workers,
 /// the `execve` event command runner, the authorized operator event stream hub, and tests.
@@ -479,10 +526,14 @@ pub struct Broker {
     focus_bin: Option<PathBuf>,
     runtime_dir: Option<PathBuf>,
     inflight_notifiers: Arc<AtomicUsize>,
+    /// Tracks confirmation IDs with an actively waiting, approve-capable OS notification banner
+    /// so same-surface terminal approval is refused while the banner is live, yet automatically
+    /// unblocks if the banner returns `Unavailable`, `TimedOut`, or was dropped (`R3-Medium2`).
+    active_notifier_banners: Arc<Mutex<std::collections::HashSet<String>>>,
     alert_pool: AlertDispatchPool,
-    /// Serializes host-surface registration, async surface enrichment, and click-to-focus
-    /// validation/handoff (canonical lock order: always acquire `surface_lock` BEFORE `barrier`, `H7`).
-    surface_lock: Arc<Mutex<()>>,
+    /// Per-surface lock table serializing host-surface registration, async enrichment, and
+    /// click-to-focus validation/handoff in canonical sorted key order BEFORE `barrier` (`ADR-0012` §8.1, `M10`).
+    surface_locks: Arc<SurfaceLockTable>,
     daemon_gen: i64,
     expected_uid: u32,
 }
@@ -503,6 +554,8 @@ impl Broker {
             cfg.dangerously_skip_guardrails,
             cfg.operator_probe.as_ref(),
         )?;
+        let event_hub = Arc::new(EventStreamHub::default());
+        event_hub.seed_from_store(&store);
         Ok(Self {
             store,
             barrier: Arc::new(DispatchBarrier::new()),
@@ -510,7 +563,7 @@ impl Broker {
             probe: cfg.operator_probe,
             clock: cfg.clock,
             rate_limits: RateLimitPolicy::default(),
-            event_hub: Arc::new(EventStreamHub::default()),
+            event_hub,
             event_runner: None,
             notifier: Arc::new(NoopNotifier),
             restart_engine: Arc::new(RestartEngine::new(now, awake)),
@@ -518,8 +571,9 @@ impl Broker {
             focus_bin: None,
             runtime_dir: None,
             inflight_notifiers: Arc::new(AtomicUsize::new(0)),
+            active_notifier_banners: Arc::new(Mutex::new(std::collections::HashSet::new())),
             alert_pool: AlertDispatchPool::new(),
-            surface_lock: Arc::new(Mutex::new(())),
+            surface_locks: Arc::new(SurfaceLockTable::default()),
             daemon_gen,
             expected_uid: current_euid(),
         })
@@ -531,7 +585,6 @@ impl Broker {
             notifier: Arc::clone(&self.notifier),
             host_runner: Arc::clone(&self.host_runner),
             event_hub: Arc::clone(&self.event_hub),
-            event_runner: self.event_runner.clone(),
             clock: Arc::clone(&self.clock),
             focus_bin: self.focus_bin.clone(),
             runtime_dir: self.runtime_dir.clone(),
@@ -570,6 +623,7 @@ impl Broker {
 
     #[must_use]
     pub fn with_event_hub(mut self, event_hub: Arc<EventStreamHub>) -> Self {
+        event_hub.seed_from_store(&self.store);
         self.event_hub = event_hub;
         self
     }
@@ -642,26 +696,41 @@ impl Broker {
         &self.event_hub
     }
 
-    /// Atomically appends a monotonic `event_log` entry and publishes it to all live operator
-    /// stream subscribers under ONE shared serialization lock (`M4`), then dispatches matching
-    /// operator-configured `execve` event commands asynchronously without blocking callers (`M2b-05`).
+    /// Drains all committed `event_log` rows newer than the hub's monotonic cursor, publishes
+    /// them to live subscribers in strictly ascending `seq` order, and dispatches any matching
+    /// operator event commands via `EventStreamHub`'s single post-lock dispatcher (`ADR-0012` §8, `B8`).
+    pub fn drain_committed_events(&self) {
+        let _ = self.event_hub.drain_committed_events(&self.store);
+    }
+
+    /// Atomically drains prior committed events, appends a monotonic `event_log` entry, and
+    /// publishes/dispatches everything in strictly monotonic `seq` order (`M4`, `M2b-05`, `B8`).
     pub fn emit_event(
         &self,
         event_kind: &str,
         payload: serde_json::Value,
         now: i64,
     ) -> Option<i64> {
-        let entry = self
-            .event_hub
-            .append_and_publish(&self.store, event_kind, payload, now)?;
-        let seq = entry.seq;
-        if let Some(ref runner) = self.event_runner {
-            runner.dispatch_event(&entry);
-        }
-        Some(seq)
+        self.event_hub
+            .append_and_publish(&self.store, event_kind, payload, now)
+            .map(|entry| entry.seq)
     }
 
-    /// Authorizes a live `StreamEvents` connection strictly for verified outside operators (`M2b-05`).
+    /// Best-effort asynchronous withdrawal of a delivered `CallyardNotifier` banner once resolved
+    /// in Companion or terminal (`ADR-0012` §5, `I1`).
+    fn spawn_withdraw_notification(&self, id: &str) {
+        if id.trim().is_empty() {
+            return;
+        }
+        let notifier = Arc::clone(&self.notifier);
+        let id_owned = id.to_string();
+        std::thread::spawn(move || {
+            notifier.withdraw_notification(&id_owned);
+        });
+    }
+
+    /// Authorizes a live `StreamEvents` connection for verified outside operators OR an enrolled,
+    /// kernel-verified Companion process (`M2b-05`, `ADR-0012` §4).
     pub fn authorize_operator_event_stream(
         &self,
         peer: PeerCreds,
@@ -683,10 +752,10 @@ impl Broker {
             ));
         }
         let principal = self.require_ready_caller(SocketChannel::Broker, peer, req)?;
-        if !principal.is_outside_operator() {
+        if !principal.is_watch_operator() {
             return Err(RpcError::new(
                 ErrorCode::NotOperatorTerminal,
-                "operator event stream requires a verified outside operator terminal (`ADR-0004`)",
+                "operator event stream requires a verified outside operator terminal or enrolled Companion (`ADR-0004`, `ADR-0012`)",
             ));
         }
         Ok(principal)
@@ -1020,9 +1089,18 @@ impl Broker {
             RpcMethod::BrbCancel { run_id } => {
                 self.handle_brb_cancel(&principal, op_id.as_deref(), method, run_id.as_deref(), now)
             }
-            RpcMethod::FocusMember { member_name } => {
-                self.handle_focus_member(&principal, member_name)
-            }
+            RpcMethod::FocusMember {
+                member_name,
+                expected_conversation_id,
+                expected_membership_epoch,
+                expected_attachment_gen,
+            } => self.handle_focus_member(
+                &principal,
+                member_name,
+                expected_conversation_id.as_deref(),
+                *expected_membership_epoch,
+                *expected_attachment_gen,
+            ),
             _ => Err(RpcError::new(
                 ErrorCode::Forbidden,
                 "method not permitted on /callyard plugin command surface",
@@ -1100,6 +1178,14 @@ impl Broker {
                     daemon_gen: self.daemon_gen,
                     guardrails_mode: eff,
                     persisted_guardrails_mode: persisted,
+                    capabilities: vec![
+                        "groups_v1".to_string(),
+                        "operator_mailbox_v1".to_string(),
+                        "companion_auth_v1".to_string(),
+                        "confirm_decision_v1".to_string(),
+                        "focus_expected_identity_v1".to_string(),
+                        "event_log_ordered_v1".to_string(),
+                    ],
                 })
             }
             RpcMethod::DaemonStatus => self.handle_daemon_status(),
@@ -1650,10 +1736,10 @@ impl Broker {
             }
             RpcMethod::PollEvents { after_seq, limit } => {
                 let principal = self.require_ready_caller(channel, peer, req)?;
-                if !principal.is_outside_operator() {
+                if !principal.is_watch_operator() {
                     return Err(RpcError::new(
                         ErrorCode::NotOperatorTerminal,
-                        "polling the operator event stream requires a verified outside operator terminal (`ADR-0004`)",
+                        "polling the operator event stream requires a verified outside operator terminal or enrolled Companion (`ADR-0004`, `ADR-0012`)",
                     ));
                 }
                 let (events, latest_seq, gap_dropped) = self
@@ -1706,26 +1792,79 @@ impl Broker {
                 }
                 let digest = canonical_request_digest(&req.method)
                     .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
-                let outcome = self
+                let detail = self
                     .store
-                    .execute_idempotent(
+                    .get_confirmation_detail(confirmation_id)
+                    .map_err(|_| {
+                        RpcError::new(
+                            ErrorCode::ConfirmationInvalid,
+                            format!("confirmation `{confirmation_id}` not found"),
+                        )
+                    })?;
+                if let Some(oid) = req.op_id.as_deref()
+                    && let Some((stored_digest, cached)) = self
+                        .store
+                        .lookup_idempotency_op::<RpcResult>(&principal.idempotency_key(), oid, now)
+                        .map_err(store_to_rpc_err)?
+                {
+                    if stored_digest != digest {
+                        return Err(RpcError::new(
+                            ErrorCode::IdempotencyConflict,
+                            format!("idempotency conflict for op_id `{oid}`"),
+                        ));
+                    }
+                    return Ok(cached);
+                }
+                if detail.action_kind == "companion_trust" {
+                    return Err(RpcError::new(
+                        ErrorCode::Forbidden,
+                        "enrolling Companion requires explicit binding verification via `callyard confirm <id> --binding <sha256>` or interactive `callyard companion trust` ceremony (`ADR-0012` §5)",
+                    ));
+                }
+                let companion_enrolled = self.load_enrolled_companion_trust()?.0.is_some();
+                let banner_truncated =
+                    detail.display_json.as_ref().is_none_or(|v| {
+                        v.get("banner_truncated")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false)
+                    }) || matches!(detail.action_kind.as_str(), "brb_then" | "event_cmd_add");
+                let other_approver_available = companion_enrolled
+                    || (!banner_truncated
+                        && self.notifier.supports_interactive_confirmation()
+                        && self.is_notifier_banner_active(confirmation_id));
+                let (action_kind, _, _) = self
+                    .store
+                    .decide_confirmation_v5(
+                        confirmation_id,
+                        None,
+                        ConfirmationDecisionKind::Approve,
+                        principal.surface_name(),
+                        peer.pid,
+                        !other_approver_available,
+                        now,
+                    )
+                    .map_err(store_to_rpc_err)?;
+                self.clear_notifier_banner_active(confirmation_id);
+                self.spawn_withdraw_notification(confirmation_id);
+                self.drain_committed_events();
+                let res = RpcResult::Confirmed {
+                    confirmation_id: confirmation_id.clone(),
+                    action_kind,
+                    summary: detail.display_summary,
+                };
+                if let Some(oid) = req.op_id.as_deref() {
+                    let _ = self.store.execute_idempotent(
                         &principal.idempotency_key(),
-                        req.op_id.as_deref(),
+                        Some(oid),
                         &digest,
                         now,
                         DEFAULT_IDEMPOTENCY_TTL_SECS,
-                        |tx| {
-                            let (action_kind, summary) =
-                                Store::confirm_pending_tx(tx, confirmation_id, peer.pid, now)?;
-                            Ok(RpcResult::Confirmed {
-                                confirmation_id: confirmation_id.clone(),
-                                action_kind,
-                                summary,
-                            })
-                        },
-                    )
-                    .map_err(store_to_rpc_err)?;
-                Ok(outcome.into_inner())
+                        |_| Ok(res.clone()),
+                    );
+                }
+                self.spawn_withdraw_notification(confirmation_id);
+                self.drain_committed_events();
+                Ok(res)
             }
             RpcMethod::RecordCompaction {
                 harness,
@@ -1908,14 +2047,18 @@ impl Broker {
                     confirmation_id.as_deref(),
                     now,
                 )?;
-                if let Some((cid, ak, sha)) = pending {
-                    self.store
-                        .consume_confirmation(&cid, &ak, &sha, now)
-                        .map_err(store_to_rpc_err)?;
-                }
+                // Atomic single-tx confirmation consumption + external_intents insert (`B4` #5).
                 let intent_id = self
                     .store
-                    .record_external_intent(kind, target_paths, summary, now)
+                    .record_external_intent_with_confirm(
+                        kind,
+                        target_paths,
+                        summary,
+                        pending
+                            .as_ref()
+                            .map(|(c, a, s)| (c.as_str(), a.as_str(), s.as_str())),
+                        now,
+                    )
                     .map_err(store_to_rpc_err)?;
                 Ok(RpcResult::ExternalIntentRecorded { intent_id })
             }
@@ -2047,9 +2190,20 @@ impl Broker {
                     &principal, run_id, client_id, *exit_code, *uncertain, note, now,
                 )
             }
-            RpcMethod::FocusMember { member_name } => {
+            RpcMethod::FocusMember {
+                member_name,
+                expected_conversation_id,
+                expected_membership_epoch,
+                expected_attachment_gen,
+            } => {
                 let principal = self.require_ready_caller(channel, peer, req)?;
-                self.handle_focus_member(&principal, member_name)
+                self.handle_focus_member(
+                    &principal,
+                    member_name,
+                    expected_conversation_id.as_deref(),
+                    *expected_membership_epoch,
+                    *expected_attachment_gen,
+                )
             }
             RpcMethod::ProbeRestarts => {
                 let principal = self.require_ready_caller(channel, peer, req)?;
@@ -2247,6 +2401,195 @@ impl Broker {
                     armed_owed_reminders: state_update.armed_owed_reminders,
                 })
             }
+            RpcMethod::CompanionTrust {
+                bundle_path,
+                revoke,
+                confirmation_id,
+            } => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_companion_trust(
+                    &principal,
+                    req.op_id.as_deref(),
+                    &req.method,
+                    bundle_path.as_deref(),
+                    *revoke,
+                    confirmation_id.as_deref(),
+                    now,
+                )
+            }
+            RpcMethod::CompanionTrustStatus => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_companion_trust_status(&principal)
+            }
+            RpcMethod::CreateGroup {
+                name,
+                parent_group_id,
+                description,
+            } => match self.authenticate_caller(channel, peer, req)? {
+                AuthOutcome::ReplayOnly {
+                    principal,
+                    request_digest,
+                } => {
+                    self.serve_cached_replay(&principal, req.op_id.as_deref(), &request_digest, now)
+                }
+                AuthOutcome::Ready(principal) => self.handle_create_group(
+                    &principal,
+                    req.op_id.as_deref(),
+                    &req.method,
+                    name,
+                    parent_group_id.as_deref(),
+                    description,
+                    now,
+                ),
+            },
+            RpcMethod::UpdateGroup {
+                group_id,
+                name,
+                parent_group_id,
+                description,
+                expected_revision,
+            } => match self.authenticate_caller(channel, peer, req)? {
+                AuthOutcome::ReplayOnly {
+                    principal,
+                    request_digest,
+                } => {
+                    self.serve_cached_replay(&principal, req.op_id.as_deref(), &request_digest, now)
+                }
+                AuthOutcome::Ready(principal) => self.handle_update_group(
+                    &principal,
+                    req.op_id.as_deref(),
+                    &req.method,
+                    group_id,
+                    name.as_deref(),
+                    parent_group_id.as_ref().map(|o| o.as_deref()),
+                    description.as_deref(),
+                    *expected_revision,
+                    now,
+                ),
+            },
+            RpcMethod::DeleteGroup {
+                group_id,
+                expected_revision,
+            } => match self.authenticate_caller(channel, peer, req)? {
+                AuthOutcome::ReplayOnly {
+                    principal,
+                    request_digest,
+                } => {
+                    self.serve_cached_replay(&principal, req.op_id.as_deref(), &request_digest, now)
+                }
+                AuthOutcome::Ready(principal) => self.handle_delete_group(
+                    &principal,
+                    req.op_id.as_deref(),
+                    &req.method,
+                    group_id,
+                    *expected_revision,
+                    now,
+                ),
+            },
+            RpcMethod::SetGroupMembers {
+                group_id,
+                conversation_ids,
+                expected_revision,
+            } => match self.authenticate_caller(channel, peer, req)? {
+                AuthOutcome::ReplayOnly {
+                    principal,
+                    request_digest,
+                } => {
+                    self.serve_cached_replay(&principal, req.op_id.as_deref(), &request_digest, now)
+                }
+                AuthOutcome::Ready(principal) => self.handle_set_group_members(
+                    &principal,
+                    req.op_id.as_deref(),
+                    &req.method,
+                    group_id,
+                    conversation_ids,
+                    *expected_revision,
+                    now,
+                ),
+            },
+            RpcMethod::ReorderGroups {
+                group_orders,
+                member_orders,
+                expected_group_revisions,
+            } => match self.authenticate_caller(channel, peer, req)? {
+                AuthOutcome::ReplayOnly {
+                    principal,
+                    request_digest,
+                } => {
+                    self.serve_cached_replay(&principal, req.op_id.as_deref(), &request_digest, now)
+                }
+                AuthOutcome::Ready(principal) => self.handle_reorder_groups(
+                    &principal,
+                    req.op_id.as_deref(),
+                    &req.method,
+                    group_orders,
+                    member_orders,
+                    expected_group_revisions,
+                    now,
+                ),
+            },
+            RpcMethod::ListGroups => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_list_groups(&principal)
+            }
+            RpcMethod::PreviewRecipients { recipients } => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_preview_recipients(&principal, recipients)
+            }
+            RpcMethod::SendValidated {
+                msg_type,
+                recipients,
+                body,
+                expected_recipient_digest,
+            } => match self.authenticate_caller(channel, peer, req)? {
+                AuthOutcome::ReplayOnly {
+                    principal,
+                    request_digest,
+                } => {
+                    self.serve_cached_replay(&principal, req.op_id.as_deref(), &request_digest, now)
+                }
+                AuthOutcome::Ready(principal) => self.handle_send_inner(
+                    &principal,
+                    req.op_id.as_deref(),
+                    &req.method,
+                    *msg_type,
+                    recipients,
+                    body,
+                    expected_recipient_digest.as_deref(),
+                    now,
+                ),
+            },
+            RpcMethod::ConfirmDecision {
+                confirmation_id,
+                binding_sha256,
+                decision,
+            } => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_confirm_decision(
+                    &principal,
+                    peer.pid,
+                    confirmation_id,
+                    binding_sha256,
+                    *decision,
+                    now,
+                )
+            }
+            RpcMethod::RevokeConfirmation { confirmation_id } => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_revoke_confirmation(&principal, confirmation_id, now)
+            }
+            RpcMethod::GetConfirmationDetail { confirmation_id } => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_get_confirmation_detail(&principal, confirmation_id)
+            }
+            RpcMethod::DismissAlert { alert_id } => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_dismiss_alert(&principal, alert_id, now)
+            }
+            RpcMethod::MarkOperatorReplyRead { msg_id, dismiss } => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_mark_operator_reply_read(&principal, msg_id, *dismiss, now)
+            }
         }
     }
 
@@ -2297,33 +2640,96 @@ impl Broker {
         Ok(cached)
     }
 
-    /// Registers a session attachment while holding the global `surface_lock` (canonical lock
-    /// order: `surface_lock` BEFORE `barrier`) and per-conversation [`DispatchBarrier`] so any
-    /// in-progress delivery claim or click-to-focus sees updated ownership atomically (`ADR-0004`, `H7`).
+    /// Registers a session attachment while holding sorted per-surface locks (canonical lock
+    /// order: `surface_locks` sorted BEFORE `barrier`, `ADR-0012` §8.1, `M10`) and per-conversation
+    /// [`DispatchBarrier`] so any in-progress delivery claim or click-to-focus on the same surface
+    /// sees updated ownership atomically without stalling unrelated surfaces!
     pub fn register_session_with_barrier(
         &self,
         params: &RegisterSessionParams,
         allow_takeover: bool,
     ) -> Result<callyard_store::RegisteredAttachment, RpcError> {
-        let _surface_guard = self
-            .surface_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let existing_conv = self
+        let mut locked_keys = Vec::with_capacity(2);
+        let new_key = SurfaceLockTable::canonical_key(
+            params
+                .endpoint_meta
+                .get("host_kind")
+                .and_then(|v| v.as_str()),
+            params
+                .endpoint_meta
+                .get("host_instance")
+                .and_then(|v| v.as_str()),
+            params
+                .endpoint_meta
+                .get("host_surface")
+                .and_then(|v| v.as_str()),
+            &params.native_session_id,
+        );
+        locked_keys.push(new_key.clone());
+        let existing_att = self
             .store
             .get_active_attachment_by_native(&params.harness, &params.native_session_id)
-            .map_err(store_to_rpc_err)?
-            .map(|a| a.conversation_id);
+            .map_err(store_to_rpc_err)?;
+        if let Some(ref prev) = existing_att {
+            if let Ok(Some(prev_host)) = self
+                .store
+                .get_active_host_attachment_for_conv(&prev.conversation_id)
+            {
+                locked_keys.push(SurfaceLockTable::canonical_key(
+                    Some(prev_host.host_kind.as_str()),
+                    prev_host.host_instance.as_deref(),
+                    prev_host.host_surface.as_deref(),
+                    &prev.conversation_id,
+                ));
+            } else {
+                locked_keys.push(SurfaceLockTable::canonical_key(
+                    None,
+                    None,
+                    None,
+                    &prev.conversation_id,
+                ));
+            }
+        }
+        // Re-verify existing attachment under lock in case a concurrent registration appeared (`R2-Low11`).
+        loop {
+            let mutexes = self.surface_locks.sorted_mutexes(&locked_keys);
+            let _surface_guards: Vec<_> = mutexes
+                .iter()
+                .map(|m| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+                .collect();
 
-        if let Some(conv_id) = existing_conv {
-            let _permit = self.barrier.acquire(&conv_id);
-            self.store
+            let live_existing = self
+                .store
+                .get_active_attachment_by_native(&params.harness, &params.native_session_id)
+                .map_err(store_to_rpc_err)?;
+            if let Some(ref prev) = live_existing {
+                let live_prev_key = if let Ok(Some(prev_host)) = self
+                    .store
+                    .get_active_host_attachment_for_conv(&prev.conversation_id)
+                {
+                    SurfaceLockTable::canonical_key(
+                        Some(prev_host.host_kind.as_str()),
+                        prev_host.host_instance.as_deref(),
+                        prev_host.host_surface.as_deref(),
+                        &prev.conversation_id,
+                    )
+                } else {
+                    SurfaceLockTable::canonical_key(None, None, None, &prev.conversation_id)
+                };
+                if !locked_keys.contains(&live_prev_key) {
+                    locked_keys.push(live_prev_key);
+                    continue;
+                }
+                let _permit = self.barrier.acquire(&prev.conversation_id);
+                return self
+                    .store
+                    .register_session(params, allow_takeover)
+                    .map_err(store_to_rpc_err);
+            }
+            return self
+                .store
                 .register_session(params, allow_takeover)
-                .map_err(store_to_rpc_err)
-        } else {
-            self.store
-                .register_session(params, allow_takeover)
-                .map_err(store_to_rpc_err)
+                .map_err(store_to_rpc_err);
         }
     }
 
@@ -2714,6 +3120,15 @@ impl Broker {
                     .ok_or_else(|| RpcError::new(ErrorCode::StaleAttachment, "stale attachment"))?;
                 (conversation_id.clone(), att)
             }
+            Principal::Operator {
+                surface: OperatorSurface::Companion { .. },
+                ..
+            } => {
+                return Err(RpcError::new(
+                    ErrorCode::Forbidden,
+                    "Companion cannot invoke `joinas` (`ADR-0012` §4)",
+                ));
+            }
             Principal::Hook { .. } => unreachable!(),
         };
 
@@ -2856,19 +3271,36 @@ impl Broker {
                     Some((matched_cid, "join_proposal".to_string(), binding_sha256))
                 } else {
                     let summary = format!("approve {safe_join_summary}");
+                    let clean_summary = sanitize_single_line_bounded(&summary, 200);
+                    // Also mark truncated when agent-supplied description exceeded 120 chars (`R3-Low1`).
+                    let banner_truncated = summary.len() > 200
+                        || clean_summary != summary
+                        || description.chars().count() > 120;
+                    let display_json = serde_json::json!({
+                        "action_kind": "join_proposal",
+                        "summary": summary,
+                        "binding_sha256": binding_sha256,
+                        "details": binding_payload,
+                        "initiator_surface": principal.surface_name(),
+                        "complete": true,
+                        "banner_truncated": banner_truncated,
+                    });
                     let (prompt, is_new) = self
                         .store
-                        .create_or_reuse_pending_confirmation(
+                        .create_or_reuse_pending_confirmation_v5(
                             "join_proposal",
                             &binding_sha256,
-                            &summary,
+                            &clean_summary,
                             &payload_json,
+                            &display_json,
+                            principal.surface_name(),
                             now,
                             DEFAULT_CONFIRMATION_TTL_SECS,
                         )
                         .map_err(store_to_rpc_err)?;
                     if is_new {
-                        self.dispatch_confirmation_notice(&prompt);
+                        self.drain_committed_events();
+                        self.dispatch_confirmation_notice(&prompt, banner_truncated);
                     }
                     return Err(RpcError::confirmation_required(prompt));
                 }
@@ -3061,6 +3493,15 @@ impl Broker {
                     "session is not currently joined",
                 ));
             }
+            Principal::Operator {
+                surface: OperatorSurface::Companion { .. },
+                ..
+            } => {
+                return Err(RpcError::new(
+                    ErrorCode::Forbidden,
+                    "Companion cannot invoke `leave` (`ADR-0012` §4)",
+                ));
+            }
             Principal::Hook { .. } => unreachable!(),
         };
 
@@ -3149,15 +3590,15 @@ impl Broker {
                 format!("lifecycle hooks cannot execute `{cmd_label}`"),
             ));
         }
-        if !principal.is_outside_operator() && for_member.is_some() {
+        if !principal.is_watch_operator() && for_member.is_some() {
             return Err(RpcError::new(
                 ErrorCode::Forbidden,
-                format!("non-outside callers cannot use `--for` with `{cmd_label}`"),
+                format!("non-operator callers cannot use `--for` with `{cmd_label}`"),
             ));
         }
         match principal {
             Principal::Operator {
-                surface: OperatorSurface::OutsideTerminal,
+                surface: OperatorSurface::OutsideTerminal | OperatorSurface::Companion { .. },
                 ..
             } => {
                 let raw = for_member.ok_or_else(|| {
@@ -3986,7 +4427,6 @@ impl Broker {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_lines)]
     fn handle_send(
         &self,
         principal: &Principal,
@@ -3997,23 +4437,55 @@ impl Broker {
         body: &str,
         now: i64,
     ) -> Result<RpcResult, RpcError> {
-        let (sender_conv_id, sender_epoch, sender_name) = match principal {
+        self.handle_send_inner(
+            principal, op_id, method, msg_type, recipients, body, None, now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn handle_send_inner(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        msg_type: callyard_protocol::MessageType,
+        recipients: &[String],
+        body: &str,
+        expected_recipient_digest: Option<&str>,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        let (sender_principal, sender_conv_id, sender_epoch, sender_name) = match principal {
             Principal::JoinedRoot {
                 conversation_id,
                 epoch,
                 member_name,
                 ..
-            } => (conversation_id.clone(), *epoch, member_name.clone()),
+            } => (
+                SenderPrincipal::Member {
+                    conversation_id: conversation_id.clone(),
+                    epoch: *epoch,
+                    name: member_name.clone(),
+                },
+                Some(conversation_id.clone()),
+                Some(*epoch),
+                member_name.clone(),
+            ),
+            Principal::Operator { .. } => (
+                SenderPrincipal::Operator,
+                None,
+                None,
+                "callyard operator".to_string(),
+            ),
             Principal::UnjoinedRoot { .. } => {
                 return Err(RpcError::new(
                     ErrorCode::NotJoined,
                     "join the yard first before sending messages",
                 ));
             }
-            _ => {
+            Principal::Hook { .. } => {
                 return Err(RpcError::new(
                     ErrorCode::Forbidden,
-                    "only a joined root session can execute `callyard send`",
+                    "lifecycle hooks cannot execute `callyard send`",
                 ));
             }
         };
@@ -4042,16 +4514,15 @@ impl Broker {
             })
             .collect::<Result<_, _>>()?;
 
-        let is_broadcast = parsed_targets
-            .iter()
-            .any(|t| matches!(t, RecipientTarget::All));
         let digest = canonical_request_digest(method)
             .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
         let limits = self.rate_limits;
+        let expected_digest_owned = expected_recipient_digest.map(ToString::to_string);
 
-        // Resolve recipients, check rate/queue limits, and persist deliveries INSIDE the
-        // idempotent transaction so retrying the same `op_id` preserves the original frozen
-        // recipient set even if a new member joins afterwards (`ADR-0004`, `M2b-03`)!
+        // Resolve recipients (including hierarchical `@group` expansion & post-resolution broadcast
+        // parity), check optional `expected_recipient_digest` staleness, check null-safe rate
+        // limits, persist deliveries, AND append in-tx `message_sent`/`obligation_owed` events all
+        // inside ONE atomic idempotent transaction (`ADR-0004`, `ADR-0012` §§6–7, `B6`/`I6`/`I7`)!
         let outcome = self
             .store
             .execute_idempotent(
@@ -4061,39 +4532,53 @@ impl Broker {
                 now,
                 DEFAULT_IDEMPOTENCY_TTL_SECS,
                 |tx| {
-                    let resolved = Store::resolve_recipients_tx(
+                    let resolved = resolve_recipients_with_groups_tx(
                         tx,
-                        &sender_conv_id,
-                        sender_epoch,
+                        &sender_principal,
                         &parsed_targets,
+                        false,
                     )?;
-                    Store::check_rate_limits_tx(
+                    if let Some(ref exp_dig) = expected_digest_owned
+                        && &resolved.recipient_digest != exp_dig
+                    {
+                        return Err(StoreError::InvalidState(format!(
+                            "recipient set changed since preview (expected digest `{exp_dig}`, current `{}`); refresh preview and retry",
+                            resolved.recipient_digest
+                        )));
+                    }
+                    let target_tuples: Vec<(String, i64, String)> = resolved
+                        .recipients
+                        .iter()
+                        .map(|(cid, ep, name, _)| (cid.clone(), *ep, name.clone()))
+                        .collect();
+                    check_rate_limits_for_principal_tx(
                         tx,
-                        &sender_conv_id,
-                        sender_epoch,
-                        &resolved,
-                        is_broadcast,
+                        &sender_principal,
+                        &target_tuples,
+                        resolved.is_broadcast,
                         0,
                         limits,
                         now,
                     )?;
 
-                    let created = Store::create_message_tx(
+                    let created = Store::create_message_with_meta_tx(
                         tx,
                         &CreateMessageParams {
-                            sender_conv_id: Some(sender_conv_id.clone()),
-                            sender_epoch: Some(sender_epoch),
+                            sender_conv_id: sender_conv_id.clone(),
+                            sender_epoch,
                             sender_name: sender_name.clone(),
                             msg_type,
                             reply_to_msg_id: None,
                             causal_depth: 0,
                             body: body.to_string(),
-                            recipients: resolved,
-                            is_broadcast,
+                            recipients: target_tuples,
+                            is_broadcast: resolved.is_broadcast,
                             brb_run_id: None,
-                            ttl_secs: is_broadcast.then_some(DEFAULT_BROADCAST_TTL_SECS),
+                            ttl_secs: resolved.is_broadcast.then_some(DEFAULT_BROADCAST_TTL_SECS),
                             now,
                         },
+                        Some(&resolved.target_expr),
+                        &resolved.matched_group_names,
                     )?;
                     Ok(RpcResult::MessageSent {
                         msg_id: created.msg_id,
@@ -4109,29 +4594,8 @@ impl Broker {
 
         let executed = outcome.is_executed();
         let result = outcome.into_inner();
-        if executed
-            && let RpcResult::MessageSent {
-                ref msg_id,
-                ref short_id,
-                msg_type,
-                ref sender_name,
-                ref recipients,
-                ..
-            } = result
-        {
-            self.emit_event(
-                "message_sent",
-                serde_json::json!({
-                    "msg_id": msg_id,
-                    "short_id": short_id,
-                    "msg_type": msg_type.as_u8(),
-                    "sender": sender_name,
-                    "recipients": recipients,
-                    "body_len": body.len(),
-                    "body_preview": sanitize_single_line_bounded(body, MAX_EVENT_BODY_PREVIEW_CHARS),
-                }),
-                now,
-            );
+        if executed {
+            self.drain_committed_events();
         }
         Ok(result)
     }
@@ -4148,6 +4612,69 @@ impl Broker {
         extra_recipients: &[String],
         now: i64,
     ) -> Result<RpcResult, RpcError> {
+        let normalized_id = parse_short_id(target_short_id)
+            .map_err(|e| RpcError::new(ErrorCode::BadRequest, e.to_string()))?;
+
+        // Operator replies (`ADR-0012` §6): route Type-3 reply with `sender_conv_id = NULL`,
+        // `sender_name = "callyard operator"` cleanly to the parent sender + optional extras.
+        if principal.is_operator() {
+            let full_body = match note {
+                Some(n) if !n.trim().is_empty() => format!("{body}\n[note] {n}"),
+                _ => body.to_string(),
+            };
+            if full_body.trim().is_empty() {
+                return Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    "reply body cannot be empty",
+                ));
+            }
+            let parsed_extras: Vec<RecipientTarget> = extra_recipients
+                .iter()
+                .map(|r| {
+                    parse_recipient_token(r)
+                        .map_err(|e| RpcError::new(ErrorCode::BadRequest, e.to_string()))
+                })
+                .collect::<Result<_, _>>()?;
+            let digest = canonical_request_digest(method)
+                .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+            let limits = self.rate_limits;
+            let outcome = self
+                .store
+                .execute_idempotent(
+                    &principal.idempotency_key(),
+                    op_id,
+                    &digest,
+                    now,
+                    DEFAULT_IDEMPOTENCY_TTL_SECS,
+                    |tx| {
+                        let rec = Store::record_operator_reply_tx(
+                            tx,
+                            &normalized_id,
+                            &full_body,
+                            &parsed_extras,
+                            limits,
+                            now,
+                        )?;
+                        Ok(RpcResult::Replied {
+                            msg_id: rec.msg_id,
+                            short_id: rec.short_id,
+                            reply_to_short_id: rec.reply_to_short_id,
+                            sender_name: "callyard operator".to_string(),
+                            recipients: rec.recipient_names,
+                            delivery_ids: rec.delivery_ids,
+                            closed_obligation: rec.closed_obligation,
+                        })
+                    },
+                )
+                .map_err(store_to_rpc_err)?;
+            let executed = outcome.is_executed();
+            let result = outcome.into_inner();
+            if executed {
+                self.drain_committed_events();
+            }
+            return Ok(result);
+        }
+
         let (caller_conv_id, caller_epoch, caller_name) = match principal {
             Principal::JoinedRoot {
                 conversation_id,
@@ -4164,13 +4691,10 @@ impl Broker {
             _ => {
                 return Err(RpcError::new(
                     ErrorCode::Forbidden,
-                    "only a joined root session can execute `callyard reply`",
+                    "only a joined root session or verified operator can execute `callyard reply`",
                 ));
             }
         };
-
-        let normalized_id = parse_short_id(target_short_id)
-            .map_err(|e| RpcError::new(ErrorCode::BadRequest, e.to_string()))?;
 
         // Check if `target_short_id` references a planned-restart (`brb`) run or notice (`M3-03`).
         if self
@@ -4308,31 +4832,8 @@ impl Broker {
 
         let executed = outcome.is_executed();
         let result = outcome.into_inner();
-        if executed
-            && let RpcResult::Replied {
-                ref msg_id,
-                ref short_id,
-                ref reply_to_short_id,
-                ref sender_name,
-                ref recipients,
-                closed_obligation,
-                ..
-            } = result
-        {
-            self.emit_event(
-                "message_replied",
-                serde_json::json!({
-                    "msg_id": msg_id,
-                    "short_id": short_id,
-                    "reply_to_short_id": reply_to_short_id,
-                    "sender": sender_name,
-                    "recipients": recipients,
-                    "closed_obligation": closed_obligation,
-                    "body_len": full_body.len(),
-                    "body_preview": sanitize_single_line_bounded(&full_body, MAX_EVENT_BODY_PREVIEW_CHARS),
-                }),
-                now,
-            );
+        if executed {
+            self.drain_committed_events();
         }
         Ok(result)
     }
@@ -4568,7 +5069,9 @@ impl Broker {
             &serde_json::json!({
                 "reason": safe_reason,
                 "wait_secs": effective_wait,
+                "then_cmd": trimmed_then,
                 "then_cmd_hash": then_hash,
+                "complete": true,
             }),
             &summary,
             confirmation_id,
@@ -4962,10 +5465,14 @@ impl Broker {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_focus_member(
         &self,
         principal: &Principal,
         member: &str,
+        expected_conversation_id: Option<&str>,
+        expected_membership_epoch: Option<i64>,
+        expected_attachment_gen: Option<i64>,
     ) -> Result<RpcResult, RpcError> {
         if !principal.is_operator() {
             return Err(RpcError::new(
@@ -4974,23 +5481,210 @@ impl Broker {
             ));
         }
         let clean = member.trim().trim_start_matches('@');
-        let att = self
-            .store
-            .get_member_host_attachment(clean)
-            .map_err(store_to_rpc_err)?
-            .ok_or_else(|| {
-                RpcError::new(ErrorCode::NotFound, format!("member `@{clean}` not found"))
-            })?;
+
+        let verify_member_ownership = || -> Result<
+            Result<(callyard_store::HostAttachmentRecord, i64), RpcResult>,
+            RpcError,
+        > {
+            let (att, att_gen, is_active) = self
+                .store
+                .get_member_host_attachment_with_gen(clean)
+                .map_err(store_to_rpc_err)?
+                .ok_or_else(|| {
+                    RpcError::new(ErrorCode::NotFound, format!("member `@{clean}` not found"))
+                })?;
+
+            let mname = att.member_name.clone().unwrap_or_else(|| clean.to_string());
+            let resume_cmd = att.resume_cmd.clone();
+
+            // Verify expected `(conversation_id, membership_epoch, attachment_gen)` when supplied
+            // by Companion so mid-flight renames or `/clear` swaps NEVER focus the wrong session (`B9`)!
+            if expected_conversation_id.is_some_and(|cid| cid != att.conversation_id)
+                || expected_membership_epoch.is_some_and(|ep| att.membership_epoch != Some(ep))
+                || expected_attachment_gen.is_some_and(|g| g != att_gen)
+            {
+                return Ok(Err(RpcResult::MemberFocused {
+                    member_name: mname,
+                    host_kind: att.host_kind,
+                    outcome: "stale_member_identity".to_string(),
+                    detail: format!(
+                        "refused focus: member `@{clean}` changed identity or attachment generation since snapshot; refresh roster"
+                    ),
+                    resume_cmd,
+                }));
+            }
+
+            if !is_active {
+                return Ok(Err(RpcResult::MemberFocused {
+                    member_name: mname,
+                    host_kind: att.host_kind,
+                    outcome: "session_offline".to_string(),
+                    detail: format!(
+                        "session `@{clean}` is offline or detached; use resume command instead"
+                    ),
+                    resume_cmd,
+                }));
+            }
+
+            if let (Some(hi), Some(hs)) = (
+                att.host_instance.as_deref(),
+                att.host_surface.as_deref(),
+            ) && let Some((owner_conv_id, owner_name)) = self
+                .store
+                .find_conflicting_surface_owner(&att.host_kind, hi, hs, &att.conversation_id)
+                .map_err(store_to_rpc_err)?
+            {
+                let owner_label = owner_name.map_or(owner_conv_id, |n| format!("@{n}"));
+                return Ok(Err(RpcResult::MemberFocused {
+                    member_name: mname,
+                    host_kind: att.host_kind,
+                    outcome: "stale_surface_reused".to_string(),
+                    detail: format!(
+                        "refused focus: surface `{hs}` is now owned by different session {owner_label}; use resume command instead"
+                    ),
+                    resume_cmd,
+                }));
+            }
+
+            if att.root_pid > 0 {
+                if !self.probe.is_pid_alive(att.root_pid) {
+                    return Ok(Err(RpcResult::MemberFocused {
+                        member_name: mname,
+                        host_kind: att.host_kind,
+                        outcome: "session_offline".to_string(),
+                        detail: format!(
+                            "session `@{clean}` root PID {} is no longer alive",
+                            att.root_pid
+                        ),
+                        resume_cmd,
+                    }));
+                }
+                if let (Some(recorded_start), Some(live_start)) = (
+                    att.root_pid_start_time,
+                    self.probe.pid_start_time(att.root_pid),
+                ) && (live_start - recorded_start).abs() > 2
+                {
+                    return Ok(Err(RpcResult::MemberFocused {
+                        member_name: mname,
+                        host_kind: att.host_kind,
+                        outcome: "session_offline".to_string(),
+                        detail: format!(
+                            "session `@{clean}` root PID {} was reused by a newer process",
+                            att.root_pid
+                        ),
+                        resume_cmd,
+                    }));
+                }
+            }
+
+            Ok(Ok((att, att_gen)))
+        };
+
+        // Phase 1: Fast ownership pre-check (locks ONLY this target's surface mutex, then
+        // releases BEFORE external `host.validate` subprocess — `ADR-0012` §8.1, `B9`, `M10`).
+        let (att_peek, _) = match verify_member_ownership()? {
+            Ok(pair) => pair,
+            Err(refused) => return Ok(refused),
+        };
+        let target_surface_key = SurfaceLockTable::canonical_key(
+            Some(att_peek.host_kind.as_str()),
+            att_peek.host_instance.as_deref(),
+            att_peek.host_surface.as_deref(),
+            &att_peek.conversation_id,
+        );
+        let (att, initial_gen) = {
+            let mutexes = self
+                .surface_locks
+                .sorted_mutexes(std::slice::from_ref(&target_surface_key));
+            let _surface_guards: Vec<_> = mutexes
+                .iter()
+                .map(|m| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+                .collect();
+            match verify_member_ownership()? {
+                Ok(pair) => pair,
+                Err(refused) => return Ok(refused),
+            }
+        };
+        let member_name = att.member_name.clone().unwrap_or_else(|| clean.to_string());
+        let effective_resume = att.resume_cmd.clone();
+
+        // Phase 2: Validate host surface liveness outside locks.
         let surface = host_surface_from_attachment(&att);
         let host = host_for_kind_with_runner(surface.host_kind, Arc::clone(&self.host_runner));
-        let (outcome_label, detail, resume_cmd) = match host.focus(&surface) {
+        let live_surface = match host.validate(&surface) {
+            Ok(SurfaceValidity::Live(s)) => *s,
+            Ok(SurfaceValidity::Stale { reason }) => {
+                return Ok(RpcResult::MemberFocused {
+                    member_name,
+                    host_kind: surface.host_kind.as_str().to_string(),
+                    outcome: "stale_surface".to_string(),
+                    detail: reason,
+                    resume_cmd: effective_resume,
+                });
+            }
+            Ok(SurfaceValidity::HostUnavailable { reason }) => {
+                return Ok(RpcResult::MemberFocused {
+                    member_name,
+                    host_kind: surface.host_kind.as_str().to_string(),
+                    outcome: "host_unavailable".to_string(),
+                    detail: reason,
+                    resume_cmd: effective_resume,
+                });
+            }
+            Err(err) => {
+                return Ok(RpcResult::MemberFocused {
+                    member_name,
+                    host_kind: surface.host_kind.as_str().to_string(),
+                    outcome: "failed".to_string(),
+                    detail: err.to_string(),
+                    resume_cmd: effective_resume,
+                });
+            }
+        };
+
+        // Phase 3: Re-acquire canonical per-surface lock -> `barrier`, re-verify identity & gen
+        // haven't drifted, and hold ONLY this surface's lock across `host.focus_validated` (`B9`, `I10`, `M10`).
+        let phase3_mutexes = self.surface_locks.sorted_mutexes(&[target_surface_key]);
+        let _surface_guards: Vec<_> = phase3_mutexes
+            .iter()
+            .map(|m| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+            .collect();
+        let _focus_permit = self.barrier.acquire(&att.conversation_id);
+        match verify_member_ownership()? {
+            Ok((re_att, re_gen)) => {
+                if re_att.conversation_id != att.conversation_id
+                    || re_att.membership_epoch != att.membership_epoch
+                    || re_gen != initial_gen
+                    || re_att.host_kind != att.host_kind
+                    || re_att.host_instance != att.host_instance
+                    || re_att.host_surface != att.host_surface
+                {
+                    return Ok(RpcResult::MemberFocused {
+                        member_name,
+                        host_kind: live_surface.host_kind.as_str().to_string(),
+                        outcome: "stale_member_identity".to_string(),
+                        detail: "refused focus: member attachment changed during validation"
+                            .to_string(),
+                        resume_cmd: effective_resume,
+                    });
+                }
+            }
+            Err(refused) => return Ok(refused),
+        }
+
+        let (outcome_label, detail, resume_cmd) = match host.focus_validated(&live_surface) {
             Ok(FocusOutcome::Focused) => (
                 "focused".to_string(),
                 format!(
                     "focused {} surface {}",
-                    surface.host_kind, surface.surface_id
+                    live_surface.host_kind, live_surface.surface_id
                 ),
-                att.resume_cmd,
+                effective_resume,
+            ),
+            Ok(FocusOutcome::SelectedWindowNotRaised { detail }) => (
+                "selected_window_not_raised".to_string(),
+                detail,
+                effective_resume,
             ),
             Ok(FocusOutcome::UnsupportedWithHint {
                 location_summary,
@@ -4998,18 +5692,18 @@ impl Broker {
             }) => (
                 "unsupported_with_hint".to_string(),
                 location_summary,
-                resume_cmd.or(att.resume_cmd),
+                resume_cmd.or(effective_resume),
             ),
             Ok(FocusOutcome::StaleSurface { reason, resume_cmd }) => (
                 "stale_surface".to_string(),
                 reason,
-                resume_cmd.or(att.resume_cmd),
+                resume_cmd.or(effective_resume),
             ),
-            Err(err) => ("failed".to_string(), err.to_string(), att.resume_cmd),
+            Err(err) => ("failed".to_string(), err.to_string(), effective_resume),
         };
         Ok(RpcResult::MemberFocused {
-            member_name: att.member_name.unwrap_or_else(|| clean.to_string()),
-            host_kind: surface.host_kind.as_str().to_string(),
+            member_name,
+            host_kind: live_surface.host_kind.as_str().to_string(),
             outcome: outcome_label,
             detail,
             resume_cmd,
@@ -5334,14 +6028,22 @@ impl Broker {
                 Ok(Ok(att))
             };
 
-        // Phase 1: Fast pre-check under canonical lock order (`surface_lock` -> `barrier`), then
-        // release before invoking the external `host.validate` subprocess so unrelated sessions
-        // are never blocked during validation (`H7`).
+        // Phase 1: Fast pre-check under canonical per-surface lock -> `barrier`, then release
+        // before invoking the external `host.validate` subprocess (`H7`, `M10`).
+        let alert_surface_key = SurfaceLockTable::canonical_key(
+            alert.target_host_kind.as_deref(),
+            alert.target_host_instance.as_deref(),
+            alert.target_host_surface.as_deref(),
+            sender_conv_id,
+        );
         let att = {
-            let _surface_guard = self
-                .surface_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mutexes = self
+                .surface_locks
+                .sorted_mutexes(std::slice::from_ref(&alert_surface_key));
+            let _surface_guards: Vec<_> = mutexes
+                .iter()
+                .map(|m| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+                .collect();
             let _focus_permit = self.barrier.acquire(sender_conv_id);
             match verify_current_ownership()? {
                 Ok(att) => att,
@@ -5387,14 +6089,14 @@ impl Broker {
             }
         };
 
-        // Phase 3 (`H7`): Re-acquire `surface_lock` -> `barrier`, re-verify ownership & PID
-        // liveness immediately after `host.validate(...)`, AND hold both locks continuously
-        // through `host.focus_validated(&live_surface)` so NO registration or async surface
-        // enrichment can slip between verification and final focus handoff!
-        let _surface_guard = self
-            .surface_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Phase 3 (`H7`, `M10`): Re-acquire per-surface lock -> `barrier`, re-verify ownership &
+        // PID liveness immediately after `host.validate(...)`, AND hold ONLY this surface's lock
+        // through `host.focus_validated(&live_surface)` so unrelated registrations are never stalled!
+        let phase3_mutexes = self.surface_locks.sorted_mutexes(&[alert_surface_key]);
+        let _surface_guards: Vec<_> = phase3_mutexes
+            .iter()
+            .map(|m| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+            .collect();
         let _focus_permit = self.barrier.acquire(sender_conv_id);
         if let Err(refused) = verify_current_ownership()? {
             return Ok(refused);
@@ -5407,6 +6109,11 @@ impl Broker {
                     "focused {} surface {}",
                     live_surface.host_kind, live_surface.surface_id
                 ),
+                effective_resume,
+            ),
+            Ok(FocusOutcome::SelectedWindowNotRaised { detail }) => (
+                "selected_window_not_raised".to_string(),
+                detail,
                 effective_resume,
             ),
             Ok(FocusOutcome::UnsupportedWithHint {
@@ -6064,16 +6771,16 @@ impl Broker {
         alert_limit: usize,
         now: i64,
     ) -> Result<RpcResult, RpcError> {
-        if !principal.is_outside_operator() {
+        if !principal.is_watch_operator() {
             return Err(RpcError::new(
                 ErrorCode::NotOperatorTerminal,
-                "`callyard watch` requires a verified outside operator terminal (`ADR-0004`)",
+                "`callyard watch` requires a verified outside operator terminal or enrolled Companion (`ADR-0004`, `ADR-0012`)",
             ));
         }
         let (_, _, yolo_override, _) = self.guardrail_snapshot();
         // Capture all watch state, persisted guardrail mode, AND its `latest_seq` event cursor
         // inside ONE pure read-only SQLite transaction so the guardrail badge and event sequence
-        // can NEVER disagree (`M4`, `Add-M3`, `Add-L1`).
+        // can NEVER disagree (`M4`, `Add-M3`, `Add-L1`, `I8`).
         let data = self
             .store
             .read_watch_snapshot_data(event_limit, alert_limit, now)
@@ -6118,6 +6825,17 @@ impl Broker {
             recent_alerts: data.recent_alerts,
             recent_events: data.recent_events,
             latest_seq: data.latest_seq,
+            groups: data.groups,
+            total_groups: data.total_groups,
+            groups_truncated: data.groups_truncated,
+            pending_confirmations: data.pending_confirmations,
+            total_pending_confirmations: data.total_pending_confirmations,
+            pending_confirmations_truncated: data.pending_confirmations_truncated,
+            operator_mailbox: data.operator_mailbox,
+            operator_mailbox_truncated: data.operator_mailbox_truncated,
+            unread_operator_replies: data.unread_operator_replies,
+            attention_total_count: data.attention_total_count,
+            companion_trusted: data.companion_trusted,
         })))
     }
 
@@ -6204,8 +6922,14 @@ impl Broker {
         let store = Arc::clone(&self.store);
         let runner = Arc::clone(&self.host_runner);
         let clock = Arc::clone(&self.clock);
-        let surface_lock = Arc::clone(&self.surface_lock);
+        let surface_locks = Arc::clone(&self.surface_locks);
         let att_id = attachment_id.to_string();
+        let prev_skey = SurfaceLockTable::canonical_key(
+            endpoint_meta.get("host_kind").and_then(|v| v.as_str()),
+            endpoint_meta.get("host_instance").and_then(|v| v.as_str()),
+            endpoint_meta.get("host_surface").and_then(|v| v.as_str()),
+            &att_id,
+        );
         let cwd_owned = cwd.to_string();
         std::thread::spawn(move || {
             let loc = callyard_hosts::detect_host_surface_with_runner(
@@ -6233,10 +6957,18 @@ impl Broker {
                 extra.insert("host_tty".to_string(), serde_json::json!(tty));
             }
             let ow = serde_json::to_value(&loc.os_window).unwrap_or_else(|_| serde_json::json!({}));
-            // Serialize surface enrichment against click-to-focus (`H7`).
-            let _surface_guard = surface_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Lock BOTH prior and newly detected surface keys in sorted order (`R2-Low11`).
+            let skey = SurfaceLockTable::canonical_key(
+                Some(loc.host_kind.as_str()),
+                Some(&loc.host_instance),
+                Some(&loc.surface_id),
+                &att_id,
+            );
+            let mutexes = surface_locks.sorted_mutexes(&[prev_skey, skey]);
+            let _surface_guards: Vec<_> = mutexes
+                .iter()
+                .map(|m| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+                .collect();
             let _ = store.update_attachment_host_surface(
                 &att_id,
                 loc.host_kind.as_str(),
@@ -6325,7 +7057,7 @@ impl Broker {
                                 &reason,
                                 now,
                             );
-                            if let Some(entry) = event_hub.append_and_publish(
+                            let _ = event_hub.append_and_publish(
                                 &store,
                                 "host_quit_detected",
                                 serde_json::json!({
@@ -6336,10 +7068,8 @@ impl Broker {
                                     "via": "session_end_probe",
                                 }),
                                 now,
-                            ) && let Some(ref er) = event_runner
-                            {
-                                er.dispatch_event(&entry);
-                            }
+                            );
+                            let _ = &event_runner;
                             return;
                         }
                     }
@@ -6378,19 +7108,34 @@ impl Broker {
                     )))
                 } else {
                     let clean_summary = sanitize_single_line_bounded(summary, 200);
+                    let banner_truncated = matches!(action_kind, "brb_then" | "event_cmd_add")
+                        || summary.len() > 200
+                        || clean_summary != summary;
+                    let display_json = serde_json::json!({
+                        "action_kind": action_kind,
+                        "summary": summary,
+                        "binding_sha256": binding_sha256,
+                        "details": binding_payload,
+                        "initiator_surface": principal.surface_name(),
+                        "complete": true,
+                        "banner_truncated": banner_truncated,
+                    });
                     let (prompt, is_new) = self
                         .store
-                        .create_or_reuse_pending_confirmation(
+                        .create_or_reuse_pending_confirmation_v5(
                             action_kind,
                             &binding_sha256,
                             &clean_summary,
                             &payload_json,
+                            &display_json,
+                            principal.surface_name(),
                             now,
                             DEFAULT_CONFIRMATION_TTL_SECS,
                         )
                         .map_err(store_to_rpc_err)?;
                     if is_new {
-                        self.dispatch_confirmation_notice(&prompt);
+                        self.drain_committed_events();
+                        self.dispatch_confirmation_notice(&prompt, banner_truncated);
                     }
                     Err(RpcError::confirmation_required(prompt))
                 }
@@ -6398,15 +7143,42 @@ impl Broker {
         }
     }
 
+    fn is_notifier_banner_active(&self, confirmation_id: &str) -> bool {
+        self.active_notifier_banners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(confirmation_id)
+    }
+
+    fn clear_notifier_banner_active(&self, confirmation_id: &str) {
+        self.active_notifier_banners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(confirmation_id);
+    }
+
     /// Best-effort asynchronous dispatch of an OOB confirmation prompt to `CallyardNotifier.app`
     /// (bounded to `MAX_INFLIGHT_NOTIFIER_PROMPTS` concurrent prompts so retries can never flood
-    /// threads or GUI processes, `M7`).
-    fn dispatch_confirmation_notice(&self, prompt: &callyard_protocol::PendingConfirmationPrompt) {
+    /// threads or GUI processes, `M7`). Forces `review_only` (`Review`/`Deny`, no `Approve`)
+    /// whenever Companion is enrolled OR the banner summary is truncated (`ADR-0012` §5, `R2-High1`).
+    /// Tracks active approve-capable banners so terminal fallback unblocks immediately on
+    /// `Unavailable`, `TimedOut`, or inflight-cap drop (`R3-Medium2`).
+    fn dispatch_confirmation_notice(
+        &self,
+        prompt: &callyard_protocol::PendingConfirmationPrompt,
+        banner_truncated: bool,
+    ) {
         let prev = self.inflight_notifiers.fetch_add(1, Ordering::SeqCst);
         if prev >= MAX_INFLIGHT_NOTIFIER_PROMPTS {
             self.inflight_notifiers.fetch_sub(1, Ordering::SeqCst);
             return;
         }
+        let companion_enrolled = self
+            .load_enrolled_companion_trust()
+            .map_or(true, |(t, _)| t.is_some());
+        let review_only = companion_enrolled
+            || banner_truncated
+            || matches!(prompt.action_kind.as_str(), "brb_then" | "event_cmd_add");
         let notice = ConfirmationNotice {
             confirmation_id: prompt.confirmation_id.clone(),
             action_kind: prompt.action_kind.clone(),
@@ -6419,34 +7191,810 @@ impl Broker {
                     .clamp(5, 300),
             )
             .unwrap_or(60),
+            review_only,
         };
+        let track_active = !review_only && self.notifier.supports_interactive_confirmation();
+        if track_active {
+            self.active_notifier_banners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(prompt.confirmation_id.clone());
+        }
         let notifier = Arc::clone(&self.notifier);
         let store = Arc::clone(&self.store);
+        let event_hub = Arc::clone(&self.event_hub);
+        let event_runner = self.event_runner.clone();
         let clock = Arc::clone(&self.clock);
         let inflight = Arc::clone(&self.inflight_notifiers);
+        let active_banners = Arc::clone(&self.active_notifier_banners);
         let cid_for_deny = prompt.confirmation_id.clone();
         std::thread::spawn(move || {
             let outcome = notifier.prompt_confirmation(&notice);
+            if track_active {
+                active_banners
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&cid_for_deny);
+            }
             inflight.fetch_sub(1, Ordering::SeqCst);
-            match outcome {
+            let changed = match outcome {
                 callyard_notify::ConfirmationOutcome::Approved {
                     confirmation_id,
-                    binding_sha256: _,
-                } => {
-                    let _ = store.confirm_pending(
+                    binding_sha256,
+                } => store
+                    .decide_confirmation_v5(
                         &confirmation_id,
+                        Some(&binding_sha256),
+                        ConfirmationDecisionKind::Approve,
+                        "notifier_banner",
                         std::process::id(),
+                        true,
                         clock.now_secs(),
-                    );
-                }
-                callyard_notify::ConfirmationOutcome::Denied => {
-                    // Immediately revoke pending confirmation with denial timestamp (`R2-L3`, `R4-M1`).
-                    let _ = store.revoke_pending_confirmation(&cid_for_deny, clock.now_secs());
-                }
+                    )
+                    .is_ok(),
+                callyard_notify::ConfirmationOutcome::Denied => store
+                    .decide_confirmation_v5(
+                        &cid_for_deny,
+                        None,
+                        ConfirmationDecisionKind::Deny,
+                        "notifier_banner",
+                        std::process::id(),
+                        true,
+                        clock.now_secs(),
+                    )
+                    .is_ok(),
                 callyard_notify::ConfirmationOutcome::TimedOut
-                | callyard_notify::ConfirmationOutcome::Unavailable(_) => {}
+                | callyard_notify::ConfirmationOutcome::Unavailable(_) => false,
+            };
+            if changed {
+                let _ = event_hub.drain_committed_events(&store);
+                let _ = &event_runner;
             }
         });
+    }
+
+    // -----------------------------------------------------------------------
+    // M4.5a Handlers: Companion Trust, Hierarchical Groups, Preview & Confirmations
+    // -----------------------------------------------------------------------
+
+    /// Returns `true` iff Companion trust is still actively enrolled at `expected_gen` (`H4`).
+    pub fn is_companion_trust_still_valid(&self, expected_gen: u64) -> bool {
+        self.load_enrolled_companion_trust()
+            .is_ok_and(|(enrolled, gen_num)| enrolled.is_some() && gen_num == expected_gen)
+    }
+
+    fn load_enrolled_companion_trust(
+        &self,
+    ) -> Result<(Option<EnrolledCompanionTrust>, u64), RpcError> {
+        let (raw, gen_num) = self
+            .store
+            .get_companion_trust_raw()
+            .map_err(store_to_rpc_err)?;
+        let parsed = match raw {
+            Some(ref text) => serde_json::from_str::<EnrolledCompanionTrust>(text).ok(),
+            None => None,
+        };
+        Ok((parsed, gen_num))
+    }
+
+    fn handle_companion_trust_status(&self, principal: &Principal) -> Result<RpcResult, RpcError> {
+        if !principal.is_watch_operator() {
+            return Err(RpcError::new(
+                ErrorCode::NotOperatorTerminal,
+                "inspecting Companion trust requires a verified outside operator or enrolled Companion",
+            ));
+        }
+        let (enrolled_opt, gen_num) = self.load_enrolled_companion_trust()?;
+        Ok(RpcResult::CompanionTrust(match enrolled_opt {
+            Some(rec) => CompanionTrustView {
+                enrolled: true,
+                bundle_path: Some(rec.bundle_path),
+                signing_id: Some(rec.signing_id),
+                cdhash: Some(rec.cdhash),
+                signing_policy: Some(rec.signing_policy.as_str().to_string()),
+                hardened_runtime: rec.hardened_runtime,
+                generation: rec.generation,
+                disconnected_streams: 0,
+            },
+            None => CompanionTrustView {
+                enrolled: false,
+                bundle_path: None,
+                signing_id: None,
+                cdhash: None,
+                signing_policy: None,
+                hardened_runtime: false,
+                generation: gen_num,
+                disconnected_streams: 0,
+            },
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn handle_companion_trust(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        bundle_path: Option<&str>,
+        revoke: bool,
+        confirmation_id: Option<&str>,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        if !principal.is_outside_operator() {
+            return Err(RpcError::new(
+                ErrorCode::NotOperatorTerminal,
+                "`callyard companion trust` requires a verified outside operator terminal (`ADR-0012` §4)",
+            ));
+        }
+
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        if let Some(oid) = op_id
+            && let Some((stored_digest, cached)) = self
+                .store
+                .lookup_idempotency_op::<RpcResult>(&principal.idempotency_key(), oid, now)
+                .map_err(store_to_rpc_err)?
+        {
+            if stored_digest != digest {
+                return Err(RpcError::new(
+                    ErrorCode::IdempotencyConflict,
+                    format!("idempotency conflict for op_id `{oid}`"),
+                ));
+            }
+            return Ok(cached);
+        }
+
+        if revoke {
+            let (_was_present, next_gen) = self
+                .store
+                .revoke_companion_trust(now)
+                .map_err(store_to_rpc_err)?;
+            let disconnected = self.event_hub.disconnect_companion_streams();
+            self.drain_committed_events();
+            let res = RpcResult::CompanionTrust(CompanionTrustView {
+                enrolled: false,
+                bundle_path: None,
+                signing_id: None,
+                cdhash: None,
+                signing_policy: None,
+                hardened_runtime: false,
+                generation: next_gen,
+                disconnected_streams: disconnected,
+            });
+            if let Some(oid) = op_id {
+                let _ = self.store.execute_idempotent(
+                    &principal.idempotency_key(),
+                    Some(oid),
+                    &digest,
+                    now,
+                    DEFAULT_IDEMPOTENCY_TTL_SECS,
+                    |_| Ok(res.clone()),
+                );
+            }
+            return Ok(res);
+        }
+
+        let resolved_path = match bundle_path.filter(|s| !s.trim().is_empty()) {
+            Some(p) => PathBuf::from(p),
+            None => default_companion_bundle_path()
+                .map_err(|e| RpcError::new(ErrorCode::BadRequest, e))?,
+        };
+        let info = self
+            .probe
+            .inspect_companion_bundle(&resolved_path)
+            .map_err(|e| RpcError::new(ErrorCode::Forbidden, e))?;
+
+        // Companion enrollment is NEVER silent in ANY guardrails mode (`standard`, `relaxed`,
+        // OR `yolo` — `ADR-0012` §5, `H6`): always create an explicit binding confirmation showing
+        // `(bundle_path, signing_id, full cdhash)` when `confirmation_id` is omitted!
+        let binding_payload = serde_json::json!({
+            "bundle_path": info.bundle_path.to_string_lossy(),
+            "executable_path": info.executable_path.to_string_lossy(),
+            "signing_id": info.signing_id,
+            "cdhash": info.cdhash,
+            "signing_policy": info.signing_policy.as_str(),
+            "hardened_runtime": info.hardened_runtime,
+            "complete": true,
+        });
+        let payload_json = serde_json::to_string(&binding_payload)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        let binding_sha256 = sha256_hex(payload_json.as_bytes());
+        let full_summary = format!(
+            "trust CallyardCompanion.app bundle={} signing_id={} cdhash={} policy={} hardened={}",
+            info.bundle_path.display(),
+            info.signing_id,
+            info.cdhash,
+            info.signing_policy.as_str(),
+            info.hardened_runtime
+        );
+        let pending = if let Some(cid) = confirmation_id {
+            Some((
+                cid.to_string(),
+                "companion_trust".to_string(),
+                binding_sha256,
+            ))
+        } else {
+            let display_json = serde_json::json!({
+                "action_kind": "companion_trust",
+                "summary": full_summary,
+                "binding_sha256": binding_sha256,
+                "details": binding_payload,
+                "initiator_surface": principal.surface_name(),
+                "complete": true,
+            });
+            let (prompt, is_new) = self
+                .store
+                .create_or_reuse_pending_confirmation_v5(
+                    "companion_trust",
+                    &binding_sha256,
+                    &full_summary,
+                    &payload_json,
+                    &display_json,
+                    principal.surface_name(),
+                    now,
+                    DEFAULT_CONFIRMATION_TTL_SECS,
+                )
+                .map_err(store_to_rpc_err)?;
+            if is_new {
+                self.drain_committed_events();
+                self.dispatch_confirmation_notice(&prompt, true);
+            }
+            return Err(RpcError::confirmation_required(prompt));
+        };
+
+        // Re-validate bundle static signature right before persisting to prevent TOCTOU swap (`B2`).
+        let recheck = self
+            .probe
+            .inspect_companion_bundle(&resolved_path)
+            .map_err(|e| RpcError::new(ErrorCode::Forbidden, e))?;
+        if recheck.cdhash != info.cdhash || recheck.executable_path != info.executable_path {
+            return Err(RpcError::new(
+                ErrorCode::Forbidden,
+                "Companion bundle changed during enrollment verification; retry `callyard companion trust`",
+            ));
+        }
+
+        let info_for_store = recheck.clone();
+        let (_, next_gen) = self
+            .store
+            .set_companion_trust_with_confirm(
+                |gen_num| {
+                    let rec = EnrolledCompanionTrust {
+                        bundle_path: info_for_store.bundle_path.to_string_lossy().into_owned(),
+                        executable_path: info_for_store
+                            .executable_path
+                            .to_string_lossy()
+                            .into_owned(),
+                        signing_id: info_for_store.signing_id.clone(),
+                        cdhash: info_for_store.cdhash.clone(),
+                        signing_policy: info_for_store.signing_policy,
+                        hardened_runtime: info_for_store.hardened_runtime,
+                        enrolled_at: now,
+                        generation: gen_num,
+                    };
+                    serde_json::to_string(&rec).map_err(StoreError::from)
+                },
+                pending
+                    .as_ref()
+                    .map(|(c, a, s)| (c.as_str(), a.as_str(), s.as_str())),
+                now,
+            )
+            .map_err(store_to_rpc_err)?;
+        // Cut any prior-generation Companion streams immediately on replacement (`B1`).
+        let disconnected = self.event_hub.disconnect_companion_streams();
+        self.drain_committed_events();
+
+        let res = RpcResult::CompanionTrust(CompanionTrustView {
+            enrolled: true,
+            bundle_path: Some(recheck.bundle_path.to_string_lossy().into_owned()),
+            signing_id: Some(recheck.signing_id),
+            cdhash: Some(recheck.cdhash),
+            signing_policy: Some(recheck.signing_policy.as_str().to_string()),
+            hardened_runtime: recheck.hardened_runtime,
+            generation: next_gen,
+            disconnected_streams: disconnected,
+        });
+        if let Some(oid) = op_id {
+            let _ = self.store.execute_idempotent(
+                &principal.idempotency_key(),
+                Some(oid),
+                &digest,
+                now,
+                DEFAULT_IDEMPOTENCY_TTL_SECS,
+                |_| Ok(res.clone()),
+            );
+        }
+        Ok(res)
+    }
+
+    fn require_group_write_auth(&self, principal: &Principal) -> Result<(), RpcError> {
+        let (eff, _, _, _) = self.guardrail_snapshot();
+        match authorize_control_action(eff, ActionClass::YardControl, principal, false) {
+            AuthDecision::Allowed => Ok(()),
+            AuthDecision::Denied(err) => Err(err),
+            AuthDecision::NeedsOobConfirmation => Err(RpcError::new(
+                ErrorCode::Forbidden,
+                "group mutations require yard-control authorization",
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_create_group(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        name: &str,
+        parent_group_id: Option<&str>,
+        description: &str,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        self.require_group_write_auth(principal)?;
+        validate_group_name(name)
+            .map_err(|e| RpcError::new(ErrorCode::BadRequest, e.to_string()))?;
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        let parent_owned = parent_group_id.map(ToString::to_string);
+        let outcome = self
+            .store
+            .execute_idempotent(
+                &principal.idempotency_key(),
+                op_id,
+                &digest,
+                now,
+                DEFAULT_IDEMPOTENCY_TTL_SECS,
+                |tx| {
+                    let resolved_parent = match parent_owned.as_deref() {
+                        Some(p) if !p.trim().is_empty() => Some(Store::resolve_group_id_tx(tx, p)?),
+                        _ => None,
+                    };
+                    let grp = Store::create_group_tx(
+                        tx,
+                        name,
+                        resolved_parent.as_deref(),
+                        description,
+                        now,
+                    )?;
+                    Ok(RpcResult::Group(grp))
+                },
+            )
+            .map_err(store_to_rpc_err)?;
+        if outcome.is_executed() {
+            self.drain_committed_events();
+        }
+        Ok(outcome.into_inner())
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::option_option)]
+    fn handle_update_group(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        group_id: &str,
+        name: Option<&str>,
+        parent_group_id: Option<Option<&str>>,
+        description: Option<&str>,
+        expected_revision: i64,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        self.require_group_write_auth(principal)?;
+        if let Some(n) = name {
+            validate_group_name(n)
+                .map_err(|e| RpcError::new(ErrorCode::BadRequest, e.to_string()))?;
+        }
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        let parent_spec: Option<Option<String>> =
+            parent_group_id.map(|opt| opt.map(ToString::to_string));
+        let outcome = self
+            .store
+            .execute_idempotent(
+                &principal.idempotency_key(),
+                op_id,
+                &digest,
+                now,
+                DEFAULT_IDEMPOTENCY_TTL_SECS,
+                |tx| {
+                    let gid = Store::resolve_group_id_tx(tx, group_id)?;
+                    let resolved_parent: Option<Option<String>> = match parent_spec.as_ref() {
+                        None => None,
+                        Some(None) => Some(None),
+                        Some(Some(p)) if p.trim().is_empty() => Some(None),
+                        Some(Some(p)) => Some(Some(Store::resolve_group_id_tx(tx, p)?)),
+                    };
+                    let grp = Store::update_group_tx(
+                        tx,
+                        &gid,
+                        name,
+                        resolved_parent.as_ref().map(|o| o.as_deref()),
+                        description,
+                        expected_revision,
+                        now,
+                    )?;
+                    Ok(RpcResult::Group(grp))
+                },
+            )
+            .map_err(store_to_rpc_err)?;
+        if outcome.is_executed() {
+            self.drain_committed_events();
+        }
+        Ok(outcome.into_inner())
+    }
+
+    fn handle_delete_group(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        group_id: &str,
+        expected_revision: i64,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        self.require_group_write_auth(principal)?;
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        let outcome = self
+            .store
+            .execute_idempotent(
+                &principal.idempotency_key(),
+                op_id,
+                &digest,
+                now,
+                DEFAULT_IDEMPOTENCY_TTL_SECS,
+                |tx| {
+                    let gid = Store::resolve_group_id_tx(tx, group_id)?;
+                    let (reparented_groups, reparented_members) =
+                        Store::delete_group_tx(tx, &gid, expected_revision, now)?;
+                    Ok(RpcResult::GroupDeleted {
+                        group_id: gid,
+                        reparented_groups,
+                        reparented_members,
+                    })
+                },
+            )
+            .map_err(store_to_rpc_err)?;
+        if outcome.is_executed() {
+            self.drain_committed_events();
+        }
+        Ok(outcome.into_inner())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_set_group_members(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        group_id: &str,
+        conversation_ids: &[String],
+        expected_revision: i64,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        self.require_group_write_auth(principal)?;
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        let outcome = self
+            .store
+            .execute_idempotent(
+                &principal.idempotency_key(),
+                op_id,
+                &digest,
+                now,
+                DEFAULT_IDEMPOTENCY_TTL_SECS,
+                |tx| {
+                    let gid = Store::resolve_group_id_tx(tx, group_id)?;
+                    let grp = Store::set_group_members_tx(
+                        tx,
+                        &gid,
+                        conversation_ids,
+                        expected_revision,
+                        now,
+                    )?;
+                    Ok(RpcResult::Group(grp))
+                },
+            )
+            .map_err(store_to_rpc_err)?;
+        if outcome.is_executed() {
+            self.drain_committed_events();
+        }
+        Ok(outcome.into_inner())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_reorder_groups(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        group_orders: &[(String, i64)],
+        member_orders: &[(String, i64)],
+        expected_group_revisions: &[(String, i64)],
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        self.require_group_write_auth(principal)?;
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        let outcome = self
+            .store
+            .execute_idempotent(
+                &principal.idempotency_key(),
+                op_id,
+                &digest,
+                now,
+                DEFAULT_IDEMPOTENCY_TTL_SECS,
+                |tx| {
+                    let (updated_groups, updated_members) = Store::reorder_groups_and_members_tx(
+                        tx,
+                        group_orders,
+                        member_orders,
+                        expected_group_revisions,
+                        now,
+                    )?;
+                    Ok(RpcResult::GroupsReordered {
+                        updated_groups,
+                        updated_members,
+                    })
+                },
+            )
+            .map_err(store_to_rpc_err)?;
+        if outcome.is_executed() {
+            self.drain_committed_events();
+        }
+        Ok(outcome.into_inner())
+    }
+
+    fn handle_list_groups(&self, principal: &Principal) -> Result<RpcResult, RpcError> {
+        if !principal.is_operator() && !principal.is_joined_root() {
+            return Err(RpcError::new(
+                ErrorCode::Forbidden,
+                "listing groups requires a joined session or verified operator",
+            ));
+        }
+        let snap = self
+            .store
+            .read_watch_snapshot_data(1, 1, self.now_secs())
+            .map_err(store_to_rpc_err)?;
+        Ok(RpcResult::GroupsList {
+            groups: snap.groups,
+        })
+    }
+
+    fn handle_preview_recipients(
+        &self,
+        principal: &Principal,
+        recipients: &[String],
+    ) -> Result<RpcResult, RpcError> {
+        let sender_principal = match principal {
+            Principal::JoinedRoot {
+                conversation_id,
+                epoch,
+                member_name,
+                ..
+            } => SenderPrincipal::Member {
+                conversation_id: conversation_id.clone(),
+                epoch: *epoch,
+                name: member_name.clone(),
+            },
+            Principal::Operator { .. } => SenderPrincipal::Operator,
+            Principal::UnjoinedRoot { .. } => {
+                return Err(RpcError::new(
+                    ErrorCode::NotJoined,
+                    "join the yard first before previewing recipients",
+                ));
+            }
+            Principal::Hook { .. } => {
+                return Err(RpcError::new(
+                    ErrorCode::Forbidden,
+                    "lifecycle hooks cannot preview recipients",
+                ));
+            }
+        };
+        if recipients.is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::BadRequest,
+                "preview requires at least one `@recipient` or `@group` target",
+            ));
+        }
+        let parsed_targets: Vec<RecipientTarget> = recipients
+            .iter()
+            .map(|r| {
+                parse_recipient_token(r)
+                    .map_err(|e| RpcError::new(ErrorCode::BadRequest, e.to_string()))
+            })
+            .collect::<Result<_, _>>()?;
+        let preview = self
+            .store
+            .execute_idempotent(
+                &principal.idempotency_key(),
+                None,
+                "",
+                self.now_secs(),
+                1,
+                |tx| {
+                    let res = resolve_recipients_with_groups_tx(
+                        tx,
+                        &sender_principal,
+                        &parsed_targets,
+                        true,
+                    )?;
+                    let resolved: Vec<ResolvedRecipientSummary> = res
+                        .recipients
+                        .iter()
+                        .map(|(cid, ep, name, st)| ResolvedRecipientSummary {
+                            conversation_id: cid.clone(),
+                            membership_epoch: *ep,
+                            name: name.clone(),
+                            status: st.clone(),
+                        })
+                        .collect();
+                    let names: Vec<String> = resolved.iter().map(|r| r.name.clone()).collect();
+                    Ok(RecipientPreviewView {
+                        total_count: resolved.len(),
+                        recipients: names,
+                        active_count: res.active_count,
+                        offline_count: res.offline_count,
+                        is_broadcast: res.is_broadcast,
+                        recipient_digest: res.recipient_digest,
+                        resolved,
+                    })
+                },
+            )
+            .map_err(store_to_rpc_err)?
+            .into_inner();
+        Ok(RpcResult::RecipientPreview(preview))
+    }
+
+    fn handle_confirm_decision(
+        &self,
+        principal: &Principal,
+        peer_pid: u32,
+        confirmation_id: &str,
+        binding_sha256: &str,
+        decision: ConfirmationDecisionKind,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        if !principal.is_watch_operator() {
+            return Err(RpcError::new(
+                ErrorCode::NotOperatorTerminal,
+                "confirmation decisions require a verified outside operator terminal or enrolled Companion",
+            ));
+        }
+        let detail = self
+            .store
+            .get_confirmation_detail(confirmation_id)
+            .map_err(store_to_rpc_err)?;
+        let companion_enrolled = self.load_enrolled_companion_trust()?.0.is_some();
+        let banner_truncated =
+            detail.display_json.as_ref().is_none_or(|v| {
+                v.get("banner_truncated")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+            }) || matches!(detail.action_kind.as_str(), "brb_then" | "event_cmd_add");
+        let other_approver_available = companion_enrolled
+            || (!banner_truncated
+                && self.notifier.supports_interactive_confirmation()
+                && self.is_notifier_banner_active(confirmation_id));
+        // Outside-terminal same-surface fallback is allowed ONLY when neither Companion nor an
+        // actively waiting approve-capable notifier banner is available, OR during the explicit
+        // `companion_trust` bootstrap/rotation ceremony (`ADR-0012` §5, `H6`, `R3-Medium2`).
+        let allow_same_surface = principal.is_outside_operator()
+            && (!other_approver_available || detail.action_kind == "companion_trust");
+        let (action_kind, status, approver_surface) = self
+            .store
+            .decide_confirmation_v5(
+                confirmation_id,
+                Some(binding_sha256),
+                decision,
+                principal.surface_name(),
+                peer_pid,
+                allow_same_surface,
+                now,
+            )
+            .map_err(store_to_rpc_err)?;
+        self.clear_notifier_banner_active(confirmation_id);
+        self.spawn_withdraw_notification(confirmation_id);
+        self.drain_committed_events();
+        Ok(RpcResult::ConfirmationDecided {
+            confirmation_id: confirmation_id.to_string(),
+            status,
+            action_kind,
+            approver_surface,
+        })
+    }
+
+    fn handle_revoke_confirmation(
+        &self,
+        principal: &Principal,
+        confirmation_id: &str,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        if !principal.is_watch_operator() {
+            return Err(RpcError::new(
+                ErrorCode::NotOperatorTerminal,
+                "revoking confirmations requires a verified outside operator terminal or enrolled Companion",
+            ));
+        }
+        let (action_kind, status) = self
+            .store
+            .revoke_confirmation_v5(confirmation_id, principal.surface_name(), now)
+            .map_err(store_to_rpc_err)?;
+        self.spawn_withdraw_notification(confirmation_id);
+        self.drain_committed_events();
+        Ok(RpcResult::ConfirmationDecided {
+            confirmation_id: confirmation_id.to_string(),
+            status,
+            action_kind,
+            approver_surface: principal.surface_name().to_string(),
+        })
+    }
+
+    fn handle_get_confirmation_detail(
+        &self,
+        principal: &Principal,
+        confirmation_id: &str,
+    ) -> Result<RpcResult, RpcError> {
+        if !principal.is_watch_operator() {
+            return Err(RpcError::new(
+                ErrorCode::NotOperatorTerminal,
+                "reading confirmation details requires a verified outside operator terminal or enrolled Companion",
+            ));
+        }
+        let detail = self
+            .store
+            .get_confirmation_detail(confirmation_id)
+            .map_err(store_to_rpc_err)?;
+        Ok(RpcResult::ConfirmationDetail(detail))
+    }
+
+    fn handle_dismiss_alert(
+        &self,
+        principal: &Principal,
+        alert_id: &str,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        if !principal.is_watch_operator() {
+            return Err(RpcError::new(
+                ErrorCode::NotOperatorTerminal,
+                "dismissing alerts requires a verified outside operator terminal or enrolled Companion",
+            ));
+        }
+        let dismissed = self
+            .store
+            .dismiss_alert(alert_id, now)
+            .map_err(store_to_rpc_err)?;
+        if dismissed {
+            self.drain_committed_events();
+        }
+        Ok(RpcResult::AlertDismissed {
+            alert_id: alert_id.to_string(),
+            dismissed,
+        })
+    }
+
+    fn handle_mark_operator_reply_read(
+        &self,
+        principal: &Principal,
+        msg_id: &str,
+        dismiss: bool,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        if !principal.is_watch_operator() {
+            return Err(RpcError::new(
+                ErrorCode::NotOperatorTerminal,
+                "updating operator mailbox replies requires a verified outside operator terminal or enrolled Companion",
+            ));
+        }
+        let (resolved_id, read_at, dismissed_at) = self
+            .store
+            .mark_operator_reply_read(msg_id, dismiss, now)
+            .map_err(store_to_rpc_err)?;
+        Ok(RpcResult::OperatorReplyUpdated {
+            msg_id: resolved_id,
+            read_at,
+            dismissed_at,
+        })
     }
 
     /// Authenticates a caller strictly from socket channel, kernel peer creds, and verified
@@ -6455,6 +8003,7 @@ impl Broker {
     /// - `SocketChannel::Broker`: NEVER accepts reusable `hook_token` (`H1`) or `origin_kind: "composer"` (`C3`).
     /// - `SocketChannel::Hook`: ONLY accepts genuine `callyard` outside-sandbox Codex relay calls
     ///   with a single-use `tool_use_id` (`H1`).
+    #[allow(clippy::too_many_lines)]
     fn authenticate_caller(
         &self,
         channel: SocketChannel,
@@ -6503,6 +8052,51 @@ impl Broker {
                         pid: peer.pid,
                         surface: OperatorSurface::OutsideTerminal,
                     }));
+                }
+
+                // Path 3: Enrolled, kernel-verified `CallyardCompanion.app` (`ADR-0012` §4, `B1`/`B2`, `H4`).
+                if let Ok((Some(enrolled), trust_generation)) = self.load_enrolled_companion_trust()
+                {
+                    match self.probe.check_companion_peer(peer, &enrolled) {
+                        Ok(verified) => {
+                            if !companion_rpc_allowed(&req.method) {
+                                return Err(RpcError::new(
+                                    ErrorCode::Forbidden,
+                                    "RPC method is not in the Companion allowlist (`ADR-0012` §4)",
+                                ));
+                            }
+                            return Ok(AuthOutcome::Ready(Principal::Operator {
+                                pid: peer.pid,
+                                surface: OperatorSurface::Companion {
+                                    cdhash: verified.cdhash,
+                                    bundle_path: verified.bundle_path,
+                                    trust_generation,
+                                },
+                            }));
+                        }
+                        Err(comp_err) => {
+                            eprintln!(
+                                "callyard daemon: companion_auth_rejected pid={} reason={comp_err}",
+                                peer.pid
+                            );
+                            return Err(RpcError::new(
+                                ErrorCode::NotOperatorTerminal,
+                                format!(
+                                    "caller lacks verified session credentials, operator terminal proof ({}), and Companion trust verification ({comp_err})",
+                                    verdict.reason
+                                ),
+                            ));
+                        }
+                    }
+                } else if verdict.reason.contains("CallyardCompanion")
+                    || self
+                        .load_enrolled_companion_trust()
+                        .is_ok_and(|(t, _)| t.is_none())
+                {
+                    eprintln!(
+                        "callyard daemon: companion_auth_rejected pid={} reason=unenrolled_or_untrusted ({})",
+                        peer.pid, verdict.reason
+                    );
                 }
 
                 Err(RpcError::new(

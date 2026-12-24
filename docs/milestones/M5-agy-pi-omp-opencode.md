@@ -2,12 +2,12 @@
 
 - **Status:** `NOT_STARTED`
 - **Spec Step:** Build Order Step 5 (updated per `ADR-0004`, `Codex #3/#9`, `Claude #10`)
-- **Predecessor Tag:** `milestone/m4`
+- **Predecessor Tag:** `milestone/m4.5b`
 - **Target Tag:** `milestone/m5`
 
 > [!NOTE]
 > **Pre-`M5` Prerequisites:**
-> 1. **Post-`M4` Midpoint Design Checkpoint:** Before beginning `M5` implementation, confirm the **Post-`M4` Midpoint Design Checkpoint** (see [`docs/milestones/M4-alerts-and-watch.md`](M4-alerts-and-watch.md) & [`docs/BRAINSTORM_SIDEBAR_APP.md`](../BRAINSTORM_SIDEBAR_APP.md)) has been reviewed with the operator so any new brainstorms, `watch` stream additions, or companion-app ADRs are weighed in before locking `M5`–`M6`.
+> 1. **Post-`M4` Companion Track (`M4.5a` & `M4.5b`):** Complete [`M4.5a`](M4.5a-companion-core-ui-and-groups.md) (Core Groups + `gpui-kit` Companion Sidebar & Menu Bar) and [`M4.5b`](M4.5b-magnetic-docking-and-layouts.md) (Magnetic Docking + Vorssaint-Plus Layouts) per [`ADR-0012`](../adr/0012-companion-sidebar-menubar-and-groups.md) before starting `M5`.
 > 2. **`agy` `.db` Cleanup Pre-Run Fix (`M1b` Round 5):** Before running any `agy` probe or live `M5` qualification, update `safe_clean_agy_conversations()` in `probes/m1b/_common.py` to match & delete probe-owned `<cid>.db` files (not only `<cid>.pb`) and add a `.db` unit test in `probes/m1b/test_common.py` (per `docs/PROBE_PLAYBOOK.md`).
 
 ## Scope IN
@@ -59,7 +59,7 @@ Must pass:
 ## Review Packet
 *(Populated upon completion before tagging `milestone/m5`.)*
 
-- **Review Command:** `git diff milestone/m4..milestone/m5`
+- **Review Command:** `git diff milestone/m4.5b..milestone/m5`
 - **Commit Range:** *(pending)*
 - **Verification Evidence:** *(pending)*
 - **ADRs Created:** *(pending)*

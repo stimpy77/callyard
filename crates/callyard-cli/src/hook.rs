@@ -1740,10 +1740,7 @@ mod tests {
 
         srv.broker()
             .handle_request(
-                PeerCreds {
-                    uid: 501,
-                    pid: my_pid,
-                },
+                PeerCreds::new(501, my_pid),
                 &RpcRequest::new(
                     None,
                     CallerClaim::default(),

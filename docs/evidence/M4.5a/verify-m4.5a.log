@@ -1,0 +1,25 @@
+==> Callyard verification gate for milestone: m4.5a
+==> [M0] Continuity files, ADRs, SPEC SHA-256 & split milestone dossiers
+==> [M0] Evidence path-redaction check
+==> [M0] cargo fmt --check
+==> [M0] cargo clippy --workspace --all-targets -- -D warnings
+==> [M0] cargo test --workspace (executed, 0 ignored)
+==> [M0] Embedded --doc smoke check & closed-pipe safety
+==> [M1a] Go/no-go empirical probes, strict JSON matrix & ACCEPTED ADRs 0005..0008
+==> [M1b] Remaining empirical probes, TS smoke tests & ACCEPTED ADRs 0009..0011
+==> [M2a] Minimal core, executed fake-adapter tests, compiled Claude/Codex adapters & live verdicts
+==> [M2b] Full core, join events, pause barrier, safe event commands, minimal Swift notifier & live verdicts
+Building for debugging...
+[1 / 5]
+Build complete! (0.38 sec)
+==> [M3] Terminal hosts (cmux2, rex, tmux, plain), minimal launchd, restarts & brb
+    M3 historical live binary SHA-256 format verified (target=m4.5a; live binary match enforced on m3 only)
+==> [M4] Full Swift notifier, watch panel, DND overlap & request_obligations (owed)
+Building for production...
+Build complete! (0.17 sec)
+    M4 historical live triple provenance verified (target=m4.5a; disk binary match enforced on m4 only)
+==> [M4.5a] Hierarchical groups (V5), operator mailbox, Companion auth & Phase A gpui-kit UI
+==> [M4.5a] Root workspace zero-GUI isolation check (cargo tree)
+==> [M4.5a] Excluded child workspace apps/callyard-companion fmt, clippy & gpui_kit tests
+    M4.5a live 6-way provenance verified: callyard=3fd3eddf06d8.. companion_signed=05555d45ff1b.. sources=9c7963b63374.. driver=53f16f21e086.. probe=ca17755024b6..
+==> m4.5a gate checks passed.

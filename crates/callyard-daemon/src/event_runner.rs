@@ -29,7 +29,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -54,8 +54,8 @@ pub const MAX_EVENT_CMD_RETRIES: usize = 2;
 /// Environment variable guarding against recursive event-command invocation loops.
 pub const EVENT_RUNNER_DEPTH_ENV: &str = "CALLYARD_EVENT_RUNNER_DEPTH";
 
-/// Default bounded per-subscriber buffer size for [`EventStreamHub`].
-pub const DEFAULT_EVENT_STREAM_CAPACITY: usize = 64;
+/// Default bounded per-subscriber buffer size for [`EventStreamHub`] (`ADR-0012` §8: 512).
+pub const DEFAULT_EVENT_STREAM_CAPACITY: usize = 512;
 
 /// Validated canonical event kind, paths, and pinned SHA-256 digest for an operator event command (`M8`, `R2-M3`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,9 +304,11 @@ struct SubscriberInner {
     first_missed_seq: Option<i64>,
     last_missed_seq: Option<i64>,
     closed: bool,
+    revoked: bool,
 }
 
 type SharedSub = Arc<(Mutex<SubscriberInner>, Condvar)>;
+type EventDispatcherFn = Arc<dyn Fn(&[EventLogEntry]) + Send + Sync>;
 
 /// Handle held by an authorized operator event-stream consumer.
 pub struct EventStreamSubscriber {
@@ -318,6 +320,9 @@ pub struct EventStreamSubscriber {
 impl EventStreamSubscriber {
     /// Waits up to `timeout` for the next [`EventStreamPacket`], emitting any accumulated
     /// [`EventStreamPacket::Gap`] BEFORE returning subsequent events!
+    ///
+    /// Immediately returns `None` when the subscriber was forcefully revoked (e.g. Companion
+    /// trust revoked or replaced, `ADR-0012` §4 / `B1`).
     pub fn recv_timeout(&self, timeout: Duration) -> Option<EventStreamPacket> {
         let (lock, cv) = &*self.inner;
         let deadline = Instant::now() + timeout;
@@ -325,6 +330,9 @@ impl EventStreamSubscriber {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
+            if st.revoked {
+                return None;
+            }
             if st.dropped_count > 0 {
                 let pkt = EventStreamPacket::Gap {
                     dropped_count: st.dropped_count,
@@ -349,6 +357,15 @@ impl EventStreamSubscriber {
             st = next;
         }
     }
+
+    /// Returns `true` if this subscriber has been closed or revoked.
+    pub fn is_closed(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        let st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.closed || st.revoked
+    }
 }
 
 impl Drop for EventStreamSubscriber {
@@ -358,13 +375,16 @@ impl Drop for EventStreamSubscriber {
 }
 
 /// Non-blocking publish/subscribe hub for authorized operator event streams with explicit
-/// per-subscriber bounded ring buffers, sequence-gap reporting, and serialized SQLite-append +
-/// hub-publish ordering (`M2b-05`, `M4`).
+/// per-subscriber bounded ring buffers, sequence-gap reporting, Companion stream revocation,
+/// and strictly monotonic committed-`event_log` publishing (`M2b-05`, `M4`, `ADR-0012` §8 / `B8`).
 pub struct EventStreamHub {
     capacity: usize,
     next_id: AtomicU64,
+    seeded: AtomicBool,
+    last_published_seq: AtomicI64,
     publish_lock: Mutex<()>,
-    subscribers: Mutex<Vec<(u64, SharedSub)>>,
+    subscribers: Mutex<Vec<(u64, bool, SharedSub)>>,
+    dispatcher: Mutex<Option<EventDispatcherFn>>,
 }
 
 impl Default for EventStreamHub {
@@ -378,13 +398,66 @@ impl EventStreamHub {
         Self {
             capacity: capacity.max(1),
             next_id: AtomicU64::new(1),
+            seeded: AtomicBool::new(false),
+            last_published_seq: AtomicI64::new(0),
             publish_lock: Mutex::new(()),
             subscribers: Mutex::new(Vec::new()),
+            dispatcher: Mutex::new(None),
         }
     }
 
-    /// Registers a new authorized operator stream subscriber.
+    /// Registers an asynchronous post-commit event dispatcher (e.g. `EventCommandRunner`)
+    /// invoked strictly AFTER releasing `publish_lock` for every newly published `event_log` row,
+    /// guaranteeing zero swallowed events and zero duplicate dispatches across concurrent writers.
+    pub fn set_dispatcher(&self, cb: EventDispatcherFn) {
+        *self
+            .dispatcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cb);
+    }
+
+    fn notify_dispatcher(&self, entries: &[EventLogEntry]) {
+        if entries.is_empty() {
+            return;
+        }
+        let cb = self
+            .dispatcher
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(cb) = cb {
+            cb(entries);
+        }
+    }
+
+    /// Seeds the monotonic committed-`event_log` publisher cursor once from the store's current
+    /// `latest_seq` so historical pre-startup rows are not replayed as live events on restart (`B8`).
+    pub fn seed_from_store(&self, store: &Store) {
+        if self
+            .seeded
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+            && let Ok((_, latest, _)) = store.poll_event_log(i64::MAX, 1)
+        {
+            let _guard = self
+                .publish_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cur = self.last_published_seq.load(Ordering::SeqCst);
+            if latest > cur {
+                self.last_published_seq.store(latest, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Registers a new authorized outside-terminal operator stream subscriber.
     pub fn subscribe(self: &Arc<Self>) -> EventStreamSubscriber {
+        self.subscribe_with_kind(false)
+    }
+
+    /// Registers a new authorized operator stream subscriber tagged with `is_companion` so
+    /// `companion trust --revoke` can sever all live Companion streams immediately (`B1`).
+    pub fn subscribe_with_kind(self: &Arc<Self>, is_companion: bool) -> EventStreamSubscriber {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let inner: SharedSub = Arc::new((
             Mutex::new(SubscriberInner {
@@ -394,13 +467,14 @@ impl EventStreamHub {
                 first_missed_seq: None,
                 last_missed_seq: None,
                 closed: false,
+                revoked: false,
             }),
             Condvar::new(),
         ));
         self.subscribers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((id, Arc::clone(&inner)));
+            .push((id, is_companion, Arc::clone(&inner)));
         EventStreamSubscriber {
             id,
             inner,
@@ -408,16 +482,91 @@ impl EventStreamHub {
         }
     }
 
+    /// Immediately severs and wakes every active Companion event stream subscriber (`ADR-0012` §4, `B1`).
+    pub fn disconnect_companion_streams(&self) -> usize {
+        let mut subs = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut severed = Vec::new();
+        subs.retain(|(_, is_comp, sub)| {
+            if *is_comp {
+                severed.push(Arc::clone(sub));
+                false
+            } else {
+                true
+            }
+        });
+        drop(subs);
+        let count = severed.len();
+        for sub in severed {
+            let (lock, cv) = &*sub;
+            let mut st = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.closed = true;
+            st.revoked = true;
+            st.queue.clear();
+            cv.notify_all();
+        }
+        count
+    }
+
     fn unsubscribe(&self, id: u64) {
         let mut subs = self
             .subscribers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        subs.retain(|(sid, _)| *sid != id);
+        subs.retain(|(sid, _, _)| *sid != id);
     }
 
-    /// Atomically appends an `event_log` entry in SQLite AND publishes it to all live operator
-    /// subscribers under ONE shared serialization lock (`M4`) so `seq` order is strictly monotonic!
+    /// Reads strictly committed `event_log` rows newer than `last_published_seq` in ascending
+    /// `seq` order, publishes them to all live subscribers without holding any SQLite transaction
+    /// across publish or command execution, dispatches matching event commands post-lock, and
+    /// returns the published entries (`ADR-0012` §8, `B8`).
+    pub fn drain_committed_events(&self, store: &Store) -> Vec<EventLogEntry> {
+        let published = {
+            let _guard = self
+                .publish_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.drain_committed_events_locked(store)
+        };
+        self.notify_dispatcher(&published);
+        published
+    }
+
+    fn drain_committed_events_locked(&self, store: &Store) -> Vec<EventLogEntry> {
+        let mut cursor = self.last_published_seq.load(Ordering::SeqCst);
+        let mut published = Vec::new();
+        loop {
+            let Ok((page, latest, _)) = store.poll_event_log(cursor, 200) else {
+                break;
+            };
+            if page.is_empty() {
+                if latest > cursor {
+                    cursor = latest;
+                }
+                break;
+            }
+            for entry in page {
+                if entry.seq > cursor {
+                    cursor = entry.seq;
+                    self.publish_locked(&entry);
+                    published.push(entry);
+                }
+            }
+            if cursor >= latest {
+                break;
+            }
+        }
+        self.last_published_seq.store(cursor, Ordering::SeqCst);
+        published
+    }
+
+    /// Appends a new `event_log` entry in SQLite FIRST and then publishes exclusively through
+    /// `drain_committed_events` so concurrent in-transaction writers can NEVER have their lower
+    /// sequence numbers skipped by a cursor jump (`H3`, `ADR-0012` §8, `B8`).
     pub fn append_and_publish(
         &self,
         store: &Store,
@@ -425,21 +574,19 @@ impl EventStreamHub {
         payload: serde_json::Value,
         now: i64,
     ) -> Option<EventLogEntry> {
-        let _guard = self
-            .publish_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Ok(seq) = store.append_event_log(event_kind, &payload, now) else {
-            return None;
-        };
-        let entry = EventLogEntry {
-            seq,
-            event_kind: event_kind.to_string(),
-            payload,
-            created_at: now,
-        };
-        self.publish_locked(&entry);
-        Some(entry)
+        let seq = store.append_event_log(event_kind, &payload, now).ok()?;
+        let published = self.drain_committed_events(store);
+        published
+            .into_iter()
+            .find(|entry| entry.seq == seq)
+            .or_else(|| {
+                Some(EventLogEntry {
+                    seq,
+                    event_kind: event_kind.to_string(),
+                    payload,
+                    created_at: now,
+                })
+            })
     }
 
     /// Publishes a pre-constructed event to all live operator subscribers without blocking.
@@ -448,6 +595,10 @@ impl EventStreamHub {
             .publish_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = self.last_published_seq.load(Ordering::SeqCst);
+        if entry.seq > prev {
+            self.last_published_seq.store(entry.seq, Ordering::SeqCst);
+        }
         self.publish_locked(entry);
     }
 
@@ -457,14 +608,14 @@ impl EventStreamHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .map(|(_, s)| Arc::clone(s))
+            .map(|(_, _, s)| Arc::clone(s))
             .collect();
         for sub in subs {
             let (lock, cv) = &*sub;
             let mut st = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if st.closed {
+            if st.closed || st.revoked {
                 continue;
             }
             if st.queue.len() >= st.capacity
@@ -488,7 +639,7 @@ impl EventStreamHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .map(|(_, s)| Arc::clone(s))
+            .map(|(_, _, s)| Arc::clone(s))
             .collect();
         for sub in subs {
             let (lock, cv) = &*sub;
@@ -543,6 +694,15 @@ impl EventCommandRunner {
             shutdown,
             workers: Mutex::new(Vec::with_capacity(count)),
         });
+
+        let weak = Arc::downgrade(&runner);
+        runner.event_hub.set_dispatcher(Arc::new(move |entries| {
+            if let Some(r) = weak.upgrade() {
+                for ev in entries {
+                    r.dispatch_event(ev);
+                }
+            }
+        }));
 
         let mut handles = runner
             .workers

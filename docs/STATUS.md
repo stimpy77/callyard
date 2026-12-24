@@ -4,10 +4,10 @@
 
 ## Resume Pointer
 
-- **Active Milestone:** `M4` — `AWAITING_REVIEW` (Full Swift Notifier, `callyard-notify` Router/Controls/Click-to-Focus, Per-Member DND 4-Way Matrix, `request_obligations` / `owed` + Single Reminder & Operator-Gated `callyard watch` Ratatui Panel)
-- **Milestone Tag:** `milestone/m4` (`AWAITING_REVIEW`; predecessor `milestone/m3` `APPROVED` @ `b1da439`)
+- **Active Milestone:** `M4.5a` — `PENDING_REVIEW` (Core Hierarchical Groups `V5`, Durable Operator Mailbox, Hardened Confirmations, Ordered Event Publisher, Kernel-Verified `CallyardCompanion.app` Auth & `gpui-kit` Phase A Sidebar + OS Menu Bar)
+- **Milestone Tag:** `milestone/m4.5a` (`PENDING_REVIEW`; awaiting operator sign-off before starting `M4.5b`)
 - **Branch:** `main`
-- **Next Concrete Action:** Operator review & sign-off on `milestone/m4` (`git diff milestone/m3..milestone/m4` + [M4 Review Packet](milestones/M4-alerts-and-watch.md)), followed by the **Post-`M4` Midpoint Design Checkpoint** evaluating [`docs/BRAINSTORM_SIDEBAR_APP.md`](BRAINSTORM_SIDEBAR_APP.md) and [`README.md`](../README.md) before starting `M5`.
+- **Next Concrete Action:** Operator reviews [`docs/milestones/M4.5a-companion-core-ui-and-groups.md`](milestones/M4.5a-companion-core-ui-and-groups.md) Review Packet and signs off on `milestone/m4.5a`; once approved, begin `M4.5b` (macOS magnetic edge docking, ambient sliver, lockstep split-divider & Vorssaint-plus layouts).
 - **Open Blockers:** None.
 
 ## Open Operator Items
@@ -26,8 +26,10 @@
 | `M2a` | Step 2a | Minimal Core, Fake-Adapter Crash Suite, Retention Sweep, `confirm`, Dev Installer & Claude↔Codex | `APPROVED` | `milestone/m2a` | `milestone/m1b`..`milestone/m2a` | [M2a-minimal-claude-codex.md](milestones/M2a-minimal-claude-codex.md) |
 | `M2b` | Step 2b | Full Core, Fan-Out, Join Events, Pause, Reclaim & Minimal Notifier | `APPROVED` | `milestone/m2b` | `milestone/m2a`..`milestone/m2b` | [M2b-full-core-events-notifier.md](milestones/M2b-full-core-events-notifier.md) |
 | `M3` | Step 3 | Terminal Hosts (`cmux 2`, `rex`, `tmux`, plain), Minimal `launchd` & Restarts/`brb` | `APPROVED` | `milestone/m3` | `milestone/m2b`..`milestone/m3` | [M3-hosts-and-restarts.md](milestones/M3-hosts-and-restarts.md) |
-| `M4` | Step 4 | Full Alerts, Swift Notifier, `watch`, DND Overlap & Open Requests (`owed`) | `AWAITING_REVIEW` | `milestone/m4` | `milestone/m3`..`milestone/m4` | [M4-alerts-and-watch.md](milestones/M4-alerts-and-watch.md) |
-| *Checkpoint* | *Post-`M4` Aside* | *Formal Midpoint Review: evaluate [`BRAINSTORM_SIDEBAR_APP.md`](BRAINSTORM_SIDEBAR_APP.md) & any new brainstorms before `M5`* | `QUEUED` | — | — | [BRAINSTORM_SIDEBAR_APP.md](BRAINSTORM_SIDEBAR_APP.md) |
+| `M4` | Step 4 | Full Alerts, Swift Notifier, `watch`, DND Overlap & Open Requests (`owed`) | `APPROVED` | `milestone/m4` | `milestone/m3`..`milestone/m4` | [M4-alerts-and-watch.md](milestones/M4-alerts-and-watch.md) |
+| *Checkpoint* | *Post-`M4` Aside* | *Formal Midpoint Review resolved: Companion Sidebar + Menu Bar formalized in [`ADR-0012`](adr/0012-companion-sidebar-menubar-and-groups.md) & [`SIDEBAR_DESIGN_SPEC.md`](SIDEBAR_DESIGN_SPEC.md) (`M4.5a`/`M4.5b`)* | `COMPLETED` | — | — | [SIDEBAR_DESIGN_SPEC.md](SIDEBAR_DESIGN_SPEC.md) |
+| `M4.5a` | Step 4.5a | Core Hierarchical Groups (`V5`), Operator Mailbox & Companion Sidebar / OS Menu Bar App (Phase A: `gpui-kit` UI, `Attention`, Composer, Inspector, 2D Metal Traffic Canvas) | `PENDING_REVIEW` | `milestone/m4.5a` | `milestone/m4`..`milestone/m4.5a` | [M4.5a-companion-core-ui-and-groups.md](milestones/M4.5a-companion-core-ui-and-groups.md) |
+| `M4.5b` | Step 4.5b | Magnetic Host Docking, `~14px` Edge Sliver, Lockstep Split-Divider, Vorssaint-Plus Layouts & Deep Focus (Phase B) | `NOT_STARTED` | — | — | [M4.5b-magnetic-docking-and-layouts.md](milestones/M4.5b-magnetic-docking-and-layouts.md) |
 | `M5` | Step 5 | `agy`, `pi`, `omp` & OpenCode Adapters (Full Matrix + `tsc`) | `NOT_STARTED` | — | — | [M5-agy-pi-omp-opencode.md](milestones/M5-agy-pi-omp-opencode.md) |
 | `M6` | Step 6 | Full Installer, Self-Check, `doctor`, Upgrades, Retention & OTel | `NOT_STARTED` | — | — | [M6-packaging-doctor-otel.md](milestones/M6-packaging-doctor-otel.md) |
 | `M7` | Step 7 | Linux (`M7a`), LAN Bridge (`M7b`), Windows (`M7c`) & A2A Bridge (`M7d`) | `NOT_STARTED` | — | — | [M7-cross-platform-federation.md](milestones/M7-cross-platform-federation.md) |
@@ -47,6 +49,7 @@
 | [ADR-0009](adr/0009-subagents-hooks-and-compaction-guidance.md) | Subagent Discrimination, Hook Correlation, Unjoined Overhead & Post-Compaction Guidance Ordering | `ACCEPTED` |
 | [ADR-0010](adr/0010-clear-lineage-and-attachment-liveness.md) | `/clear` Predecessor Lineage & Attachment-Based Reclaim Liveness | `ACCEPTED` |
 | [ADR-0011](adr/0011-macos-focus-notifications-and-signing.md) | macOS Focus Notifications, Ad-Hoc Signing, `timeSensitive` & `Sosumi` Audio Policy | `ACCEPTED` |
+| [ADR-0012](adr/0012-companion-sidebar-menubar-and-groups.md) | Companion Sidebar App, OS Menu Bar Residency, Hierarchical Groups & Cross-Platform UI Architecture | `ACCEPTED` |
 
 ## Archived Pre-M1 Reviews
 

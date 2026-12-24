@@ -216,10 +216,7 @@ impl Clone for SessionCreds {
 
 impl SessionCreds {
     fn peer(&self) -> PeerCreds {
-        PeerCreds {
-            uid: current_euid(),
-            pid: self.pid,
-        }
+        PeerCreds::new(current_euid(), self.pid)
     }
 
     fn next_tool_use_id(&self) -> String {
@@ -302,10 +299,7 @@ impl SessionCreds {
 }
 
 fn op_peer(pid: u32) -> PeerCreds {
-    PeerCreds {
-        uid: current_euid(),
-        pid,
-    }
+    PeerCreds::new(current_euid(), pid)
 }
 
 fn register_and_join(
@@ -319,10 +313,7 @@ fn register_and_join(
     let reg = broker
         .handle_request_on(
             SocketChannel::Hook,
-            PeerCreds {
-                uid: current_euid(),
-                pid: root_pid,
-            },
+            PeerCreds::new(current_euid(), root_pid),
             &RpcRequest::new(
                 None,
                 CallerClaim::default(),
@@ -1018,10 +1009,7 @@ fn m2a_crash_native_ack_lost_no_retry() {
     let fake_bin = broker
         .handle_request_on(
             SocketChannel::Hook,
-            PeerCreds {
-                uid: current_euid(),
-                pid: 7777,
-            },
+            PeerCreds::new(current_euid(), 7777),
             &RpcRequest::new(
                 None,
                 CallerClaim::default(),
@@ -1727,10 +1715,7 @@ fn m2a_dispatch_barrier_leave_and_reattach() {
             broker_for_reattach
                 .handle_request_on(
                     SocketChannel::Hook,
-                    PeerCreds {
-                        uid: current_euid(),
-                        pid: 1074,
-                    },
+                    PeerCreds::new(current_euid(), 1074),
                     &RpcRequest::new(
                         None,
                         CallerClaim::default(),
@@ -1973,10 +1958,7 @@ fn m2a_yolo_cold_start_and_mode_auth() {
     let sub_err = broker_yolo
         .handle_request_on(
             SocketChannel::Hook,
-            PeerCreds {
-                uid: current_euid(),
-                pid: 2001,
-            },
+            PeerCreds::new(current_euid(), 2001),
             &RpcRequest::new(
                 None,
                 CallerClaim::default(),
@@ -2006,10 +1988,7 @@ fn m2a_yolo_cold_start_and_mode_auth() {
     let reg = broker_yolo
         .handle_request_on(
             SocketChannel::Hook,
-            PeerCreds {
-                uid: current_euid(),
-                pid: 2000,
-            },
+            PeerCreds::new(current_euid(), 2000),
             &RpcRequest::new(
                 None,
                 CallerClaim::default(),
@@ -2924,10 +2903,7 @@ fn m2a_call_ticket_server_side_digest_blocks_tampering_and_replay() {
     let minted = broker
         .handle_request_on(
             SocketChannel::Hook,
-            PeerCreds {
-                uid: current_euid(),
-                pid: 3001,
-            },
+            PeerCreds::new(current_euid(), 3001),
             &RpcRequest::new(
                 None,
                 CallerClaim::default(),
@@ -2952,10 +2928,7 @@ fn m2a_call_ticket_server_side_digest_blocks_tampering_and_replay() {
     let wrong_pid_err = broker
         .handle_request_on(
             SocketChannel::Broker,
-            PeerCreds {
-                uid: current_euid(),
-                pid: 4000,
-            },
+            PeerCreds::new(current_euid(), 4000),
             &RpcRequest::new(
                 Some("op-ticket-retry".to_string()),
                 CallerClaim {
@@ -2973,10 +2946,7 @@ fn m2a_call_ticket_server_side_digest_blocks_tampering_and_replay() {
     let tampered_err = broker
         .handle_request_on(
             SocketChannel::Broker,
-            PeerCreds {
-                uid: current_euid(),
-                pid: 3002,
-            },
+            PeerCreds::new(current_euid(), 3002),
             &RpcRequest::new(
                 Some("op-ticket-retry".to_string()),
                 CallerClaim {
@@ -2999,10 +2969,7 @@ fn m2a_call_ticket_server_side_digest_blocks_tampering_and_replay() {
     let first = broker
         .handle_request_on(
             SocketChannel::Broker,
-            PeerCreds {
-                uid: current_euid(),
-                pid: 3002,
-            },
+            PeerCreds::new(current_euid(), 3002),
             &RpcRequest::new(
                 Some("op-ticket-retry".to_string()),
                 CallerClaim {
@@ -3019,10 +2986,7 @@ fn m2a_call_ticket_server_side_digest_blocks_tampering_and_replay() {
     let replayed = broker
         .handle_request_on(
             SocketChannel::Broker,
-            PeerCreds {
-                uid: current_euid(),
-                pid: 3002,
-            },
+            PeerCreds::new(current_euid(), 3002),
             &RpcRequest::new(
                 Some("op-ticket-retry".to_string()),
                 CallerClaim {
@@ -3040,10 +3004,7 @@ fn m2a_call_ticket_server_side_digest_blocks_tampering_and_replay() {
     let replay_new_op = broker
         .handle_request_on(
             SocketChannel::Broker,
-            PeerCreds {
-                uid: current_euid(),
-                pid: 3002,
-            },
+            PeerCreds::new(current_euid(), 3002),
             &RpcRequest::new(
                 Some("op-brand-new".to_string()),
                 CallerClaim {
@@ -3060,10 +3021,7 @@ fn m2a_call_ticket_server_side_digest_blocks_tampering_and_replay() {
     let replay_no_op = broker
         .handle_request_on(
             SocketChannel::Broker,
-            PeerCreds {
-                uid: current_euid(),
-                pid: 3002,
-            },
+            PeerCreds::new(current_euid(), 3002),
             &RpcRequest::new(
                 None,
                 CallerClaim {
@@ -3110,10 +3068,7 @@ fn m2a_security_channel_isolation_and_takeover_rejection() {
     let bad_exe = broker
         .handle_request_on(
             SocketChannel::Hook,
-            PeerCreds {
-                uid: current_euid(),
-                pid: 6666,
-            },
+            PeerCreds::new(current_euid(), 6666),
             &RpcRequest::new(
                 None,
                 CallerClaim::default(),
@@ -3143,10 +3098,7 @@ fn m2a_security_channel_isolation_and_takeover_rejection() {
     let hijack_err = broker
         .handle_request_on(
             SocketChannel::Hook,
-            PeerCreds {
-                uid: current_euid(),
-                pid: 5099,
-            },
+            PeerCreds::new(current_euid(), 5099),
             &RpcRequest::new(
                 None,
                 CallerClaim::default(),
@@ -3408,10 +3360,7 @@ fn m2a_disconnected_claude_fast_fails_and_observe_prompt_resolves_unknown() {
     let obs_prompt = broker
         .handle_request_on(
             SocketChannel::Hook,
-            PeerCreds {
-                uid: current_euid(),
-                pid: 6002,
-            },
+            PeerCreds::new(current_euid(), 6002),
             &RpcRequest::new(
                 None,
                 CallerClaim::default(),
@@ -3723,10 +3672,7 @@ fn m2a_dispatch_barrier_codex_resume_respects_leave() {
         broker
             .handle_request_on(
                 SocketChannel::Hook,
-                PeerCreds {
-                    uid: current_euid(),
-                    pid,
-                },
+                PeerCreds::new(current_euid(), pid),
                 &RpcRequest::new(
                     None,
                     CallerClaim::default(),

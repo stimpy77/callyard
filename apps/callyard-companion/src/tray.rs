@@ -1,0 +1,427 @@
+//! Cross-platform OS menu bar / system tray abstraction (`ADR-0012` §3 & §5, `SIDEBAR_DESIGN_SPEC.md` §3).
+//!
+//! Security & reliability invariants:
+//! - On macOS, `TrayIcon` MUST be created on the main thread inside GPUI's `run` callback and
+//!   retained at application scope (`CompanionAppState` GPUI `Global`) so closing windows never
+//!   removes the menu bar icon (`N3`).
+//! - Clicking a pending confirmation in the `Attention` submenu NEVER performs a blind 1-click
+//!   approve; it raises the Sidebar and opens full untruncated `GetConfirmationDetail` (`ADR-0012` §5)!
+//! - Menu callbacks post strictly to an `mpsc` channel and never mutate an open menu directly.
+
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+
+use callyard_protocol::GuardrailMode;
+use tray_icon::menu::{
+    CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+
+use crate::theme::ThemeId;
+
+/// Brief summary of an `Attention` item mirrored into the menu bar submenu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayAttentionEntry {
+    pub id: String,
+    pub label: String,
+    pub is_confirmation: bool,
+}
+
+/// Actions triggered from the OS menu bar / system tray submenu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayAction {
+    ToggleSidebar,
+    ToggleSliver,
+    OpenAttentionItem { id: String, is_confirmation: bool },
+    TogglePause,
+    ToggleMute,
+    SetTheme(ThemeId),
+    ReconnectDaemon,
+    QuitCompanion,
+}
+
+/// Snapshot of state reflected in the OS menu bar icon & submenu.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayViewModel {
+    pub attention_count: usize,
+    pub top_attention: Vec<TrayAttentionEntry>,
+    pub daemon_connected: bool,
+    pub untrusted: bool,
+    pub member_count: usize,
+    pub paused: bool,
+    pub alerts_muted: bool,
+    pub guardrails_mode: GuardrailMode,
+    pub theme: ThemeId,
+    pub sidebar_visible: bool,
+    pub sliver_visible: bool,
+}
+
+impl Default for TrayViewModel {
+    fn default() -> Self {
+        Self {
+            attention_count: 0,
+            top_attention: Vec::new(),
+            daemon_connected: false,
+            untrusted: false,
+            member_count: 0,
+            paused: false,
+            alerts_muted: false,
+            guardrails_mode: GuardrailMode::Standard,
+            theme: ThemeId::default(),
+            sidebar_visible: true,
+            sliver_visible: false,
+        }
+    }
+}
+
+/// Cross-platform system tray contract (`macOS` now, `Linux` KSNI & `Windows` in `M7`).
+pub trait SystemTrayBackend {
+    fn update(&mut self, vm: &TrayViewModel);
+}
+
+const MENU_ID_TOGGLE_SIDEBAR: &str = "callyard.tray.toggle_sidebar";
+const MENU_ID_TOGGLE_SLIVER: &str = "callyard.tray.toggle_sliver";
+const MENU_ID_TOGGLE_PAUSE: &str = "callyard.tray.toggle_pause";
+const MENU_ID_TOGGLE_MUTE: &str = "callyard.tray.toggle_mute";
+const MENU_ID_RECONNECT: &str = "callyard.tray.reconnect";
+const MENU_ID_QUIT: &str = "callyard.tray.quit";
+const MENU_PREFIX_THEME: &str = "callyard.tray.theme.";
+const MENU_PREFIX_ATTN_CFM: &str = "callyard.tray.attn.cfm.";
+const MENU_PREFIX_ATTN_OTHER: &str = "callyard.tray.attn.item.";
+
+/// Generates a crisp 36×36 (`18x18@2x` monochrome template) switchboard glyph in RGBA.
+/// macOS template images use the alpha channel only, adapting automatically to dark/light menu bars.
+pub fn render_template_glyph_rgba(dimmed: bool) -> (Vec<u8>, u32, u32) {
+    const SIZE: usize = 36;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    let scale = if dimmed { 120u8 } else { 255u8 };
+
+    let set_px = |buf: &mut [u8], x: usize, y: usize, alpha: u8| {
+        if x < SIZE && y < SIZE {
+            let i = (y * SIZE + x) * 4;
+            let eff = u8::try_from((u16::from(alpha) * u16::from(scale)) / 255).unwrap_or(alpha);
+            buf[i] = 0;
+            buf[i + 1] = 0;
+            buf[i + 2] = 0;
+            buf[i + 3] = buf[i + 3].max(eff);
+        }
+    };
+
+    // Switchboard rounded housing frame.
+    for y in 4..32 {
+        for x in 4..32 {
+            let on_border = (x == 4 || x == 5 || x == 30 || x == 31)
+                || (y == 4 || y == 5 || y == 30 || y == 31);
+            let corner = (x <= 5 || x >= 30) && (y <= 5 || y >= 30);
+            if on_border && !corner {
+                set_px(&mut rgba, x, y, 240);
+            }
+        }
+    }
+
+    // Two patch-jack circles (top-left and bottom-right) + connecting bus.
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx1 = x.cast_signed() - 12;
+            let dy1 = y.cast_signed() - 13;
+            let d1 = dx1 * dx1 + dy1 * dy1;
+            if (9..=22).contains(&d1) {
+                set_px(&mut rgba, x, y, 255);
+            }
+            let dx2 = x.cast_signed() - 24;
+            let dy2 = y.cast_signed() - 23;
+            let d2 = dx2 * dx2 + dy2 * dy2;
+            if (9..=22).contains(&d2) {
+                set_px(&mut rgba, x, y, 255);
+            }
+        }
+    }
+    for t in 0..=16 {
+        let x = 14 + (t * 8) / 16;
+        let y = 15 + (t * 6) / 16;
+        for oy in 0..2 {
+            for ox in 0..2 {
+                set_px(&mut rgba, x + ox, y + oy, 240);
+            }
+        }
+    }
+
+    (
+        rgba,
+        u32::try_from(SIZE).unwrap_or(36),
+        u32::try_from(SIZE).unwrap_or(36),
+    )
+}
+
+fn theme_menu_id(theme: ThemeId) -> &'static str {
+    match theme {
+        ThemeId::SwitchboardObsidian => "callyard.tray.theme.obsidian",
+        ThemeId::DraftingVellum => "callyard.tray.theme.vellum",
+        ThemeId::AmberConstellation => "callyard.tray.theme.amber",
+        ThemeId::DaylightTelemetry => "callyard.tray.theme.daylight",
+    }
+}
+
+fn parse_theme_menu_id(id: &str) -> Option<ThemeId> {
+    match id {
+        "callyard.tray.theme.obsidian" => Some(ThemeId::SwitchboardObsidian),
+        "callyard.tray.theme.vellum" => Some(ThemeId::DraftingVellum),
+        "callyard.tray.theme.amber" => Some(ThemeId::AmberConstellation),
+        "callyard.tray.theme.daylight" => Some(ThemeId::DaylightTelemetry),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_menu(vm: &TrayViewModel) -> Menu {
+    let menu = Menu::new();
+    let toggle_label = if vm.sidebar_visible {
+        "Hide Sidebar"
+    } else {
+        "Show Sidebar"
+    };
+    let sliver_label = if vm.sliver_visible {
+        "Hide Edge Sliver"
+    } else {
+        "Show Edge Sliver"
+    };
+
+    let item_toggle = MenuItem::with_id(
+        MenuId::new(MENU_ID_TOGGLE_SIDEBAR),
+        toggle_label,
+        true,
+        None,
+    );
+    let item_sliver =
+        MenuItem::with_id(MenuId::new(MENU_ID_TOGGLE_SLIVER), sliver_label, true, None);
+    let _ = menu.append(&item_toggle);
+    let _ = menu.append(&item_sliver);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+
+    // `Attention (N)` submenu: clicking any confirmation ALWAYS opens full detail in Sidebar
+    // rather than performing a blind 1-click approval (`ADR-0012` §5).
+    let attn_title = if vm.attention_count > 0 {
+        format!("Attention ({})", vm.attention_count)
+    } else {
+        "Attention (0 — All Clear)".to_string()
+    };
+    if vm.top_attention.is_empty() {
+        let item = MenuItem::new(attn_title, false, None);
+        let _ = menu.append(&item);
+    } else {
+        let attn_sub = Submenu::new(attn_title, true);
+        for entry in vm.top_attention.iter().take(6) {
+            let prefix = if entry.is_confirmation {
+                MENU_PREFIX_ATTN_CFM
+            } else {
+                MENU_PREFIX_ATTN_OTHER
+            };
+            let label = if entry.is_confirmation {
+                format!("Review: {}", entry.label)
+            } else {
+                entry.label.clone()
+            };
+            let item = MenuItem::with_id(
+                MenuId::new(format!("{prefix}{}", entry.id)),
+                label,
+                true,
+                None,
+            );
+            let _ = attn_sub.append(&item);
+        }
+        let _ = menu.append(&attn_sub);
+    }
+    let _ = menu.append(&PredefinedMenuItem::separator());
+
+    // Yard Controls submenu (Pause/Resume, Mute/Unmute, read-only Guardrails status).
+    let yard_sub = Submenu::new("Yard Controls", vm.daemon_connected);
+    let pause_item = MenuItem::with_id(
+        MenuId::new(MENU_ID_TOGGLE_PAUSE),
+        if vm.paused {
+            "Resume Yard Delivery"
+        } else {
+            "Pause Yard Delivery"
+        },
+        vm.daemon_connected,
+        None,
+    );
+    let mute_item = MenuItem::with_id(
+        MenuId::new(MENU_ID_TOGGLE_MUTE),
+        if vm.alerts_muted {
+            "Unmute Human Alerts"
+        } else {
+            "Mute Human Alerts"
+        },
+        vm.daemon_connected,
+        None,
+    );
+    let guardrails_item = MenuItem::new(
+        format!(
+            "Guardrails: {} (terminal-only)",
+            vm.guardrails_mode.as_str().to_uppercase()
+        ),
+        false,
+        None,
+    );
+    let _ = yard_sub.append(&pause_item);
+    let _ = yard_sub.append(&mute_item);
+    let _ = yard_sub.append(&PredefinedMenuItem::separator());
+    let _ = yard_sub.append(&guardrails_item);
+    let _ = menu.append(&yard_sub);
+
+    // Theme submenu.
+    let theme_sub = Submenu::new("Theme", true);
+    for t in ThemeId::ALL {
+        let item = CheckMenuItem::with_id(
+            MenuId::new(theme_menu_id(t)),
+            t.label(),
+            true,
+            t == vm.theme,
+            None,
+        );
+        let _ = theme_sub.append(&item);
+    }
+    let _ = menu.append(&theme_sub);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+
+    let status_label = if vm.untrusted {
+        "Daemon: Untrusted — run `callyard companion trust`".to_string()
+    } else if vm.daemon_connected {
+        format!("Daemon: Connected ({} members)", vm.member_count)
+    } else {
+        "Daemon: Offline".to_string()
+    };
+    let item_status = MenuItem::new(status_label, false, None);
+    let item_reconnect = MenuItem::with_id(
+        MenuId::new(MENU_ID_RECONNECT),
+        "Reconnect Daemon",
+        true,
+        None,
+    );
+    let item_quit = MenuItem::with_id(
+        MenuId::new(MENU_ID_QUIT),
+        "Quit Companion (Daemon keeps running)",
+        true,
+        None,
+    );
+
+    let _ = menu.append(&item_status);
+    let _ = menu.append(&item_reconnect);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&item_quit);
+    menu
+}
+
+/// Native `tray-icon`-backed system tray retained at GPUI `App` scope.
+pub struct NativeSystemTray {
+    tray: TrayIcon,
+    last_vm: TrayViewModel,
+}
+
+impl NativeSystemTray {
+    /// Initializes the OS menu bar / tray icon on the main thread inside GPUI's `run` callback.
+    pub fn init(initial_vm: TrayViewModel) -> Result<(Self, Receiver<TrayAction>), String> {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
+            let id_str = ev.id.as_ref();
+            let action = if id_str == MENU_ID_TOGGLE_SIDEBAR {
+                Some(TrayAction::ToggleSidebar)
+            } else if id_str == MENU_ID_TOGGLE_SLIVER {
+                Some(TrayAction::ToggleSliver)
+            } else if id_str == MENU_ID_TOGGLE_PAUSE {
+                Some(TrayAction::TogglePause)
+            } else if id_str == MENU_ID_TOGGLE_MUTE {
+                Some(TrayAction::ToggleMute)
+            } else if id_str == MENU_ID_RECONNECT {
+                Some(TrayAction::ReconnectDaemon)
+            } else if id_str == MENU_ID_QUIT {
+                Some(TrayAction::QuitCompanion)
+            } else if id_str.starts_with(MENU_PREFIX_THEME) {
+                parse_theme_menu_id(id_str).map(TrayAction::SetTheme)
+            } else if let Some(cid) = id_str.strip_prefix(MENU_PREFIX_ATTN_CFM) {
+                Some(TrayAction::OpenAttentionItem {
+                    id: cid.to_string(),
+                    is_confirmation: true,
+                })
+            } else {
+                id_str.strip_prefix(MENU_PREFIX_ATTN_OTHER).map(|aid| {
+                    TrayAction::OpenAttentionItem {
+                        id: aid.to_string(),
+                        is_confirmation: false,
+                    }
+                })
+            };
+            if let Some(act) = action
+                && let Ok(guard) = tx.lock()
+            {
+                let _ = guard.send(act);
+            }
+        })));
+
+        let (rgba, width, height) = render_template_glyph_rgba(!initial_vm.daemon_connected);
+        let icon = Icon::from_rgba(rgba, width, height)
+            .map_err(|err| format!("failed to construct tray icon: {err}"))?;
+        let menu = build_menu(&initial_vm);
+
+        let mut builder = TrayIconBuilder::new()
+            .with_id("dev.callyard.companion.tray")
+            .with_tooltip("Callyard Companion")
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(true)
+            .with_icon_templated(icon);
+        if initial_vm.attention_count > 0 {
+            builder = builder.with_title(format!(" {}", initial_vm.attention_count));
+        }
+
+        let tray = builder
+            .build()
+            .map_err(|err| format!("failed to build OS tray icon: {err}"))?;
+
+        Ok((
+            Self {
+                tray,
+                last_vm: initial_vm,
+            },
+            rx,
+        ))
+    }
+}
+
+impl SystemTrayBackend for NativeSystemTray {
+    fn update(&mut self, vm: &TrayViewModel) {
+        if &self.last_vm == vm {
+            return;
+        }
+        let title = (vm.attention_count > 0).then(|| format!(" {}", vm.attention_count));
+        self.tray.set_title(title);
+        if self.last_vm.daemon_connected != vm.daemon_connected {
+            let (rgba, w, h) = render_template_glyph_rgba(!vm.daemon_connected);
+            if let Ok(icon) = Icon::from_rgba(rgba, w, h) {
+                let _ = self.tray.set_icon_templated(Some(icon));
+            }
+        }
+        self.tray.set_menu(Some(Box::new(build_menu(vm))));
+        self.last_vm = vm.clone();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_glyph_has_expected_dimensions_and_nonzero_ink() {
+        let (rgba, w, h) = render_template_glyph_rgba(false);
+        assert_eq!((w, h), (36, 36));
+        assert_eq!(rgba.len(), 36 * 36 * 4);
+        let inked = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0)
+            .count();
+        assert!(inked > 100, "expected visible template ink, got {inked} px");
+    }
+}

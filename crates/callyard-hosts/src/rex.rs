@@ -409,11 +409,20 @@ impl TerminalHost for RexHost {
             });
         }
 
-        // Also select the session in any connected Rex macOS GUI client so focus becomes visible!
-        if let Some(ref sid) = live.workspace_id
-            && let Some((client_id, _)) =
+        // Select the session in a connected Rex GUI client so focus becomes visible (`I10`).
+        // If no GUI app client is connected or `session.select` fails, honestly report
+        // `SelectedWindowNotRaised` instead of falsely claiming `Focused`.
+        if let Some(ref sid) = live.workspace_id {
+            let Some((client_id, _)) =
                 self.find_connected_app_client(&bin, live.socket_path.as_deref())
-        {
+            else {
+                return Ok(FocusOutcome::SelectedWindowNotRaised {
+                    detail: format!(
+                        "focused rex block `{}` in session `{sid}`, but no Rex GUI app client is connected",
+                        live.surface_id
+                    ),
+                });
+            };
             let mut sel_args = Self::base_args(live.socket_path.as_deref());
             sel_args.extend([
                 "-C".to_string(),
@@ -422,12 +431,34 @@ impl TerminalHost for RexHost {
                 "session.select".to_string(),
                 format!("session_id={sid}"),
             ]);
-            let _ = self
+            match self
                 .runner
-                .run(&bin, &sel_args, &[], DEFAULT_HOST_CMD_TIMEOUT);
+                .run(&bin, &sel_args, &[], DEFAULT_HOST_CMD_TIMEOUT)
+            {
+                Ok(sel_out) if sel_out.exit_code == 0 => Ok(FocusOutcome::Focused),
+                Ok(sel_out) => Ok(FocusOutcome::SelectedWindowNotRaised {
+                    detail: format!(
+                        "focused rex block `{}`, but Rex GUI session.select failed (rc={}): {}",
+                        live.surface_id,
+                        sel_out.exit_code,
+                        sel_out.stderr.trim()
+                    ),
+                }),
+                Err(err) => Ok(FocusOutcome::SelectedWindowNotRaised {
+                    detail: format!(
+                        "focused rex block `{}`, but Rex GUI session.select errored: {err}",
+                        live.surface_id
+                    ),
+                }),
+            }
+        } else {
+            Ok(FocusOutcome::SelectedWindowNotRaised {
+                detail: format!(
+                    "focused rex block `{}` without a resolved Rex GUI session_id",
+                    live.surface_id
+                ),
+            })
         }
-
-        Ok(FocusOutcome::Focused)
     }
 
     fn notify_normal(

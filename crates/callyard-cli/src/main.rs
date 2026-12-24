@@ -201,7 +201,7 @@ pub(crate) enum Command {
     /// Search members by name or description with wildcards (Milestone M2b).
     #[command(visible_alias = "whois")]
     Find { term: String },
-    /// Send a message to one or more `@members` or `@all` (Milestone M2a/M2b).
+    /// Send a message to one or more `@members`, `@groups`, or `@all` (Milestone M2a/M2b/M4.5a).
     Send {
         /// Message type: 1 (FYI), 2 (request), or 3 (reply). Types 4-6 are broker-only.
         #[arg(
@@ -210,6 +210,12 @@ pub(crate) enum Command {
             value_parser = clap::value_parser!(u8).range(1..=3)
         )]
         msg_type: u8,
+        /// Preview resolved recipients, active/offline counts, broadcast status, and digest without sending.
+        #[arg(long)]
+        preview: bool,
+        /// Optional recipient digest from `--preview` to reject sends if group membership changed.
+        #[arg(long = "expected-digest")]
+        expected_digest: Option<String>,
         #[arg(required = true)]
         args: Vec<String>,
     },
@@ -290,8 +296,25 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: EventCmdAction,
     },
-    /// Confirm a pending out-of-band operator action from an outside terminal (Milestone M2a).
-    Confirm { id: String },
+    /// Confirm, deny, revoke, or inspect a pending out-of-band operator action (Milestone M2a/M4.5a).
+    Confirm {
+        id: String,
+        /// Explicitly deny this pending confirmation (triggers cooldown).
+        #[arg(long, conflicts_with_all = ["revoke", "detail"])]
+        deny: bool,
+        /// Revoke a pending OR unconsumed confirmed grant.
+        #[arg(long, conflicts_with_all = ["deny", "detail"])]
+        revoke: bool,
+        /// Display full untruncated structured details for this confirmation.
+        #[arg(long, conflicts_with_all = ["deny", "revoke"])]
+        detail: bool,
+        /// Optional explicit binding SHA-256 digest checked atomically on decision.
+        #[arg(long = "binding")]
+        binding: Option<String>,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Fast-path harness hook handler (150 ms total round-trip ceiling) (Milestone M2a/M5).
     Hook { harness: String, event: String },
     /// Reversible dev installer for Claude & Codex hooks during M2a bring-up (Milestone M2a).
@@ -483,6 +506,16 @@ mutually exclusive with `callyard brb --cancel`."
         #[arg(long)]
         json: bool,
     },
+    /// Enroll, inspect, or revoke kernel-verified `CallyardCompanion.app` trust (Milestone M4.5a).
+    Companion {
+        #[command(subcommand)]
+        action: CompanionAction,
+    },
+    /// Organize yard sessions into hierarchical local groups (Milestone M4.5a).
+    Group {
+        #[command(subcommand)]
+        action: GroupAction,
+    },
     /// Install binary, `cyrd` symlink, `launchd` service, and harness hooks (Milestone M6).
     Install,
     /// Cleanly uninstall Callyard, `cyrd` symlink, service, and hooks (Milestone M6).
@@ -491,6 +524,106 @@ mutually exclusive with `callyard brb --cancel`."
     Doctor,
     /// Purge old history or departed records (Milestone M6).
     Purge,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum CompanionAction {
+    /// Enroll a signed `CallyardCompanion.app` bundle (or `--revoke` active Companion trust).
+    Trust {
+        /// Explicit path to `CallyardCompanion.app` (defaults to `~/.local/share/callyard/CallyardCompanion.app`).
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+        /// Immediately revoke active Companion trust and disconnect live Companion event streams.
+        #[arg(long)]
+        revoke: bool,
+        /// Confirmed out-of-band confirmation ID when required.
+        #[arg(long = "confirmation-id")]
+        confirmation_id: Option<String>,
+        /// Explicit bootstrap confirmation phrase (`TRUST CALLYARD COMPANION`) for non-interactive ceremony.
+        #[arg(long = "confirm-phrase")]
+        confirm_phrase: Option<String>,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect currently enrolled Companion trust status and pinned `cdhash`.
+    Status {
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum GroupAction {
+    /// Create a local hierarchical group in the unified `@target` namespace.
+    Create {
+        name: String,
+        /// Optional parent group ID or name (max depth 8).
+        #[arg(long)]
+        parent: Option<String>,
+        /// Optional description.
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List all hierarchical groups and their members.
+    #[command(visible_alias = "ls")]
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename an existing group.
+    Rename {
+        group: String,
+        new_name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Move a group under a new parent (or top-level when `--root` is set).
+    Move {
+        group: String,
+        /// Target parent group name or ID.
+        #[arg(long, conflicts_with = "root")]
+        parent: Option<String>,
+        /// Move group to top level (no parent).
+        #[arg(long, conflicts_with = "parent")]
+        root: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a group (child groups and members reparent cleanly to its parent).
+    Delete {
+        group: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add one or more `@members` to a group.
+    Add {
+        group: String,
+        #[arg(required = true)]
+        members: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove one or more `@members` from a group.
+    Remove {
+        group: String,
+        #[arg(required = true)]
+        members: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set explicit display ordering for groups (`group=order`) and/or members (`@member=order`).
+    Reorder {
+        #[arg(long = "group")]
+        groups: Vec<String>,
+        #[arg(long = "member")]
+        members: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1209,6 +1342,109 @@ pub(crate) fn format_rpc_result(res: &RpcResult) -> String {
             let st = WatchState::from_snapshot((**snap).clone());
             render_watch_plain(&st, 80, 24)
         }
+        RpcResult::CompanionTrust(view) => {
+            if view.enrolled {
+                format!(
+                    "companion trusted: id={} policy={} hardened={} gen={} cdhash={} bundle={}",
+                    view.signing_id.as_deref().unwrap_or("?"),
+                    view.signing_policy.as_deref().unwrap_or("?"),
+                    view.hardened_runtime,
+                    view.generation,
+                    view.cdhash.as_deref().unwrap_or("?"),
+                    view.bundle_path.as_deref().unwrap_or("?"),
+                )
+            } else {
+                format!(
+                    "companion trust: not enrolled (gen={}, disconnected_streams={})",
+                    view.generation, view.disconnected_streams
+                )
+            }
+        }
+        RpcResult::Group(g) => format!(
+            "group @{} ({}, rev={}, members={}, parent={})",
+            g.name,
+            g.group_id,
+            g.revision,
+            g.member_conv_ids.len(),
+            g.parent_group_id.as_deref().unwrap_or("root")
+        ),
+        RpcResult::GroupsList { groups } => {
+            if groups.is_empty() {
+                "No groups defined.".to_string()
+            } else {
+                groups
+                    .iter()
+                    .map(|g| {
+                        format!(
+                            "@{} ({}, rev={}, members={}, parent={})",
+                            g.name,
+                            g.group_id,
+                            g.revision,
+                            g.member_conv_ids.len(),
+                            g.parent_group_id.as_deref().unwrap_or("root")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        RpcResult::GroupDeleted {
+            group_id,
+            reparented_groups,
+            reparented_members,
+        } => format!(
+            "group {group_id} deleted (reparented_groups={reparented_groups}, reparented_members={reparented_members})"
+        ),
+        RpcResult::GroupsReordered {
+            updated_groups,
+            updated_members,
+        } => format!("reordered groups={updated_groups} members={updated_members}"),
+        RpcResult::RecipientPreview(p) => format!(
+            "recipients ({} total: {} active, {} offline, broadcast={}): {}\ndigest={}",
+            p.total_count,
+            p.active_count,
+            p.offline_count,
+            p.is_broadcast,
+            p.recipients
+                .iter()
+                .map(|r| format!("@{r}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            p.recipient_digest
+        ),
+        RpcResult::ConfirmationDecided {
+            confirmation_id,
+            status,
+            action_kind,
+            approver_surface,
+        } => format!(
+            "confirmation {confirmation_id} ({action_kind}): {status} (via {approver_surface})"
+        ),
+        RpcResult::ConfirmationDetail(d) => {
+            let pretty = d.display_json.as_ref().map_or_else(
+                || "(no structured payload)".to_string(),
+                |v| serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()),
+            );
+            format!(
+                "confirmation {} ({}, status={}, initiator={}, binding={}):\n  {}\n{}",
+                d.confirmation_id,
+                d.action_kind,
+                d.status,
+                d.initiator_surface,
+                d.binding_sha256,
+                d.display_summary,
+                pretty
+            )
+        }
+        RpcResult::AlertDismissed {
+            alert_id,
+            dismissed,
+        } => format!("alert {alert_id} dismissed={dismissed}"),
+        RpcResult::OperatorReplyUpdated {
+            msg_id,
+            read_at,
+            dismissed_at,
+        } => format!("operator reply {msg_id} read_at={read_at:?} dismissed_at={dismissed_at:?}"),
         other => serde_json::to_string_pretty(other).unwrap_or_else(|_| "ok".to_string()),
     }
 }
@@ -1551,7 +1787,27 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
                 stdout,
             ),
         },
-        Command::Send { msg_type, args } => {
+        Command::Send {
+            msg_type,
+            preview,
+            expected_digest,
+            args,
+        } => {
+            if *preview {
+                let recipients: Vec<String> = args
+                    .iter()
+                    .take_while(|a| a.starts_with('@'))
+                    .cloned()
+                    .collect();
+                if recipients.is_empty() {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "callyard: --preview requires at least one `@recipient` or `@group`"
+                    );
+                    return ExitCode::from(2);
+                }
+                return execute_rpc(false, RpcMethod::PreviewRecipients { recipients }, stdout);
+            }
             let ty = match MessageType::try_sendable(*msg_type) {
                 Ok(t) => t,
                 Err(err) => {
@@ -1566,15 +1822,28 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            execute_rpc(
-                true,
-                RpcMethod::Send {
-                    msg_type: ty,
-                    recipients,
-                    body,
-                },
-                stdout,
-            )
+            if let Some(dig) = expected_digest {
+                execute_rpc(
+                    true,
+                    RpcMethod::SendValidated {
+                        msg_type: ty,
+                        recipients,
+                        body,
+                        expected_recipient_digest: Some(dig.clone()),
+                    },
+                    stdout,
+                )
+            } else {
+                execute_rpc(
+                    true,
+                    RpcMethod::Send {
+                        msg_type: ty,
+                        recipients,
+                        body,
+                    },
+                    stdout,
+                )
+            }
         }
         Command::Reply { id, note, args } => {
             let (extra_recipients, body) = match split_reply_extra_recipients_and_body(args) {
@@ -1616,13 +1885,77 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
             },
             stdout,
         ),
-        Command::Confirm { id } => execute_rpc(
-            true,
-            RpcMethod::Confirm {
-                confirmation_id: id.clone(),
-            },
-            stdout,
-        ),
+        Command::Confirm {
+            id,
+            deny,
+            revoke,
+            detail,
+            binding,
+            json,
+        } => {
+            if *detail {
+                execute_rpc_jsonable(
+                    false,
+                    RpcMethod::GetConfirmationDetail {
+                        confirmation_id: id.clone(),
+                    },
+                    *json,
+                    stdout,
+                )
+            } else if *revoke {
+                execute_rpc_jsonable(
+                    true,
+                    RpcMethod::RevokeConfirmation {
+                        confirmation_id: id.clone(),
+                    },
+                    *json,
+                    stdout,
+                )
+            } else if *deny || binding.is_some() {
+                let effective_binding = if let Some(b) = binding {
+                    b.clone()
+                } else {
+                    let client = BrokerClient::from_env();
+                    match client.call(
+                        false,
+                        BrokerClient::caller_claim_from_env(),
+                        RpcMethod::GetConfirmationDetail {
+                            confirmation_id: id.clone(),
+                        },
+                    ) {
+                        Ok(RpcResult::ConfirmationDetail(d)) => d.binding_sha256,
+                        Ok(_) => String::new(),
+                        Err(err) => {
+                            let _ = writeln!(io::stderr(), "{err}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                };
+                execute_rpc_jsonable(
+                    true,
+                    RpcMethod::ConfirmDecision {
+                        confirmation_id: id.clone(),
+                        binding_sha256: effective_binding,
+                        decision: if *deny {
+                            callyard_protocol::ConfirmationDecisionKind::Deny
+                        } else {
+                            callyard_protocol::ConfirmationDecisionKind::Approve
+                        },
+                    },
+                    *json,
+                    stdout,
+                )
+            } else {
+                execute_rpc_jsonable(
+                    true,
+                    RpcMethod::Confirm {
+                        confirmation_id: id.clone(),
+                    },
+                    *json,
+                    stdout,
+                )
+            }
+        }
         Command::PrepareRestart {
             reason,
             status,
@@ -1650,6 +1983,9 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
                 BrokerClient::caller_claim_from_env(),
                 RpcMethod::FocusMember {
                     member_name: member.clone(),
+                    expected_conversation_id: None,
+                    expected_membership_epoch: None,
+                    expected_attachment_gen: None,
                 },
             ) {
                 Ok(res) => {
@@ -1799,7 +2135,509 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
             height,
             json,
         } => run_watch_cmd(*once, *width, *height, *json, stdout),
+        Command::Companion { action } => match action {
+            CompanionAction::Trust {
+                bundle,
+                revoke,
+                confirmation_id,
+                confirm_phrase,
+                json,
+            } => run_companion_trust_cmd(
+                bundle.as_deref(),
+                *revoke,
+                confirmation_id.as_deref(),
+                confirm_phrase.as_deref(),
+                *json,
+                stdout,
+            ),
+            CompanionAction::Status { json } => {
+                execute_rpc_jsonable(false, RpcMethod::CompanionTrustStatus, *json, stdout)
+            }
+        },
+        Command::Group { action } => run_group_cmd(action, stdout),
         _ => ExitCode::from(2),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_group_cmd(action: &GroupAction, stdout: &mut impl Write) -> ExitCode {
+    let client = BrokerClient::from_env();
+    let fetch_groups = || -> Result<Vec<callyard_protocol::GroupSummary>, String> {
+        match client.call(
+            false,
+            BrokerClient::caller_claim_from_env(),
+            RpcMethod::ListGroups,
+        ) {
+            Ok(RpcResult::GroupsList { groups }) => Ok(groups),
+            Ok(_) => Err("unexpected response from ListGroups".to_string()),
+            Err(e) => Err(e.to_string()),
+        }
+    };
+    let find_group = |groups: &[callyard_protocol::GroupSummary],
+                      q: &str|
+     -> Result<callyard_protocol::GroupSummary, String> {
+        let clean = q.trim().trim_start_matches('@');
+        groups
+            .iter()
+            .find(|g| g.group_id == clean || g.name == clean)
+            .cloned()
+            .ok_or_else(|| format!("group `{q}` not found"))
+    };
+
+    match action {
+        GroupAction::Create {
+            name,
+            parent,
+            description,
+            json,
+        } => execute_rpc_jsonable(
+            true,
+            RpcMethod::CreateGroup {
+                name: name.trim().trim_start_matches('@').to_string(),
+                parent_group_id: parent.clone(),
+                description: description.clone(),
+            },
+            *json,
+            stdout,
+        ),
+        GroupAction::List { json } => {
+            execute_rpc_jsonable(false, RpcMethod::ListGroups, *json, stdout)
+        }
+        GroupAction::Rename {
+            group,
+            new_name,
+            json,
+        } => {
+            let grp = match fetch_groups().and_then(|gs| find_group(&gs, group)) {
+                Ok(g) => g,
+                Err(e) => {
+                    let _ = writeln!(io::stderr(), "callyard: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            execute_rpc_jsonable(
+                true,
+                RpcMethod::UpdateGroup {
+                    group_id: grp.group_id,
+                    name: Some(new_name.trim().trim_start_matches('@').to_string()),
+                    parent_group_id: None,
+                    description: None,
+                    expected_revision: grp.revision,
+                },
+                *json,
+                stdout,
+            )
+        }
+        GroupAction::Move {
+            group,
+            parent,
+            root,
+            json,
+        } => {
+            if !*root && parent.is_none() {
+                let _ = writeln!(
+                    io::stderr(),
+                    "callyard: group move requires `--parent <group>` or `--root`"
+                );
+                return ExitCode::from(2);
+            }
+            let grp = match fetch_groups().and_then(|gs| find_group(&gs, group)) {
+                Ok(g) => g,
+                Err(e) => {
+                    let _ = writeln!(io::stderr(), "callyard: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let new_parent = if *root {
+                Some(None)
+            } else {
+                Some(parent.clone())
+            };
+            execute_rpc_jsonable(
+                true,
+                RpcMethod::UpdateGroup {
+                    group_id: grp.group_id,
+                    name: None,
+                    parent_group_id: new_parent,
+                    description: None,
+                    expected_revision: grp.revision,
+                },
+                *json,
+                stdout,
+            )
+        }
+        GroupAction::Delete { group, json } => {
+            let grp = match fetch_groups().and_then(|gs| find_group(&gs, group)) {
+                Ok(g) => g,
+                Err(e) => {
+                    let _ = writeln!(io::stderr(), "callyard: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            execute_rpc_jsonable(
+                true,
+                RpcMethod::DeleteGroup {
+                    group_id: grp.group_id,
+                    expected_revision: grp.revision,
+                },
+                *json,
+                stdout,
+            )
+        }
+        GroupAction::Add {
+            group,
+            members,
+            json,
+        }
+        | GroupAction::Remove {
+            group,
+            members,
+            json,
+        } => {
+            let is_add = matches!(action, GroupAction::Add { .. });
+            let grp = match fetch_groups().and_then(|gs| find_group(&gs, group)) {
+                Ok(g) => g,
+                Err(e) => {
+                    let _ = writeln!(io::stderr(), "callyard: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let all_members = match client.call(
+                false,
+                BrokerClient::caller_claim_from_env(),
+                RpcMethod::List,
+            ) {
+                Ok(RpcResult::MemberList { members, .. }) => members,
+                Ok(_) => {
+                    let _ = writeln!(io::stderr(), "callyard: unexpected List response");
+                    return ExitCode::FAILURE;
+                }
+                Err(e) => {
+                    let _ = writeln!(io::stderr(), "{e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut next_ids = grp.member_conv_ids.clone();
+            for raw in members {
+                let clean = raw.trim().trim_start_matches('@');
+                let Some(m) = all_members
+                    .iter()
+                    .find(|m| m.name == clean || m.conversation_id == clean)
+                else {
+                    let _ = writeln!(io::stderr(), "callyard: member `{raw}` not found");
+                    return ExitCode::FAILURE;
+                };
+                if is_add {
+                    if !next_ids.iter().any(|c| c == &m.conversation_id) {
+                        next_ids.push(m.conversation_id.clone());
+                    }
+                } else {
+                    next_ids.retain(|c| c != &m.conversation_id);
+                }
+            }
+            execute_rpc_jsonable(
+                true,
+                RpcMethod::SetGroupMembers {
+                    group_id: grp.group_id,
+                    conversation_ids: next_ids,
+                    expected_revision: grp.revision,
+                },
+                *json,
+                stdout,
+            )
+        }
+        GroupAction::Reorder {
+            groups,
+            members,
+            json,
+        } => {
+            let existing_groups = match fetch_groups() {
+                Ok(gs) => gs,
+                Err(e) => {
+                    let _ = writeln!(io::stderr(), "callyard: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut group_orders = Vec::new();
+            let mut expected_group_revisions = Vec::new();
+            for spec in groups {
+                let Some((k, v)) = spec.split_once('=') else {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "callyard: expected `group=order` for --group, got `{spec}`"
+                    );
+                    return ExitCode::from(2);
+                };
+                let Ok(order) = v.trim().parse::<i64>() else {
+                    let _ = writeln!(io::stderr(), "callyard: invalid integer order `{v}`");
+                    return ExitCode::from(2);
+                };
+                let grp = match find_group(&existing_groups, k) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        let _ = writeln!(io::stderr(), "callyard: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                expected_group_revisions.push((grp.group_id.clone(), grp.revision));
+                group_orders.push((grp.group_id, order));
+            }
+            let mut member_orders = Vec::new();
+            if !members.is_empty() {
+                let all_members = match client.call(
+                    false,
+                    BrokerClient::caller_claim_from_env(),
+                    RpcMethod::List,
+                ) {
+                    Ok(RpcResult::MemberList { members, .. }) => members,
+                    Ok(_) => {
+                        let _ = writeln!(io::stderr(), "callyard: unexpected List response");
+                        return ExitCode::FAILURE;
+                    }
+                    Err(e) => {
+                        let _ = writeln!(io::stderr(), "{e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                for spec in members {
+                    let Some((k, v)) = spec.split_once('=') else {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "callyard: expected `@member=order` for --member, got `{spec}`"
+                        );
+                        return ExitCode::from(2);
+                    };
+                    let Ok(order) = v.trim().parse::<i64>() else {
+                        let _ = writeln!(io::stderr(), "callyard: invalid integer order `{v}`");
+                        return ExitCode::from(2);
+                    };
+                    let clean = k.trim().trim_start_matches('@');
+                    let Some(m) = all_members
+                        .iter()
+                        .find(|m| m.name == clean || m.conversation_id == clean)
+                    else {
+                        let _ = writeln!(io::stderr(), "callyard: member `{k}` not found");
+                        return ExitCode::FAILURE;
+                    };
+                    if let Some(ref gid) = m.group_id
+                        && let Some(owner_g) = existing_groups.iter().find(|g| g.group_id == *gid)
+                        && !expected_group_revisions
+                            .iter()
+                            .any(|(eg, _)| eg == &owner_g.group_id)
+                    {
+                        expected_group_revisions.push((owner_g.group_id.clone(), owner_g.revision));
+                    }
+                    member_orders.push((m.conversation_id.clone(), order));
+                }
+            }
+            execute_rpc_jsonable(
+                true,
+                RpcMethod::ReorderGroups {
+                    group_orders,
+                    member_orders,
+                    expected_group_revisions,
+                },
+                *json,
+                stdout,
+            )
+        }
+    }
+}
+
+const COMPANION_TRUST_PHRASE: &str = "TRUST CALLYARD COMPANION";
+
+/// Runs `callyard companion trust` enforcing the explicit interactive / typed-phrase enrollment
+/// ceremony displaying `(bundle_path, signing_id, full cdhash)` — NEVER silent (`ADR-0012` §5, `H6`).
+#[allow(clippy::too_many_lines)]
+fn run_companion_trust_cmd(
+    bundle: Option<&std::path::Path>,
+    revoke: bool,
+    confirmation_id: Option<&str>,
+    confirm_phrase: Option<&str>,
+    as_json: bool,
+    stdout: &mut impl Write,
+) -> ExitCode {
+    let bundle_path = bundle.map(|p| p.to_string_lossy().into_owned());
+    if revoke || confirmation_id.is_some() {
+        return execute_rpc_jsonable(
+            true,
+            RpcMethod::CompanionTrust {
+                bundle_path,
+                revoke,
+                confirmation_id: confirmation_id.map(ToString::to_string),
+            },
+            as_json,
+            stdout,
+        );
+    }
+
+    let client = BrokerClient::from_env();
+    let claim = BrokerClient::caller_claim_from_env();
+    let method = RpcMethod::CompanionTrust {
+        bundle_path: bundle_path.clone(),
+        revoke: false,
+        confirmation_id: None,
+    };
+
+    match client.call(true, claim.clone(), method) {
+        Ok(res) => {
+            if as_json {
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string_pretty(&res).unwrap_or_default()
+                );
+            } else {
+                let _ = writeln!(stdout, "{}", format_rpc_result(&res));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(ClientError::Broker(ref rpc_err))
+            if rpc_err.code == ErrorCode::ConfirmationRequired =>
+        {
+            let Some(ref prompt) = rpc_err.confirmation else {
+                let _ = writeln!(io::stderr(), "callyard: {}", rpc_err.message);
+                return ExitCode::FAILURE;
+            };
+            // Fetch full untruncated enrollment detail so bundle_path, signing_id, and full cdhash
+            // are displayed verbatim to the operator (`ADR-0012` §5, `H6`).
+            let detail = match client.call(
+                false,
+                claim.clone(),
+                RpcMethod::GetConfirmationDetail {
+                    confirmation_id: prompt.confirmation_id.clone(),
+                },
+            ) {
+                Ok(RpcResult::ConfirmationDetail(d)) => Some(d),
+                _ => None,
+            };
+
+            let interactive_tty = std::io::stdin().is_terminal() && !as_json;
+            let phrase_supplied = confirm_phrase.is_some();
+            if !interactive_tty && !phrase_supplied {
+                if as_json {
+                    let payload = serde_json::json!({
+                        "ok": false,
+                        "error": rpc_err,
+                        "detail": detail,
+                    });
+                    let _ = writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::to_string_pretty(&payload).unwrap_or_default()
+                    );
+                } else {
+                    let _ = writeln!(io::stderr(), "callyard: {}", rpc_err.message);
+                    if let Some(ref d) = detail {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "{}",
+                            format_rpc_result(&RpcResult::ConfirmationDetail(d.clone()))
+                        );
+                    }
+                    let _ = writeln!(
+                        io::stderr(),
+                        "To enroll, run interactively or pass `--confirm-phrase \"{COMPANION_TRUST_PHRASE}\"` (or confirm binding via `callyard confirm {} --binding {}`).",
+                        prompt.confirmation_id,
+                        prompt.binding_sha256
+                    );
+                }
+                return ExitCode::FAILURE;
+            }
+
+            let Some(detail_doc) = detail else {
+                let _ = writeln!(
+                    io::stderr(),
+                    "callyard: failed to fetch complete Companion enrollment details for `{}`; aborting enrollment (fail-closed)",
+                    prompt.confirmation_id
+                );
+                return ExitCode::FAILURE;
+            };
+            let Some(details_obj) = detail_doc
+                .display_json
+                .as_ref()
+                .and_then(|v| v.get("details"))
+            else {
+                let _ = writeln!(
+                    io::stderr(),
+                    "callyard: enrollment confirmation `{}` lacks structured bundle details; aborting",
+                    prompt.confirmation_id
+                );
+                return ExitCode::FAILURE;
+            };
+            let (Some(bpath), Some(sid), Some(cdhash), Some(policy), Some(hardened)) = (
+                details_obj.get("bundle_path").and_then(|v| v.as_str()),
+                details_obj.get("signing_id").and_then(|v| v.as_str()),
+                details_obj.get("cdhash").and_then(|v| v.as_str()),
+                details_obj.get("signing_policy").and_then(|v| v.as_str()),
+                details_obj
+                    .get("hardened_runtime")
+                    .and_then(serde_json::Value::as_bool),
+            ) else {
+                let _ = writeln!(
+                    io::stderr(),
+                    "callyard: enrollment confirmation `{}` missing required bundle/signing/cdhash fields; aborting",
+                    prompt.confirmation_id
+                );
+                return ExitCode::FAILURE;
+            };
+
+            // Always print full verified identity tuple to stderr (even with `--confirm-phrase`)
+            // while keeping `--json` stdout cleanly structured (`ADR-0012` §5, `R2-Medium1`).
+            let _ = writeln!(
+                io::stderr(),
+                "Companion Enrollment Ceremony (`ADR-0012` §5):\n  bundle_path:      {bpath}\n  signing_id:       {sid}\n  cdhash:           {cdhash}\n  signing_policy:   {policy}\n  hardened_runtime: {hardened}\n  binding_sha256:   {}",
+                prompt.binding_sha256
+            );
+
+            let entered = if let Some(p) = confirm_phrase {
+                p.trim().to_string()
+            } else {
+                let _ = writeln!(io::stderr(), "Type `{COMPANION_TRUST_PHRASE}` to enroll:");
+                let mut line = String::new();
+                if io::stdin().read_line(&mut line).is_err() {
+                    let _ = writeln!(io::stderr(), "callyard: enrollment aborted");
+                    return ExitCode::FAILURE;
+                }
+                line.trim().to_string()
+            };
+
+            if entered != COMPANION_TRUST_PHRASE {
+                let _ = writeln!(
+                    io::stderr(),
+                    "callyard: confirmation phrase mismatch (expected exact `{COMPANION_TRUST_PHRASE}`); enrollment aborted"
+                );
+                return ExitCode::FAILURE;
+            }
+
+            if let Err(err) = client.call(
+                true,
+                claim.clone(),
+                RpcMethod::ConfirmDecision {
+                    confirmation_id: prompt.confirmation_id.clone(),
+                    binding_sha256: prompt.binding_sha256.clone(),
+                    decision: callyard_protocol::ConfirmationDecisionKind::Approve,
+                },
+            ) {
+                let _ = writeln!(io::stderr(), "callyard: {err}");
+                return ExitCode::FAILURE;
+            }
+
+            execute_rpc_jsonable(
+                true,
+                RpcMethod::CompanionTrust {
+                    bundle_path,
+                    revoke: false,
+                    confirmation_id: Some(prompt.confirmation_id.clone()),
+                },
+                as_json,
+                stdout,
+            )
+        }
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "callyard: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -2989,7 +3827,7 @@ fn preprocess_freeform_args(raw: Vec<OsString>) -> Vec<OsString> {
     };
 
     let (value_flags, bool_flags): (&[&str], &[&str]) = match subcmd {
-        "send" => (&["--type"], &[]),
+        "send" => (&["--type", "--expected-digest"], &["--preview"]),
         "reply" => (&["--note"], &[]),
         "describe" => (&["--for", "--confirmation-id"], &[]),
         "pause" => (&["--confirmation-id"], &[]),
@@ -3111,21 +3949,66 @@ pub(crate) fn parse_agent_cli_to_rpc(argv: &[String]) -> Result<(bool, RpcMethod
     };
     match cmd {
         Command::List => Ok((false, RpcMethod::List)),
+        Command::Group { action } => match action {
+            GroupAction::List { .. } => Ok((false, RpcMethod::ListGroups)),
+            GroupAction::Create {
+                name,
+                parent,
+                description,
+                ..
+            } => Ok((
+                true,
+                RpcMethod::CreateGroup {
+                    name,
+                    parent_group_id: parent,
+                    description,
+                },
+            )),
+            _ => Err(
+                "multi-step `callyard group` edits require direct broker access (use `callyard group list|create` in single-RPC hook relay)"
+                    .to_string(),
+            ),
+        },
         Command::Find { term } => Ok((false, RpcMethod::Find { term })),
         Command::Inbox { cursor } => Ok((false, RpcMethod::Inbox { cursor })),
         Command::Show { id } => Ok((false, RpcMethod::Show { short_id: id })),
         Command::Op { op_id } => Ok((false, RpcMethod::OpLookup { op_id })),
-        Command::Send { msg_type, args } => {
+        Command::Send {
+            msg_type,
+            preview,
+            expected_digest,
+            args,
+        } => {
+            if preview {
+                let recipients: Vec<String> = args
+                    .iter()
+                    .take_while(|a| a.starts_with('@'))
+                    .cloned()
+                    .collect();
+                return Ok((false, RpcMethod::PreviewRecipients { recipients }));
+            }
             let ty = MessageType::try_sendable(msg_type).map_err(|e| e.to_string())?;
             let (recipients, body) = split_send_recipients_and_body(&args)?;
-            Ok((
-                true,
-                RpcMethod::Send {
-                    msg_type: ty,
-                    recipients,
-                    body,
-                },
-            ))
+            if let Some(dig) = expected_digest {
+                Ok((
+                    true,
+                    RpcMethod::SendValidated {
+                        msg_type: ty,
+                        recipients,
+                        body,
+                        expected_recipient_digest: Some(dig),
+                    },
+                ))
+            } else {
+                Ok((
+                    true,
+                    RpcMethod::Send {
+                        msg_type: ty,
+                        recipients,
+                        body,
+                    },
+                ))
+            }
         }
         Command::Reply { id, note, args } => {
             let (extra_recipients, body) = split_reply_extra_recipients_and_body(&args)?;
@@ -3482,11 +4365,12 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn accepts_leading_hyphen_bodies_and_notes_without_breaking_flags() {
         let send_plain =
             parse_cli(["callyard", "send", "@a", "- fixed the bug"]).expect("send leading hyphen");
         match send_plain.command {
-            Some(Command::Send { msg_type, args }) => {
+            Some(Command::Send { msg_type, args, .. }) => {
                 assert_eq!(msg_type, 1);
                 assert_eq!(args, vec!["@a", "- fixed the bug"]);
             }
@@ -3497,7 +4381,7 @@ mod tests {
         let send_typed = parse_cli(["callyard", "send", "@a", "--type", "2", "- check auth"])
             .expect("send recipient before --type with leading hyphen");
         match send_typed.command {
-            Some(Command::Send { msg_type, args }) => {
+            Some(Command::Send { msg_type, args, .. }) => {
                 assert_eq!(msg_type, 2);
                 assert_eq!(args, vec!["@a", "- check auth"]);
             }
@@ -3508,9 +4392,48 @@ mod tests {
         let send_escaped = parse_cli(["callyard", "send", "@a", "--", "--type", "4"])
             .expect("send escaped --type");
         match send_escaped.command {
-            Some(Command::Send { msg_type, args }) => {
+            Some(Command::Send { msg_type, args, .. }) => {
                 assert_eq!(msg_type, 1);
                 assert_eq!(args, vec!["@a", "--type", "4"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // `--preview` and `--expected-digest` must not be swallowed into freeform body args!
+        let send_prev =
+            parse_cli(["callyard", "send", "--preview", "@backend"]).expect("send --preview");
+        match send_prev.command {
+            Some(Command::Send {
+                preview,
+                expected_digest,
+                args,
+                ..
+            }) => {
+                assert!(preview);
+                assert!(expected_digest.is_none());
+                assert_eq!(args, vec!["@backend"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let send_dig = parse_cli([
+            "callyard",
+            "send",
+            "--expected-digest",
+            "abc123",
+            "@backend",
+            "- check",
+        ])
+        .expect("send --expected-digest");
+        match send_dig.command {
+            Some(Command::Send {
+                preview,
+                expected_digest,
+                args,
+                ..
+            }) => {
+                assert!(!preview);
+                assert_eq!(expected_digest.as_deref(), Some("abc123"));
+                assert_eq!(args, vec!["@backend", "- check"]);
             }
             other => panic!("unexpected command: {other:?}"),
         }

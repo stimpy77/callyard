@@ -250,6 +250,7 @@ impl TerminalHost for TmuxHost {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn focus(&self, surface: &HostSurfaceLocation) -> Result<FocusOutcome, HostError> {
         let live = match self.validate(surface)? {
             SurfaceValidity::Live(loc) => loc,
@@ -262,14 +263,7 @@ impl TerminalHost for TmuxHost {
         };
 
         let bin = self.resolve_bin();
-        if let Some(ref ws) = live.workspace_id {
-            let mut sw_args = Self::base_args(live.socket_path.as_deref());
-            sw_args.extend(["switch-client".to_string(), "-t".to_string(), ws.clone()]);
-            // Best-effort: fails harmlessly when no interactive client is currently attached.
-            let _ = self
-                .runner
-                .run(&bin, &sw_args, &[], DEFAULT_HOST_CMD_TIMEOUT);
-        }
+        // Always select target window and pane inside the tmux server first.
         if let Some(ref win) = live.tab_id {
             let mut w_args = Self::base_args(live.socket_path.as_deref());
             w_args.extend(["select-window".to_string(), "-t".to_string(), win.clone()]);
@@ -298,7 +292,102 @@ impl TerminalHost for TmuxHost {
                 resume_cmd: live.resume_cmd,
             });
         }
-        Ok(FocusOutcome::Focused)
+
+        // Inspect attached interactive clients cleanly (`I10`): never discard `switch-client`
+        // failure or falsely claim `Focused` when 0 clients are attached!
+        let mut lc_args = Self::base_args(live.socket_path.as_deref());
+        lc_args.extend([
+            "list-clients".to_string(),
+            "-F".to_string(),
+            "#{client_name}\t#{client_activity}".to_string(),
+        ]);
+        let clients: Vec<(String, i64)> =
+            match self
+                .runner
+                .run(&bin, &lc_args, &[], DEFAULT_HOST_CMD_TIMEOUT)
+            {
+                Ok(o) if o.exit_code == 0 => o
+                    .stdout
+                    .lines()
+                    .filter_map(|line| {
+                        let mut parts = line.split('\t');
+                        let name = parts.next()?.trim();
+                        if name.is_empty() {
+                            return None;
+                        }
+                        let activity = parts
+                            .next()
+                            .and_then(|s| s.trim().parse::<i64>().ok())
+                            .unwrap_or(0);
+                        Some((name.to_string(), activity))
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+
+        if clients.is_empty() {
+            return Ok(FocusOutcome::SelectedWindowNotRaised {
+                detail: format!(
+                    "selected tmux pane `{}` in detached server (no interactive tmux client attached)",
+                    live.surface_id
+                ),
+            });
+        }
+
+        if let Some(ref ws) = live.workspace_id {
+            // Switch the single attached client, or the most recently active client when multiple exist.
+            let target_client = clients
+                .iter()
+                .max_by_key(|(_, act)| *act)
+                .map(|(name, _)| name.as_str());
+            let mut sw_args = Self::base_args(live.socket_path.as_deref());
+            sw_args.push("switch-client".to_string());
+            if let Some(cname) = target_client {
+                sw_args.push("-c".to_string());
+                sw_args.push(cname.to_string());
+            }
+            sw_args.push("-t".to_string());
+            sw_args.push(ws.clone());
+            match self
+                .runner
+                .run(&bin, &sw_args, &[], DEFAULT_HOST_CMD_TIMEOUT)
+            {
+                Ok(sw_out) if sw_out.exit_code == 0 => {
+                    if clients.len() > 1 {
+                        return Ok(FocusOutcome::SelectedWindowNotRaised {
+                            detail: format!(
+                                "switched most recent tmux client to `{ws}` ({} clients attached); terminal window may still need manual raise",
+                                clients.len()
+                            ),
+                        });
+                    }
+                }
+                Ok(sw_out) => {
+                    return Ok(FocusOutcome::SelectedWindowNotRaised {
+                        detail: format!(
+                            "selected tmux pane `{}`, but switch-client failed: {}",
+                            live.surface_id,
+                            sw_out.stderr.trim()
+                        ),
+                    });
+                }
+                Err(err) => {
+                    return Ok(FocusOutcome::SelectedWindowNotRaised {
+                        detail: format!(
+                            "selected tmux pane `{}`, but switch-client errored: {err}",
+                            live.surface_id
+                        ),
+                    });
+                }
+            }
+        }
+
+        Ok(FocusOutcome::SelectedWindowNotRaised {
+            detail: format!(
+                "switched tmux client to pane `{}` (tmux cannot raise the enclosing OS terminal window)",
+                live.surface_id
+            ),
+        })
     }
 
     fn notify_normal(

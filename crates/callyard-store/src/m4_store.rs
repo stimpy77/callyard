@@ -6,9 +6,10 @@
 //!   mute, urgent allowlist, quiet hours, alert config, and stale-surface-safe click-to-focus (`M4-02`)
 
 use callyard_protocol::{
-    AlertRecordView, BrbRunView, DeliveryStatus, EventLogEntry, GuardrailMode, HoldFlags,
-    MemberSummary, OwedObligationState, OwedObligationView, format_safe_resume_cmd,
-    sanitize_inline_text, sha256_hex, truncate_body_preview,
+    AlertRecordView, BrbRunView, ConfirmationSummaryView, DeliveryStatus, EventLogEntry,
+    GroupSummary, GuardrailMode, HoldFlags, MemberSummary, OperatorMailboxEntryView,
+    OwedObligationState, OwedObligationView, format_safe_resume_cmd, sanitize_inline_text,
+    sha256_hex, truncate_body_preview,
 };
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
@@ -168,7 +169,8 @@ pub struct AlertPlanOutcome {
     pub target_resume_cmd: Option<String>,
 }
 
-/// Consistent read-only transactional snapshot for `callyard watch` (`M4`, `Add-M3`, `Add-L1`).
+/// Consistent read-only transactional snapshot for `callyard watch` & Companion (`M4`/`M4.5a`).
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct WatchSnapshotData {
     pub machine_id: String,
@@ -186,6 +188,17 @@ pub struct WatchSnapshotData {
     pub recent_alerts: Vec<AlertRecordView>,
     pub recent_events: Vec<EventLogEntry>,
     pub latest_seq: i64,
+    pub groups: Vec<GroupSummary>,
+    pub total_groups: usize,
+    pub groups_truncated: bool,
+    pub pending_confirmations: Vec<ConfirmationSummaryView>,
+    pub total_pending_confirmations: usize,
+    pub pending_confirmations_truncated: bool,
+    pub operator_mailbox: Vec<OperatorMailboxEntryView>,
+    pub operator_mailbox_truncated: bool,
+    pub unread_operator_replies: usize,
+    pub attention_total_count: usize,
+    pub companion_trusted: bool,
 }
 
 fn parse_obligation_state(raw: &str) -> OwedObligationState {
@@ -1790,6 +1803,7 @@ impl Store {
                  WHERE sender_conv_id = ?1
                    AND urgency = ?2
                    AND suppressed_reason IS NULL
+                   AND dismissed_at IS NULL
                    AND route_taken NOT IN ('delivery_failed', 'notifier_unavailable')
                    AND created_at > ?3
                  ORDER BY created_at DESC LIMIT 1",
@@ -1804,6 +1818,7 @@ impl Store {
                    AND sender_name = ?1
                    AND urgency = ?2
                    AND suppressed_reason IS NULL
+                   AND dismissed_at IS NULL
                    AND route_taken NOT IN ('delivery_failed', 'notifier_unavailable')
                    AND created_at > ?3
                  ORDER BY created_at DESC LIMIT 1",
@@ -2234,9 +2249,12 @@ impl Store {
         let mut stmt = tx.prepare(
             "SELECT alert_id, sender_name, urgency, message, route_taken,
                     suppressed_reason, coalesced_count, target_host_kind,
-                    target_resume_cmd, created_at
+                    target_resume_cmd, dismissed_at, created_at
              FROM alerts
-             ORDER BY created_at DESC
+             ORDER BY (CASE WHEN dismissed_at IS NULL
+                             AND suppressed_reason IS NULL
+                             AND route_taken NOT LIKE 'suppressed%' THEN 0 ELSE 1 END) ASC,
+                      created_at DESC
              LIMIT ?1",
         )?;
         let rows = stmt
@@ -2251,7 +2269,8 @@ impl Store {
                     coalesced_count: r.get(6)?,
                     target_host_kind: r.get(7)?,
                     target_resume_cmd: r.get(8)?,
-                    created_at: r.get(9)?,
+                    dismissed_at: r.get(9)?,
+                    created_at: r.get(10)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2264,6 +2283,7 @@ impl Store {
     /// `Deferred` transaction (`M4`) so `members`, `open_owed`, `recent_alerts`, `active_brb`,
     /// `persisted_guardrails_mode`, `paused_reason` (`Add-L1`), and `latest_seq` represent a
     /// single consistent point-in-time snapshot bounded comfortably under the 1 MiB wire cap (`Add-M3`).
+    #[allow(clippy::too_many_lines)]
     pub fn read_watch_snapshot_data(
         &self,
         event_limit: usize,
@@ -2309,6 +2329,10 @@ impl Store {
         let alert_config = Self::get_alert_config_tx(&tx, now)?;
         let all_members = Self::list_members_tx(&tx)?;
         let total_members = all_members.len();
+        let waiting_approval_count = all_members
+            .iter()
+            .filter(|m| m.attachment_state == "waiting_approval")
+            .count();
         let mut members = Vec::with_capacity(all_members.len().min(256));
         let mut m_bytes = 2usize;
         let mut members_truncated = false;
@@ -2330,13 +2354,113 @@ impl Store {
             MAX_WATCH_OWED_BYTES,
             true,
         )?;
-        let recent_alerts = Self::list_recent_alerts_tx(&tx, alert_limit.clamp(1, 50))?;
+        let mut recent_alerts = Self::list_recent_alerts_tx(&tx, alert_limit.clamp(1, 50))?;
         let active_brb = Self::get_active_brb_view_readonly_tx(&tx)?;
+
+        // V5 Companion fields (`ADR-0012` §7, `I8`, `I9`): groups, pending confirmations,
+        // durable operator mailbox, authoritative `attention_total_count`, and Companion trust.
+        let all_groups = Self::list_groups_readonly_tx(&tx)?;
+        let total_groups = all_groups.len();
+        let mut groups = Vec::with_capacity(all_groups.len());
+        let mut g_bytes = 2usize;
+        let mut groups_truncated = false;
+        for g in all_groups {
+            let b = serde_json::to_vec(&g).map_or(128, |v| v.len());
+            if !groups.is_empty()
+                && g_bytes.saturating_add(b + 1) > crate::m45a_store::MAX_WATCH_GROUPS_BYTES
+            {
+                groups_truncated = true;
+                break;
+            }
+            g_bytes = g_bytes.saturating_add(b + 1);
+            groups.push(g);
+        }
+
+        let (pending_confirmations, total_pending_confirmations, pending_confirmations_truncated) =
+            Self::list_pending_confirmations_readonly_tx(
+                &tx,
+                now,
+                crate::m45a_store::MAX_WATCH_CONFIRMATIONS_BYTES,
+            )?;
+        let (mut operator_mailbox, unread_operator_replies, mut operator_mailbox_truncated) =
+            Self::list_operator_mailbox_readonly_tx(
+                &tx,
+                crate::m45a_store::MAX_WATCH_MAILBOX_BYTES,
+            )?;
+        let (trust_raw, _) = Self::get_companion_trust_raw_tx(&tx)?;
+        let companion_trusted = trust_raw.is_some();
+
+        let active_undismissed_alerts = usize::try_from(tx.query_row(
+            "SELECT COUNT(*) FROM alerts
+             WHERE dismissed_at IS NULL
+               AND suppressed_reason IS NULL
+               AND route_taken NOT LIKE 'suppressed%'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?)
+        .unwrap_or(0);
+        let brb_needs_operator = usize::from(active_brb.as_ref().is_some_and(|b| {
+            matches!(
+                b.status,
+                callyard_protocol::BrbRunStatus::AwaitingOperator
+                    | callyard_protocol::BrbRunStatus::Active
+            ) && b.members.iter().any(|m| {
+                matches!(
+                    m.decision,
+                    callyard_protocol::BrbDecision::WaitPls
+                        | callyard_protocol::BrbDecision::DepartedMidRun
+                )
+            })
+        }));
+
+        // Authoritative total across all actionable `Attention` buckets (`I8`/`I9`).
+        let attention_total_count = total_pending_confirmations
+            .saturating_add(active_undismissed_alerts)
+            .saturating_add(waiting_approval_count)
+            .saturating_add(unread_operator_replies)
+            .saturating_add(owed_page.total_count)
+            .saturating_add(brb_needs_operator);
 
         let cap = event_limit.clamp(1, 200);
         let (_, max_seq, _) = Self::poll_event_log_tx(&tx, i64::MAX, 1)?;
         let after_seq = max_seq.saturating_sub(i64::try_from(cap).unwrap_or(50));
-        let (recent_events, latest_seq, _) = Self::poll_event_log_tx(&tx, after_seq, cap)?;
+        let (mut recent_events, latest_seq, _) = Self::poll_event_log_tx(&tx, after_seq, cap)?;
+
+        // Enforce strict total serialized-frame budget (`<= 768 KiB`, safely below 1 MiB, `I8`)
+        // while keeping authoritative counts intact.
+        let mut total_est = m_bytes
+            .saturating_add(g_bytes)
+            .saturating_add(serde_json::to_vec(&owed_page.items).map_or(0, |v| v.len()))
+            .saturating_add(serde_json::to_vec(&pending_confirmations).map_or(0, |v| v.len()))
+            .saturating_add(serde_json::to_vec(&operator_mailbox).map_or(0, |v| v.len()))
+            .saturating_add(serde_json::to_vec(&recent_alerts).map_or(0, |v| v.len()))
+            .saturating_add(serde_json::to_vec(&recent_events).map_or(0, |v| v.len()));
+        while total_est > crate::m45a_store::MAX_WATCH_SNAPSHOT_TOTAL_BYTES
+            && recent_events.len() > 10
+        {
+            if let Some(removed) = recent_events.first() {
+                let sz = serde_json::to_vec(removed).map_or(128, |v| v.len());
+                recent_events.remove(0);
+                total_est = total_est.saturating_sub(sz);
+            }
+        }
+        while total_est > crate::m45a_store::MAX_WATCH_SNAPSHOT_TOTAL_BYTES
+            && recent_alerts.len() > 5
+        {
+            if let Some(removed) = recent_alerts.pop() {
+                let sz = serde_json::to_vec(&removed).map_or(128, |v| v.len());
+                total_est = total_est.saturating_sub(sz);
+            }
+        }
+        while total_est > crate::m45a_store::MAX_WATCH_SNAPSHOT_TOTAL_BYTES
+            && operator_mailbox.len() > 5
+        {
+            if let Some(removed) = operator_mailbox.pop() {
+                let sz = serde_json::to_vec(&removed).map_or(128, |v| v.len());
+                total_est = total_est.saturating_sub(sz);
+                operator_mailbox_truncated = true;
+            }
+        }
 
         tx.commit()?;
         Ok(WatchSnapshotData {
@@ -2355,6 +2479,17 @@ impl Store {
             recent_alerts,
             recent_events,
             latest_seq,
+            groups,
+            total_groups,
+            groups_truncated,
+            pending_confirmations,
+            total_pending_confirmations,
+            pending_confirmations_truncated,
+            operator_mailbox,
+            operator_mailbox_truncated,
+            unread_operator_replies,
+            attention_total_count,
+            companion_trusted,
         })
     }
 }

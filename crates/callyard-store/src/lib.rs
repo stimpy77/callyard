@@ -3,6 +3,7 @@
 
 pub mod brb_store;
 pub mod error;
+pub mod m45a_store;
 pub mod m4_store;
 pub mod migrations;
 pub mod store;
@@ -18,6 +19,12 @@ pub use m4_store::{
     AttachmentStateUpdate, DEFAULT_OWED_REMINDER_SECS, DndOutcome, FiredOwedReminder,
     GLOBAL_URGENT_RATE_CAP_PER_MIN, MAX_OWED_RESPONSE_BYTES, OwedListPage, OwedQueryScope,
     PendingAlertDispatch, PlanAlertParams, WatchSnapshotData,
+};
+pub use m45a_store::{
+    MAX_GROUP_NESTING_DEPTH, MAX_OPERATOR_MAILBOX_UNREAD, MAX_WATCH_CONFIRMATIONS_BYTES,
+    MAX_WATCH_GROUPS_BYTES, MAX_WATCH_MAILBOX_BYTES, MAX_WATCH_SNAPSHOT_TOTAL_BYTES,
+    ResolvedRecipientsResult, SenderPrincipal, check_rate_limits_for_principal_tx,
+    compute_recipient_digest, resolve_recipients_with_groups_tx,
 };
 pub use migrations::{DEFAULT_RETENTION_DAYS, DurabilityReport, SCHEMA_VERSION, StoreConfig};
 pub use store::{

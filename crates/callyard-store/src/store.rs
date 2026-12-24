@@ -1773,6 +1773,8 @@ impl Store {
         if old_name == new_name {
             return Ok((old_name, rec));
         }
+        callyard_protocol::validate_member_name(new_name)
+            .map_err(|e| StoreError::InvalidState(e.to_string()))?;
         let clash: bool = tx.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM memberships
@@ -1782,7 +1784,7 @@ impl Store {
             params![new_name, conversation_id, rec.epoch],
             |r| r.get(0),
         )?;
-        if clash {
+        if clash || crate::m45a_store::group_name_exists_tx(tx, new_name)? {
             return Err(StoreError::NameConflict {
                 name: new_name.to_string(),
             });
@@ -2128,6 +2130,24 @@ impl Store {
                 "DELETE FROM subscriptions WHERE conversation_id = ?1 AND membership_epoch = ?2",
                 params![cid, epoch],
             )?;
+            let affected_gid: Option<String> = tx
+                .query_row(
+                    "SELECT group_id FROM group_members
+                     WHERE conversation_id = ?1 AND membership_epoch = ?2 LIMIT 1",
+                    params![cid, epoch],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            tx.execute(
+                "DELETE FROM group_members WHERE conversation_id = ?1 AND membership_epoch = ?2",
+                params![cid, epoch],
+            )?;
+            if let Some(gid) = affected_gid {
+                tx.execute(
+                    "UPDATE groups SET revision = revision + 1, updated_at = ?1 WHERE group_id = ?2",
+                    params![now, gid],
+                )?;
+            }
             // Close open obligations for 30-day-gone recipients so old bodies aren't pinned forever (`Low #2`).
             tx.execute(
                 "UPDATE request_obligations
@@ -2234,12 +2254,16 @@ impl Store {
                     m.joined_at,
                     COALESCE(a.updated_at, c.updated_at, m.joined_at),
                     m.dnd_until,
-                    m.urgent_allowed
+                    m.urgent_allowed,
+                    m.display_order,
+                    (SELECT gm.group_id FROM group_members gm
+                     WHERE gm.conversation_id = m.conversation_id AND gm.membership_epoch = m.epoch
+                     LIMIT 1)
              FROM memberships m
              JOIN conversations c ON c.conversation_id = m.conversation_id
              LEFT JOIN attachments a ON a.conversation_id = m.conversation_id AND a.active = 1
              WHERE m.status IN ('active', 'offline')
-             ORDER BY m.name ASC",
+             ORDER BY m.display_order ASC, m.name ASC",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -2270,6 +2294,8 @@ impl Store {
                     last_seen_at: r.get(16)?,
                     dnd_until: r.get(17)?,
                     urgent_allowed: r.get::<_, i64>(18)? != 0,
+                    display_order: r.get(19)?,
+                    group_id: r.get(20)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2543,11 +2569,22 @@ impl Store {
     }
 
     /// Creates a message, registers a unique short ID, enqueues frozen recipient deliveries,
-    /// and creates `request_obligations` rows for Type-2 requests (all inside `tx`).
-    #[allow(clippy::too_many_lines)]
+    /// creates `request_obligations` rows for Type-2 requests, and appends in-transaction
+    /// `message_sent` / `obligation_owed` events (`ADR-0012` §7, `B8`).
     pub fn create_message_tx(
         tx: &Transaction<'_>,
         p: &CreateMessageParams,
+    ) -> Result<CreatedMessage, StoreError> {
+        Self::create_message_with_meta_tx(tx, p, None, &[])
+    }
+
+    /// Creates a message with optional target/group telemetry metadata (`M4.5a`, `B5`/`B8`).
+    #[allow(clippy::too_many_lines)]
+    pub fn create_message_with_meta_tx(
+        tx: &Transaction<'_>,
+        p: &CreateMessageParams,
+        target_expr: Option<&str>,
+        group_names: &[String],
     ) -> Result<CreatedMessage, StoreError> {
         if p.recipients.is_empty() {
             return Err(StoreError::InvalidState(
@@ -2687,10 +2724,66 @@ impl Store {
                      VALUES (?1, ?2, ?3, 'open', ?4, ?5, ?5)",
                     params![msg_id, recip_conv_id, recip_epoch, reminder_key, p.now],
                 )?;
+                Self::append_event_log_tx(
+                    tx,
+                    "obligation_owed",
+                    &serde_json::json!({
+                        "msg_id": msg_id,
+                        "short_id": short_id,
+                        "sender_conv_id": p.sender_conv_id,
+                        "sender_epoch": p.sender_epoch,
+                        "sender_name": p.sender_name,
+                        "recipient_conv_id": recip_conv_id,
+                        "recipient_epoch": recip_epoch,
+                        "recipient_name": recip_name,
+                    }),
+                    p.now,
+                )?;
             }
 
             delivery_ids.push(delivery_id);
             recipient_names.push(recip_name.clone());
+        }
+
+        // Emit `message_sent` atomically inside the originating message transaction so delivery
+        // workers can NEVER emit `delivery_attempting` ahead of `message_sent` (`B5`/`B8`).
+        if p.msg_type != MessageType::Reply && p.msg_type != MessageType::Event {
+            let recipient_conv_ids: Vec<&str> =
+                p.recipients.iter().map(|(c, _, _)| c.as_str()).collect();
+            let recipient_epochs: Vec<i64> = p.recipients.iter().map(|(_, e, _)| *e).collect();
+            let body_preview: String = sanitize_inline_text(&p.body)
+                .chars()
+                .map(|c| {
+                    if c == '\n' || c == '\r' || c == '\t' {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .take(256)
+                .collect();
+            Self::append_event_log_tx(
+                tx,
+                "message_sent",
+                &serde_json::json!({
+                    "msg_id": msg_id,
+                    "short_id": short_id,
+                    "sender": p.sender_name,
+                    "sender_conv_id": p.sender_conv_id,
+                    "sender_epoch": p.sender_epoch,
+                    "msg_type": p.msg_type.as_u8(),
+                    "recipients": recipient_names,
+                    "recipient_conv_ids": recipient_conv_ids,
+                    "recipient_epochs": recipient_epochs,
+                    "delivery_count": delivery_ids.len(),
+                    "is_broadcast": p.is_broadcast,
+                    "target_expr": target_expr,
+                    "group_names": group_names,
+                    "body_len": p.body.len(),
+                    "body_preview": body_preview,
+                }),
+                p.now,
+            )?;
         }
 
         Ok(CreatedMessage {
@@ -2780,6 +2873,11 @@ impl Store {
         }
 
         let mut reply_recipients: Vec<(String, i64, String)> = Vec::new();
+        let parent_is_operator_origin =
+            parent_type_raw != MessageType::Event.as_u8() && parent_sender_conv.is_none();
+        let mut extra_expanded_group = false;
+        let mut extra_saw_all = false;
+
         if parent_type_raw == MessageType::Event.as_u8() {
             // Reply to a registry `join` event routes strictly to the exact newcomer
             // `(subject_conv_id, subject_epoch)` recorded in `registry_events` (`SPEC.md` L44).
@@ -2815,6 +2913,10 @@ impl Store {
                 ));
             }
             reply_recipients.push((scid, sepoch, current_name));
+        } else if parent_is_operator_origin {
+            // Member replying to an operator-origin message routes cleanly to `operator_mailbox`
+            // (never misrouting a group reply to sibling peers unless `extra_recipients` were
+            // explicitly named and validated — `ADR-0012` §6, `B5`)!
         } else if let (Some(scid), Some(sepoch)) = (parent_sender_conv, parent_sender_epoch)
             && !(scid == caller_conv_id && sepoch == caller_epoch)
         {
@@ -2852,33 +2954,51 @@ impl Store {
             }
         }
 
-        // Optional additional `@recipients` named explicitly on `callyard reply` (`SPEC.md` L35).
+        // Optional additional `@recipients` (including `@group`) named explicitly on `callyard reply`.
         if !extra_recipients.is_empty() {
-            let extras =
-                Self::resolve_recipients_tx(tx, caller_conv_id, caller_epoch, extra_recipients)?;
-            for row in extras {
-                if !reply_recipients
-                    .iter()
-                    .any(|r| r.0 == row.0 && r.1 == row.1)
-                {
-                    reply_recipients.push(row);
+            let sender_p = crate::m45a_store::SenderPrincipal::Member {
+                conversation_id: caller_conv_id.to_string(),
+                epoch: caller_epoch,
+                name: caller_name.to_string(),
+            };
+            let resolved_extras = crate::m45a_store::resolve_recipients_with_groups_tx(
+                tx,
+                &sender_p,
+                extra_recipients,
+                false,
+            )?;
+            extra_expanded_group = !resolved_extras.matched_group_names.is_empty();
+            extra_saw_all = extra_recipients
+                .iter()
+                .any(|t| matches!(t, callyard_protocol::RecipientTarget::All));
+            for (cid, ep, nm, _) in resolved_extras.recipients {
+                if !reply_recipients.iter().any(|r| r.0 == cid && r.1 == ep) {
+                    reply_recipients.push((cid, ep, nm));
                 }
             }
         }
 
-        if reply_recipients.is_empty() {
+        if reply_recipients.is_empty() && !parent_is_operator_origin {
             return Err(StoreError::NotFound(
                 "no live recipients available for reply".to_string(),
             ));
         }
 
-        let is_broadcast = extra_recipients
-            .iter()
-            .any(|t| matches!(t, callyard_protocol::RecipientTarget::All));
-        Self::check_rate_limits_tx(
+        let sender_p = crate::m45a_store::SenderPrincipal::Member {
+            conversation_id: caller_conv_id.to_string(),
+            epoch: caller_epoch,
+            name: caller_name.to_string(),
+        };
+        let is_broadcast = crate::m45a_store::is_final_set_broadcast_tx(
             tx,
-            caller_conv_id,
-            caller_epoch,
+            &sender_p,
+            &reply_recipients,
+            extra_saw_all,
+            extra_expanded_group,
+        )?;
+        crate::m45a_store::check_rate_limits_for_principal_tx(
+            tx,
+            &sender_p,
             &reply_recipients,
             is_broadcast,
             parent_depth + 1,
@@ -2886,23 +3006,92 @@ impl Store {
             now,
         )?;
 
-        let created = Self::create_message_tx(
-            tx,
-            &CreateMessageParams {
-                sender_conv_id: Some(caller_conv_id.to_string()),
-                sender_epoch: Some(caller_epoch),
-                sender_name: caller_name.to_string(),
-                msg_type: MessageType::Reply,
-                reply_to_msg_id: Some(parent_msg_id.clone()),
-                causal_depth: parent_depth + 1,
-                body: body.to_string(),
-                recipients: reply_recipients,
-                is_broadcast,
-                brb_run_id: None,
-                ttl_secs: is_broadcast.then_some(DEFAULT_BROADCAST_TTL_SECS),
+        let created = if reply_recipients.is_empty() {
+            // Pure operator-mailbox reply (zero peer deliveries, durable message + short_id +
+            // `operator_mailbox` row — `B5`, `ADR-0012` §6).
+            let machine_id: String =
+                tx.query_row("SELECT value FROM meta WHERE key = 'machine_id'", [], |r| {
+                    r.get(0)
+                })?;
+            let retention_days: i64 = tx
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'retention_days'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(i64::from(DEFAULT_RETENTION_DAYS));
+            let msg_id = Uuid::now_v7().to_string();
+            let short_id = allocate_short_id_tx(tx, "message", &msg_id, now)?;
+            let body_sha256 = sha256_hex(body.as_bytes());
+            let expires_at = now.saturating_add(retention_days.saturating_mul(86_400).max(1));
+            let recipient_names_json = serde_json::to_string(&["callyard operator"])?;
+            tx.execute(
+                "INSERT INTO messages
+                    (msg_id, short_id, origin_machine_id, sender_conv_id, sender_epoch, sender_name,
+                     msg_type, reply_to_msg_id, causal_depth, body, body_sha256, created_at, expires_at,
+                     brb_run_id, recipient_names_json, is_broadcast)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14, 0)",
+                params![
+                    msg_id,
+                    short_id,
+                    machine_id,
+                    caller_conv_id,
+                    caller_epoch,
+                    caller_name,
+                    i64::from(MessageType::Reply.as_u8()),
+                    parent_msg_id,
+                    parent_depth + 1,
+                    body,
+                    body_sha256,
+                    now,
+                    expires_at,
+                    recipient_names_json
+                ],
+            )?;
+            CreatedMessage {
+                msg_id,
+                short_id,
+                delivery_ids: Vec::new(),
+                recipient_names: vec!["callyard operator".to_string()],
+            }
+        } else {
+            let mut cm = Self::create_message_tx(
+                tx,
+                &CreateMessageParams {
+                    sender_conv_id: Some(caller_conv_id.to_string()),
+                    sender_epoch: Some(caller_epoch),
+                    sender_name: caller_name.to_string(),
+                    msg_type: MessageType::Reply,
+                    reply_to_msg_id: Some(parent_msg_id.clone()),
+                    causal_depth: parent_depth + 1,
+                    body: body.to_string(),
+                    recipients: reply_recipients.clone(),
+                    is_broadcast,
+                    brb_run_id: None,
+                    ttl_secs: is_broadcast.then_some(DEFAULT_BROADCAST_TTL_SECS),
+                    now,
+                },
+            )?;
+            if parent_is_operator_origin {
+                cm.recipient_names
+                    .insert(0, "callyard operator".to_string());
+            }
+            cm
+        };
+
+        if parent_is_operator_origin {
+            Self::insert_operator_mailbox_tx(
+                tx,
+                &created.msg_id,
+                Some(&parent_msg_id),
+                Some(caller_conv_id),
+                Some(caller_epoch),
+                caller_name,
                 now,
-            },
-        )?;
+            )?;
+        }
 
         // Transition parent delivery -> Replied (covering Stored->Replied inbox handoff,
         // Attempting->Replied race, Accepted->Replied, and Unknown->Replied while preserving
@@ -2942,6 +3131,59 @@ impl Store {
             false
         };
 
+        let recipient_conv_ids: Vec<&str> = reply_recipients
+            .iter()
+            .map(|(c, _, _)| c.as_str())
+            .collect();
+        let body_preview: String = sanitize_inline_text(body)
+            .chars()
+            .map(|c| {
+                if c == '\n' || c == '\r' || c == '\t' {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .take(256)
+            .collect();
+        Self::append_event_log_tx(
+            tx,
+            "message_replied",
+            &serde_json::json!({
+                "msg_id": created.msg_id,
+                "short_id": created.short_id,
+                "reply_to_msg_id": parent_msg_id,
+                "reply_to_short_id": parent_short_id,
+                "sender": caller_name,
+                "sender_conv_id": caller_conv_id,
+                "sender_epoch": caller_epoch,
+                "recipients": created.recipient_names,
+                "recipient_conv_ids": recipient_conv_ids,
+                "closed_obligation": closed_obligation,
+                "to_operator_mailbox": parent_is_operator_origin,
+                "body_len": body.len(),
+                "body_preview": body_preview,
+            }),
+            now,
+        )?;
+        if parent_is_operator_origin {
+            Self::append_event_log_tx(
+                tx,
+                "operator_reply_received",
+                &serde_json::json!({
+                    "msg_id": created.msg_id,
+                    "short_id": created.short_id,
+                    "parent_msg_id": parent_msg_id,
+                    "parent_short_id": parent_short_id,
+                    "sender": caller_name,
+                    "sender_conv_id": caller_conv_id,
+                    "sender_epoch": caller_epoch,
+                    "closed_obligation": closed_obligation,
+                }),
+                now,
+            )?;
+        }
+
         Ok(RecordedReply {
             msg_id: created.msg_id,
             short_id: created.short_id,
@@ -2949,6 +3191,223 @@ impl Store {
             delivery_ids: created.delivery_ids,
             recipient_names: created.recipient_names,
             closed_obligation,
+        })
+    }
+
+    /// Creates an operator-origin Type-3 reply to an existing message (`ADR-0012` §6, `B5`/`B6`).
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub fn record_operator_reply_tx(
+        tx: &Transaction<'_>,
+        target_short_id: &str,
+        body: &str,
+        extra_recipients: &[callyard_protocol::RecipientTarget],
+        limits: RateLimitPolicy,
+        now: i64,
+    ) -> Result<RecordedReply, StoreError> {
+        let (parent_msg_id, parent_short_id, parent_sender_conv, parent_sender_epoch, parent_sender_name, parent_type_raw, parent_depth): (
+            String,
+            String,
+            Option<String>,
+            Option<i64>,
+            String,
+            u8,
+            i64,
+        ) = tx
+            .query_row(
+                "SELECT msg_id, short_id, sender_conv_id, sender_epoch, sender_name, msg_type, causal_depth
+                 FROM messages WHERE short_id = ?1",
+                [target_short_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        u8::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| {
+                if is_tombstoned_short_id_tx(tx, target_short_id).unwrap_or(false) {
+                    StoreError::TombstonedId {
+                        short_id: target_short_id.to_string(),
+                    }
+                } else {
+                    StoreError::NotFound(format!("message `{target_short_id}` not found"))
+                }
+            })?;
+
+        if is_tombstoned_short_id_tx(tx, target_short_id)? {
+            return Err(StoreError::TombstonedId {
+                short_id: target_short_id.to_string(),
+            });
+        }
+
+        let mut reply_recipients: Vec<(String, i64, String)> = Vec::new();
+        if parent_type_raw == MessageType::Event.as_u8() {
+            let subj: Option<(String, i64, String)> = tx
+                .query_row(
+                    "SELECT subject_conv_id, subject_epoch, subject_name
+                     FROM registry_events WHERE envelope_msg_id = ?1",
+                    [&parent_msg_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((scid, sepoch, _)) = subj
+                && let Some(live_name) = tx
+                    .query_row(
+                        "SELECT name FROM memberships
+                         WHERE conversation_id = ?1 AND epoch = ?2 AND status IN ('active', 'offline')",
+                        params![scid, sepoch],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+            {
+                reply_recipients.push((scid, sepoch, live_name));
+            }
+        } else if let (Some(scid), Some(sepoch)) = (parent_sender_conv, parent_sender_epoch) {
+            let live_name: Option<String> = tx
+                .query_row(
+                    "SELECT name FROM memberships
+                     WHERE conversation_id = ?1 AND epoch = ?2 AND status IN ('active', 'offline')",
+                    params![scid, sepoch],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(name) = live_name {
+                reply_recipients.push((scid, sepoch, name));
+            } else {
+                return Err(StoreError::NotFound(format!(
+                    "original sender `@{parent_sender_name}` is no longer in the yard"
+                )));
+            }
+        } else {
+            let mut stmt = tx.prepare(
+                "SELECT d.recipient_conv_id, d.recipient_epoch, m.name
+                 FROM deliveries d
+                 JOIN memberships m
+                   ON m.conversation_id = d.recipient_conv_id AND m.epoch = d.recipient_epoch
+                 WHERE d.msg_id = ?1 AND m.status IN ('active', 'offline')",
+            )?;
+            let rows = stmt
+                .query_map([&parent_msg_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<(String, i64, String)>, _>>()?;
+            reply_recipients.extend(rows);
+        }
+
+        let mut extra_expanded_group = false;
+        let mut extra_saw_all = false;
+        if !extra_recipients.is_empty() {
+            let resolved_extras = crate::m45a_store::resolve_recipients_with_groups_tx(
+                tx,
+                &crate::m45a_store::SenderPrincipal::Operator,
+                extra_recipients,
+                false,
+            )?;
+            extra_expanded_group = !resolved_extras.matched_group_names.is_empty();
+            extra_saw_all = extra_recipients
+                .iter()
+                .any(|t| matches!(t, callyard_protocol::RecipientTarget::All));
+            for (cid, ep, nm, _) in resolved_extras.recipients {
+                if !reply_recipients.iter().any(|r| r.0 == cid && r.1 == ep) {
+                    reply_recipients.push((cid, ep, nm));
+                }
+            }
+        }
+
+        if reply_recipients.is_empty() {
+            return Err(StoreError::NotFound(
+                "no live or offline recipients available for operator reply".to_string(),
+            ));
+        }
+
+        let is_broadcast = crate::m45a_store::is_final_set_broadcast_tx(
+            tx,
+            &crate::m45a_store::SenderPrincipal::Operator,
+            &reply_recipients,
+            extra_saw_all,
+            extra_expanded_group,
+        )?;
+        crate::m45a_store::check_rate_limits_for_principal_tx(
+            tx,
+            &crate::m45a_store::SenderPrincipal::Operator,
+            &reply_recipients,
+            is_broadcast,
+            parent_depth + 1,
+            limits,
+            now,
+        )?;
+
+        let created = Self::create_message_tx(
+            tx,
+            &CreateMessageParams {
+                sender_conv_id: None,
+                sender_epoch: None,
+                sender_name: "callyard operator".to_string(),
+                msg_type: MessageType::Reply,
+                reply_to_msg_id: Some(parent_msg_id.clone()),
+                causal_depth: parent_depth + 1,
+                body: body.to_string(),
+                recipients: reply_recipients.clone(),
+                is_broadcast,
+                brb_run_id: None,
+                ttl_secs: is_broadcast.then_some(DEFAULT_BROADCAST_TTL_SECS),
+                now,
+            },
+        )?;
+
+        let recipient_conv_ids: Vec<&str> = reply_recipients
+            .iter()
+            .map(|(c, _, _)| c.as_str())
+            .collect();
+        let body_preview: String = sanitize_inline_text(body)
+            .chars()
+            .map(|c| {
+                if c == '\n' || c == '\r' || c == '\t' {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .take(256)
+            .collect();
+        Self::append_event_log_tx(
+            tx,
+            "message_replied",
+            &serde_json::json!({
+                "msg_id": created.msg_id,
+                "short_id": created.short_id,
+                "reply_to_msg_id": parent_msg_id,
+                "reply_to_short_id": parent_short_id,
+                "sender": "callyard operator",
+                "sender_conv_id": serde_json::Value::Null,
+                "sender_epoch": serde_json::Value::Null,
+                "recipients": created.recipient_names,
+                "recipient_conv_ids": recipient_conv_ids,
+                "closed_obligation": false,
+                "to_operator_mailbox": false,
+                "body_len": body.len(),
+                "body_preview": body_preview,
+            }),
+            now,
+        )?;
+
+        // If replying to an `operator_mailbox` entry, mark it read automatically!
+        let _ = tx.execute(
+            "UPDATE operator_mailbox SET read_at = COALESCE(read_at, ?1) WHERE msg_id = ?2",
+            params![now, parent_msg_id],
+        );
+
+        Ok(RecordedReply {
+            msg_id: created.msg_id,
+            short_id: created.short_id,
+            reply_to_short_id: parent_short_id,
+            delivery_ids: created.delivery_ids,
+            recipient_names: created.recipient_names,
+            closed_obligation: false,
         })
     }
 
@@ -3438,6 +3897,18 @@ impl Store {
             params![now, new_daemon_gen],
         )?;
 
+        // Collect any `attempting` deliveries transitioning to `unknown` on crash recovery so
+        // we append their `delivery_unknown` events inside the exact recovery transaction (`B8`).
+        let recovered_unknown_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT delivery_id FROM deliveries
+                 WHERE status = 'attempting'
+                   AND (daemon_gen IS NULL OR daemon_gen < ?1)",
+            )?;
+            stmt.query_map([new_daemon_gen], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
         let marked_unknown = tx.execute(
             "UPDATE deliveries
              SET status = 'unknown',
@@ -3450,6 +3921,9 @@ impl Store {
                AND (daemon_gen IS NULL OR daemon_gen < ?2)",
             params![now, new_daemon_gen],
         )?;
+        for dlv_id in &recovered_unknown_ids {
+            append_delivery_event_tx(&tx, dlv_id, "delivery_unknown", "unknown", now)?;
+        }
 
         // Also mark any in-flight `'dispatching'` alerts as `'dispatch_uncertain'` on crash
         // recovery so external OS/host notifications are never auto-replayed (`Add-H2`).
@@ -3920,6 +4394,7 @@ impl Store {
             ));
         }
 
+        append_delivery_event_tx(&tx, delivery_id, "delivery_attempting", "attempting", now)?;
         tx.commit()?;
         Ok(true)
     }
@@ -4014,6 +4489,7 @@ impl Store {
             )));
         }
         let _ = crate::m4_store::start_owed_reminder_clock_tx(&tx, delivery_id, now)?;
+        append_delivery_event_tx(&tx, delivery_id, "delivery_accepted", "accepted", now)?;
         tx.commit()?;
         Ok(DeliveryStatus::Accepted)
     }
@@ -4235,6 +4711,7 @@ impl Store {
         crate::m4_store::suppress_owed_reminder_on_unknown_tx(&tx, delivery_id, now)?;
         let _ =
             crate::m4_store::disarm_owed_reminder_for_uncertain_delivery_tx(&tx, delivery_id, now)?;
+        append_delivery_event_tx(&tx, delivery_id, "delivery_unknown", "unknown", now)?;
         tx.commit()?;
         Ok(DeliveryStatus::Unknown)
     }
@@ -4370,6 +4847,9 @@ impl Store {
             && uncertain_attempt_id.is_none()
         {
             let _ = crate::m4_store::start_owed_reminder_clock_tx(&tx, delivery_id, now)?;
+        }
+        if next_status == DeliveryStatus::Accepted && cur_status != DeliveryStatus::Accepted {
+            append_delivery_event_tx(&tx, delivery_id, "delivery_accepted", "accepted", now)?;
         }
 
         tx.commit()?;
@@ -5219,6 +5699,11 @@ impl Store {
             [now_epoch_secs.saturating_sub(3600)],
         )?;
         let _ = tx.execute("DELETE FROM alerts WHERE created_at < ?1", [cutoff])?;
+        let _ = tx.execute(
+            "DELETE FROM operator_mailbox
+             WHERE received_at < ?1 AND (read_at IS NOT NULL OR dismissed_at IS NOT NULL)",
+            [cutoff],
+        )?;
         let _ = crate::m4_store::sync_closed_request_obligations_tx(&tx, now_epoch_secs)?;
         let event_log_deleted =
             tx.execute("DELETE FROM event_log WHERE created_at < ?1", [cutoff])?;
@@ -5356,6 +5841,8 @@ fn join_conversation_with_events_tx(
     // - Judge predecessor liveness strictly by ACTIVE ATTACHMENTS, NEVER by PID (`kill(pid, 0)`),
     //   because Claude `/clear` keeps the exact same OS PID while emitting `SessionEnd`!
     let mut reclaimed = false;
+    let mut reclaimed_group: Option<(String, i64)> = None;
+    let mut reclaimed_display_order: i64 = 0;
     let resolved_name: String;
 
     if reclaim {
@@ -5391,7 +5878,7 @@ fn join_conversation_with_events_tx(
             }
         };
 
-        let Some((holder_conv, _holder_epoch, holder_name, holder_desc)) = predecessor else {
+        let Some((holder_conv, holder_epoch, holder_name, holder_desc)) = predecessor else {
             return Err(StoreError::NotFound(
                 "no reclaimable predecessor membership found for `--reclaim`".to_string(),
             ));
@@ -5415,8 +5902,28 @@ fn join_conversation_with_events_tx(
             });
         }
 
+        // Capture predecessor group assignment & ungrouped display_order BEFORE leaving so
+        // `/clear --reclaim` preserves them atomically onto the successor `(conv_id, next_epoch)` (`B7`)!
+        let pred_group_membership: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT group_id, display_order FROM group_members
+                 WHERE conversation_id = ?1 AND membership_epoch = ?2",
+                params![holder_conv, holder_epoch],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let pred_display_order: i64 = tx
+            .query_row(
+                "SELECT display_order FROM memberships
+                 WHERE conversation_id = ?1 AND epoch = ?2",
+                params![holder_conv, holder_epoch],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+
         // Atomically end predecessor membership, drop its pending mail, close obligations,
-        // and delete its subscriptions (`SPEC.md` L27, `ADR-0010`)!
+        // and delete its subscriptions & group assignment (`SPEC.md` L27, `ADR-0010`, `B7`)!
         leave_conversation_tx(tx, &holder_conv, now)?;
         tx.execute(
             "UPDATE conversations SET cleared_from_conv_id = NULL, updated_at = ?1
@@ -5429,6 +5936,8 @@ fn join_conversation_with_events_tx(
             description = holder_desc;
         }
         reclaimed = true;
+        reclaimed_group = pred_group_membership;
+        reclaimed_display_order = pred_display_order;
     } else {
         let Some(n) = requested_name.filter(|s| !s.trim().is_empty()) else {
             return Err(StoreError::InvalidState(
@@ -5438,6 +5947,9 @@ fn join_conversation_with_events_tx(
         };
         resolved_name = n.to_string();
     }
+
+    callyard_protocol::validate_member_name(&resolved_name)
+        .map_err(|e| StoreError::InvalidState(e.to_string()))?;
 
     // If this conversation is already live under the exact same name, return idempotently (no duplicate join event!).
     if let Some(existing) = get_live_membership_conn(tx, conversation_id)? {
@@ -5472,7 +5984,7 @@ fn join_conversation_with_events_tx(
         )));
     }
 
-    // Check whether another conversation currently owns `resolved_name`.
+    // Check whether another conversation or group currently owns `resolved_name` (`ADR-0012` §7).
     let holder_exists: bool = tx.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM memberships
@@ -5481,7 +5993,7 @@ fn join_conversation_with_events_tx(
         [&resolved_name],
         |r| r.get(0),
     )?;
-    if holder_exists {
+    if holder_exists || crate::m45a_store::group_name_exists_tx(tx, &resolved_name)? {
         return Err(StoreError::NameConflict {
             name: resolved_name,
         });
@@ -5502,17 +6014,38 @@ fn join_conversation_with_events_tx(
 
     tx.execute(
         "INSERT INTO memberships
-            (conversation_id, epoch, name, description, status, joined_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (conversation_id, epoch, name, description, status, joined_at, display_order)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             conversation_id,
             next_epoch,
             resolved_name,
             description,
             initial_status,
-            now
+            now,
+            reclaimed_display_order
         ],
     )?;
+
+    if let Some((gid, gm_order)) = reclaimed_group {
+        let group_still_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM groups WHERE group_id = ?1)",
+            [&gid],
+            |r| r.get(0),
+        )?;
+        if group_still_exists {
+            tx.execute(
+                "INSERT OR REPLACE INTO group_members
+                    (group_id, conversation_id, membership_epoch, display_order)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![gid, conversation_id, next_epoch, gm_order],
+            )?;
+            tx.execute(
+                "UPDATE groups SET revision = revision + 1, updated_at = ?1 WHERE group_id = ?2",
+                params![now, gid],
+            )?;
+        }
+    }
 
     // Clear any stale pre-join `pending_restart_cause` / session-end markers on a fresh join so
     // a subsequent same-boot daemon upgrade can NEVER emit a stale reboot notice (`R8-#3`).
@@ -5789,12 +6322,31 @@ fn leave_conversation_tx(
         params![now, conversation_id, rec.epoch],
     )?;
 
-    // End all registry event subscriptions bound to the departed epoch (`SPEC.md` L45).
+    // End all registry event subscriptions & group assignments bound to the departed epoch (`B7`).
     tx.execute(
         "DELETE FROM subscriptions
          WHERE conversation_id = ?1 AND membership_epoch = ?2",
         params![conversation_id, rec.epoch],
     )?;
+    let departed_gid: Option<String> = tx
+        .query_row(
+            "SELECT group_id FROM group_members
+             WHERE conversation_id = ?1 AND membership_epoch = ?2 LIMIT 1",
+            params![conversation_id, rec.epoch],
+            |r| r.get(0),
+        )
+        .optional()?;
+    tx.execute(
+        "DELETE FROM group_members
+         WHERE conversation_id = ?1 AND membership_epoch = ?2",
+        params![conversation_id, rec.epoch],
+    )?;
+    if let Some(gid) = departed_gid {
+        tx.execute(
+            "UPDATE groups SET revision = revision + 1, updated_at = ?1 WHERE group_id = ?2",
+            params![now, gid],
+        )?;
+    }
 
     // Transition any open `brb` run entry for this departed member to `departed_mid_run` (`ADR-0004`).
     let _ = crate::brb_store::mark_brb_departed_on_leave_tx(tx, conversation_id, rec.epoch, now)?;
@@ -5970,7 +6522,74 @@ pub(crate) fn allocate_short_id_tx(
     ))
 }
 
-fn random_short_code(len: usize) -> String {
+#[allow(clippy::type_complexity)]
+fn append_delivery_event_tx(
+    tx: &Transaction<'_>,
+    delivery_id: &str,
+    event_kind: &str,
+    status: &str,
+    now: i64,
+) -> Result<(), StoreError> {
+    let row: Option<(
+        String,
+        String,
+        Option<String>,
+        Option<i64>,
+        String,
+        i64,
+        String,
+    )> = tx
+        .query_row(
+            "SELECT d.msg_id, m.short_id, m.sender_conv_id, m.sender_epoch,
+                    d.recipient_conv_id, d.recipient_epoch, m.sender_name
+             FROM deliveries d
+             JOIN messages m ON m.msg_id = d.msg_id
+             WHERE d.delivery_id = ?1",
+            [delivery_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((
+        msg_id,
+        short_id,
+        sender_conv_id,
+        sender_epoch,
+        recipient_conv_id,
+        recipient_epoch,
+        sender_name,
+    )) = row
+    {
+        Store::append_event_log_tx(
+            tx,
+            event_kind,
+            &serde_json::json!({
+                "delivery_id": delivery_id,
+                "msg_id": msg_id,
+                "short_id": short_id,
+                "sender_name": sender_name,
+                "sender_conv_id": sender_conv_id,
+                "sender_epoch": sender_epoch,
+                "recipient_conv_id": recipient_conv_id,
+                "recipient_epoch": recipient_epoch,
+                "status": status,
+            }),
+            now,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn random_short_code(len: usize) -> String {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let mut rng = rand::rng();
     (0..len)
@@ -6243,7 +6862,8 @@ mod tests {
         assert_eq!(report.tombstones_marked, 3);
         assert_eq!(report.idempotency_ops_deleted, 2);
         assert_eq!(report.confirmations_deleted, 1);
-        assert_eq!(report.event_log_deleted, 1);
+        // 1 manual `test_old` event + 7 in-tx message/obligation/delivery events emitted at t0..t0+6.
+        assert_eq!(report.event_log_deleted, 8);
 
         // Old FYI body is purged AND short_id_registry tombstone is preserved!
         let shown_fyi = store

@@ -1521,7 +1521,7 @@ assert_m3_mutation_fails "missing-bin-sha256" \
 assert_m3_mutation_fails "codex-brb-reply-false" \
   'import json; p="docs/evidence/M3/live-results.json"; d=json.load(open(p)); d[1]["observations"]["brb_codex_live_self_reply_accepted"]=False; json.dump(d,open(p,"w"))'
 
-echo "==> [8/8] M4 typed live-results.json & phase-provenance adversarial mutations"
+echo "==> [8/9] M4 typed live-results.json & phase-provenance adversarial mutations"
 M4_FIX="$TMP_WORK/m4-fix"
 mkdir -p "$M4_FIX/docs/evidence/M4" "$M4_FIX/scripts" "$M4_FIX/probes/m4" "$M4_FIX/target/debug" \
          "$M4_FIX/fake-notifier/CallyardNotifier.app/Contents/MacOS" \
@@ -1819,5 +1819,306 @@ if out="$(run_verifier_fn "$M4_LEAK" "check_evidence_redacted" 2>&1)"; then
   die "M4 unredacted personal path leak UNEXPECTEDLY PASSED!"
 fi
 pass_msg "M4 redaction leak rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
+
+echo "==> [9/9] M4.5a typed live-results.json, Cargo JSON feature isolation & Companion provenance adversarial mutations"
+M45A_FIX="$TMP_WORK/m45a-fix"
+mkdir -p "$M45A_FIX/docs/evidence/M4.5a" "$M45A_FIX/scripts" "$M45A_FIX/probes/m45a" \
+         "$M45A_FIX/target/debug" \
+         "$M45A_FIX/crates/callyard-protocol/src" \
+         "$M45A_FIX/apps/callyard-companion/target/release" \
+         "$M45A_FIX/apps/callyard-companion/target/debug" \
+         "$M45A_FIX/apps/callyard-companion/src" \
+         "$M45A_FIX/apps/callyard-companion/Resources" \
+         "$M45A_FIX/apps/callyard-companion/scripts" \
+         "$M45A_FIX/fake-companion/CallyardCompanion.app/Contents/MacOS"
+cp "$ROOT_DIR/scripts/verify-milestone.sh" "$M45A_FIX/scripts/verify-milestone.sh"
+printf 'synthetic-callyard-m45a-bin\n' > "$M45A_FIX/target/debug/callyard"
+printf 'synthetic-raw-companion-release-bin\n' > "$M45A_FIX/apps/callyard-companion/target/release/callyard-companion"
+printf 'synthetic-debug-driver-companion-bin\n' > "$M45A_FIX/apps/callyard-companion/target/debug/callyard-companion"
+printf 'synthetic-signed-companion-bin\n' > "$M45A_FIX/fake-companion/CallyardCompanion.app/Contents/MacOS/callyard-companion"
+printf '#!/usr/bin/env python3\n# synthetic m45a probe\n' > "$M45A_FIX/probes/m45a/live-companion-phase-a.py"
+printf '[package]\nname = "callyard-protocol"\n' > "$M45A_FIX/crates/callyard-protocol/Cargo.toml"
+printf 'pub const PROTO: u8 = 1;\n' > "$M45A_FIX/crates/callyard-protocol/src/lib.rs"
+printf '[package]\nname = "callyard-companion"\n' > "$M45A_FIX/apps/callyard-companion/Cargo.toml"
+printf '# lock\n' > "$M45A_FIX/apps/callyard-companion/Cargo.lock"
+printf '0.1.0\n' > "$M45A_FIX/apps/callyard-companion/VERSION"
+printf 'fn main() {}\n' > "$M45A_FIX/apps/callyard-companion/src/main.rs"
+printf '<plist/>\n' > "$M45A_FIX/apps/callyard-companion/Resources/Info.plist.template"
+printf '#!/usr/bin/env bash\n' > "$M45A_FIX/apps/callyard-companion/scripts/bundle-app.sh"
+
+M45A_BIN_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$M45A_FIX/target/debug/callyard")"
+M45A_RAW_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$M45A_FIX/apps/callyard-companion/target/release/callyard-companion")"
+M45A_DRIVER_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$M45A_FIX/apps/callyard-companion/target/debug/callyard-companion")"
+M45A_SIGNED_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$M45A_FIX/fake-companion/CallyardCompanion.app/Contents/MacOS/callyard-companion")"
+M45A_PROBE_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$M45A_FIX/probes/m45a/live-companion-phase-a.py")"
+M45A_SOURCES_SHA="$(python3 - "$M45A_FIX/apps/callyard-companion" <<'PY'
+import hashlib, sys
+from pathlib import Path
+comp_dir = Path(sys.argv[1]).resolve()
+repo_root = comp_dir.parent.parent
+h = hashlib.sha256()
+entries = []
+for rel in ("Cargo.toml", "Cargo.lock", "VERSION", "scripts/bundle-app.sh"):
+    p = comp_dir / rel
+    if p.is_file():
+        entries.append((f"companion/{rel}", p))
+for sub in ("src", "Resources"):
+    d = comp_dir / sub
+    if d.is_dir():
+        for p in sorted(d.rglob("*")):
+            if p.is_file() and not p.name.startswith("."):
+                entries.append((f"companion/{p.relative_to(comp_dir).as_posix()}", p))
+proto_dir = repo_root / "crates" / "callyard-protocol"
+if (proto_dir / "Cargo.toml").is_file():
+    entries.append(("callyard-protocol/Cargo.toml", proto_dir / "Cargo.toml"))
+if (proto_dir / "src").is_dir():
+    for p in sorted((proto_dir / "src").rglob("*")):
+        if p.is_file() and not p.name.startswith("."):
+            entries.append((f"callyard-protocol/{p.relative_to(proto_dir).as_posix()}", p))
+entries = sorted(set(entries), key=lambda kv: kv[0])
+for rel, p in entries:
+    h.update(rel.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(p.read_bytes())
+    h.update(b"\x00")
+print(h.hexdigest())
+PY
+)"
+
+cat > "$M45A_FIX/fake-companion/CallyardCompanion.app.manifest.json" <<JSON
+{
+  "bundle_identifier": "dev.callyard.companion",
+  "version": "0.1.0",
+  "entitlement_bytes": 0,
+  "hardened_runtime": true,
+  "companion_sources_sha256": "$M45A_SOURCES_SHA",
+  "raw_release_bin_sha256": "$M45A_RAW_SHA",
+  "signed_installed_bin_sha256": "$M45A_SIGNED_SHA",
+  "signing_policy": "adhoc",
+  "cdhash": "aabbccddeeff0011223344556677889900aabbcc",
+  "release_artifact_features": {
+    "callyard-companion": ["default"],
+    "gpui-kit": ["assets", "component", "gpui-pre"],
+    "gpui": ["default"]
+  }
+}
+JSON
+
+python3 - "$M45A_FIX" "$M45A_BIN_SHA" "$M45A_RAW_SHA" "$M45A_SIGNED_SHA" "$M45A_DRIVER_SHA" "$M45A_SOURCES_SHA" "$M45A_PROBE_SHA" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+fix_dir = Path(sys.argv[1])
+bin_sha, raw_sha, signed_sha, driver_sha, sources_sha, probe_sha = sys.argv[2:8]
+ev = fix_dir / "docs" / "evidence" / "M4.5a"
+png_stub = b"\x89PNG\r\n\x1a\n" + (b"\x00" * 12000)
+png_sha = hashlib.sha256(png_stub).hexdigest()
+for shot in (
+    "shot-narrow-obsidian.png",
+    "shot-wide-vellum.png",
+    "shot-compact-amber.png",
+    "shot-untrusted-live.png",
+):
+    (ev / shot).write_bytes(png_stub)
+
+prov = {
+    "callyard_bin_sha256": bin_sha,
+    "companion_raw_release_sha256": raw_sha,
+    "companion_signed_installed_sha256": signed_sha,
+    "companion_driver_bin_sha256": driver_sha,
+    "companion_sources_sha256": sources_sha,
+    "probe_script_sha256": probe_sha,
+}
+results = [
+    {
+        "case_id": "m45a-live-release-bundle-isolation-and-signing",
+        "version": "callyard=0.1.0-dev",
+        "status": "pass",
+        "evidence_file": "docs/evidence/M4.5a/live-companion-phase-a.md",
+        "observations": {
+            "headless_workspace_zero_gui_deps": True,
+            "codesign_strict_verified": True,
+            "distinct_bundle_identifier_verified": True,
+            "lsuielement_accessory_verified": True,
+            "zero_url_schemes_verified": True,
+            "entitlement_zero_restricted_bytes": True,
+            "hardened_runtime_verified": True,
+            "manifest_provenance_verified": True,
+            "cargo_json_zero_driver_or_test_support": True,
+            **prov,
+        },
+    },
+    {
+        "case_id": "m45a-live-finder-launch-enrollment-auth-revocation-and-negatives",
+        "version": "callyard=0.1.0-dev",
+        "status": "pass",
+        "evidence_file": "docs/evidence/M4.5a/live-companion-phase-a.md",
+        "observations": {
+            "initial_unenrolled_verified": True,
+            "initial_unenrolled_rejected_by_daemon": True,
+            "launchservices_ppid1_notty_clean_env": True,
+            "enrollment_oob_required_in_standard": True,
+            "enrollment_binding_ceremony_verified": True,
+            "enrollment_committed_matching_cdhash": True,
+            "group_cli_create_and_list_verified": True,
+            "group_move_root_and_delete_verified": True,
+            "send_preview_verified": True,
+            "live_release_companion_stream_revoked_immediately": True,
+            "post_revoke_denial_verified": True,
+            "disconnected_streams_on_revoke": 1,
+            "copied_tmp_bundle_refused": True,
+            "daemon_restart_trust_persisted": True,
+            **prov,
+        },
+    },
+    {
+        "case_id": "m45a-live-driver-accesskit-and-rendered-screenshots",
+        "version": "callyard=0.1.0-dev",
+        "status": "pass",
+        "evidence_file": "docs/evidence/M4.5a/live-companion-phase-a.md",
+        "observations": {
+            "driver_narrow_obsidian_screenshot_verified": True,
+            "driver_wide_vellum_screenshot_verified": True,
+            "driver_compact_amber_screenshot_verified": True,
+            "driver_live_untrusted_recovery_verified": True,
+            "composer_in_viewport_verified": True,
+            "review_armed_in_screenshot_verified": True,
+            "accesskit_narrow_button_count": 53,
+            "accesskit_wide_button_count": 60,
+            "accesskit_compact_button_count": 51,
+            **prov,
+        },
+    },
+]
+(ev / "live-results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+report = {
+    "versions": "callyard=0.1.0-dev",
+    "provenance": prov,
+    "case1_trace": {
+        "gui_hits_in_root_workspace": [],
+        "signing_id": "dev.callyard.companion",
+        "cdhash": "aabbccddeeff0011223344556677889900aabbcc",
+        "release_artifact_features": {
+            "callyard-companion": ["default"],
+            "gpui-kit": ["assets", "component", "gpui-pre"],
+            "gpui": ["default"],
+        },
+    },
+    "case2_trace": {
+        "launchservices_ppid": 1,
+        "launchservices_tty": "??",
+        "leaked_agent_vars": [],
+        "disconnected_streams_on_revoke": 1,
+        "unenrolled_reject_count": 1,
+        "post_revoke_reject_count": 1,
+    },
+    "case3_trace": {
+        "narrow_button_count": 53,
+        "wide_button_count": 60,
+        "compact_button_count": 51,
+        "screenshot_sha256": {
+            "shot-narrow-obsidian.png": png_sha,
+            "shot-wide-vellum.png": png_sha,
+            "shot-compact-amber.png": png_sha,
+            "shot-untrusted-live.png": png_sha,
+        },
+    },
+}
+(ev / "live-companion-phase-a.md").write_text(
+    "# synthetic M4.5a evidence\n\n```json\n" + json.dumps(report, indent=2) + "\n```\n",
+    encoding="utf-8",
+)
+PY
+
+M45A_FAKE_COMP="fake-companion/CallyardCompanion.app/Contents/MacOS/callyard-companion"
+run_verifier_fn "$M45A_FIX" "validate_m45a_live_results_json docs/evidence/M4.5a/live-results.json docs/evidence/M4.5a 0 m5 $M45A_FAKE_COMP" >/dev/null \
+  || die "complete M4.5a fixture (post-M4.5a historical mode) should have PASSED!"
+pass_msg "complete M4.5a fixture PASSED (post-M4.5a historical mode)"
+
+out="$(run_verifier_fn "$M45A_FIX" "validate_m45a_live_results_json docs/evidence/M4.5a/live-results.json docs/evidence/M4.5a 1 m4.5a $M45A_FAKE_COMP" 2>&1)" \
+  || die "M4.5a matching 6-way provenance fixture should have PASSED! Output: $out"
+echo "$out" | grep -Fq "M4.5a live 6-way provenance verified:" \
+  || die "M4.5a matching provenance failed to print verified line! Output: $out"
+pass_msg "M4.5a matching 6-way provenance + zero-driver manifest PASSED"
+
+if out="$(CALLYARD_SKIP_BIN_SHA_MATCH=1 run_verifier_fn "$M45A_FIX" "validate_m45a_live_results_json docs/evidence/M4.5a/live-results.json docs/evidence/M4.5a 1 m4.5a $M45A_FAKE_COMP" 2>&1)"; then
+  die "M4.5a CALLYARD_SKIP_BIN_SHA_MATCH env bypass UNEXPECTEDLY PASSED!"
+fi
+pass_msg "M4.5a env bypass rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
+
+assert_m45a_mutation_fails() {
+  local name="$1"
+  local enforce_flag="$2"
+  local mut_py="$3"
+  local copy="$TMP_WORK/m45a-mut-$name"
+  rm -rf "$copy"
+  cp -R "$M45A_FIX" "$copy"
+  (cd "$copy" && python3 -c "$mut_py")
+  if out="$(run_verifier_fn "$copy" "validate_m45a_live_results_json docs/evidence/M4.5a/live-results.json docs/evidence/M4.5a $enforce_flag m4.5a $M45A_FAKE_COMP" 2>&1)"; then
+    die "M4.5a MUTATION '$name' UNEXPECTEDLY PASSED!"
+  fi
+  local fail_line
+  fail_line="$(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1 || true)"
+  [[ -n "$fail_line" ]] || die "M4.5a MUTATION '$name' failed without FAIL: diagnostic (output was: $out)"
+  pass_msg "M4.5a mutation rejected [$name]: $fail_line"
+}
+
+assert_m45a_mutation_fails "stale-callyard-bin-sha" 1 \
+  'open("target/debug/callyard","wb").write(b"rebuilt\n")'
+assert_m45a_mutation_fails "mismatched-signed-companion-sha" 1 \
+  'open("fake-companion/CallyardCompanion.app/Contents/MacOS/callyard-companion","wb").write(b"tampered\n")'
+assert_m45a_mutation_fails "stale-raw-release-companion-sha" 1 \
+  'open("apps/callyard-companion/target/release/callyard-companion","wb").write(b"rebuilt-raw\n")'
+assert_m45a_mutation_fails "stale-driver-bin-sha" 1 \
+  'open("apps/callyard-companion/target/debug/callyard-companion","wb").write(b"rebuilt-driver\n")'
+assert_m45a_mutation_fails "stale-companion-sources-sha" 1 \
+  'open("apps/callyard-companion/src/main.rs","wb").write(b"fn main() { /* edited after bundle */ }\n")'
+assert_m45a_mutation_fails "stale-protocol-source-sha" 1 \
+  'open("crates/callyard-protocol/src/lib.rs","wb").write(b"pub const PROTO: u8 = 2;\n")'
+assert_m45a_mutation_fails "mismatched-screenshot-sha" 0 \
+  'open("docs/evidence/M4.5a/shot-narrow-obsidian.png","wb").write(b"\x89PNG\r\n\x1a\n" + b"\x01"*12000)'
+assert_m45a_mutation_fails "zero-post-revoke-rejects" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5a/live-companion-phase-a.md"); p.write_text(p.read_text().replace("\"post_revoke_reject_count\": 1", "\"post_revoke_reject_count\": 0"))'
+assert_m45a_mutation_fails "missing-companion-manifest" 1 \
+  'import os; os.remove("fake-companion/CallyardCompanion.app.manifest.json")'
+assert_m45a_mutation_fails "forbidden-driver-feature-in-manifest" 1 \
+  'import json; p="fake-companion/CallyardCompanion.app.manifest.json"; d=json.load(open(p)); d["release_artifact_features"]["gpui-kit"].append("driver"); json.dump(d,open(p,"w"))'
+assert_m45a_mutation_fails "forbidden-test-support-feature-in-manifest" 1 \
+  'import json; p="fake-companion/CallyardCompanion.app.manifest.json"; d=json.load(open(p)); d["release_artifact_features"]["callyard-companion"].append("test-support"); json.dump(d,open(p,"w"))'
+assert_m45a_mutation_fails "missing-gpui-kit-in-manifest" 1 \
+  'import json; p="fake-companion/CallyardCompanion.app.manifest.json"; d=json.load(open(p)); d["release_artifact_features"].pop("gpui-kit"); json.dump(d,open(p,"w"))'
+assert_m45a_mutation_fails "nonzero-entitlement-bytes" 1 \
+  'import json; p="fake-companion/CallyardCompanion.app.manifest.json"; d=json.load(open(p)); d["entitlement_bytes"]=64; json.dump(d,open(p,"w"))'
+assert_m45a_mutation_fails "hardened-runtime-false" 1 \
+  'import json; p="fake-companion/CallyardCompanion.app.manifest.json"; d=json.load(open(p)); d["hardened_runtime"]=False; json.dump(d,open(p,"w"))'
+assert_m45a_mutation_fails "mixed-build-case2-sha" 0 \
+  'import json; p="docs/evidence/M4.5a/live-results.json"; d=json.load(open(p)); d[1]["observations"]["callyard_bin_sha256"]="f"*64; json.dump(d,open(p,"w"))'
+assert_m45a_mutation_fails "zero-disconnected-streams" 0 \
+  'import json; p="docs/evidence/M4.5a/live-results.json"; d=json.load(open(p)); d[1]["observations"]["disconnected_streams_on_revoke"]=0; json.dump(d,open(p,"w"))'
+assert_m45a_mutation_fails "bool-spoof-disconnected-streams" 0 \
+  'import json; p="docs/evidence/M4.5a/live-results.json"; d=json.load(open(p)); d[1]["observations"]["disconnected_streams_on_revoke"]=True; json.dump(d,open(p,"w"))'
+assert_m45a_mutation_fails "enrollment-ceremony-false" 0 \
+  'import json; p="docs/evidence/M4.5a/live-results.json"; d=json.load(open(p)); d[1]["observations"]["enrollment_binding_ceremony_verified"]=False; json.dump(d,open(p,"w"))'
+assert_m45a_mutation_fails "post-revoke-denial-false" 0 \
+  'import json; p="docs/evidence/M4.5a/live-results.json"; d=json.load(open(p)); d[1]["observations"]["post_revoke_denial_verified"]=False; json.dump(d,open(p,"w"))'
+assert_m45a_mutation_fails "composer-offscreen-false" 0 \
+  'import json; p="docs/evidence/M4.5a/live-results.json"; d=json.load(open(p)); d[2]["observations"]["composer_in_viewport_verified"]=False; json.dump(d,open(p,"w"))'
+assert_m45a_mutation_fails "gui-dep-leaked-in-root-trace" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5a/live-companion-phase-a.md"); p.write_text(p.read_text().replace("\"gui_hits_in_root_workspace\": []", "\"gui_hits_in_root_workspace\": [\"gpui-kit\"]"))'
+assert_m45a_mutation_fails "non-ppid1-launchservices-trace" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5a/live-companion-phase-a.md"); p.write_text(p.read_text().replace("\"launchservices_ppid\": 1", "\"launchservices_ppid\": 42"))'
+assert_m45a_mutation_fails "invalid-png-header-screenshot" 0 \
+  'open("docs/evidence/M4.5a/shot-narrow-obsidian.png","wb").write(b"NOT_A_PNG"*2000)'
+assert_m45a_mutation_fails "missing-driver-case" 0 \
+  'import json; p="docs/evidence/M4.5a/live-results.json"; d=json.load(open(p))[:-1]; json.dump(d,open(p,"w"))'
+
+M45A_LEAK="$TMP_WORK/m45a-redaction-leak"
+rm -rf "$M45A_LEAK"
+cp -R "$M45A_FIX" "$M45A_LEAK"
+printf '\nleaked path: /Users/alice/private/companion.json\n' >> "$M45A_LEAK/docs/evidence/M4.5a/live-companion-phase-a.md"
+if out="$(run_verifier_fn "$M45A_LEAK" "check_evidence_redacted" 2>&1)"; then
+  die "M4.5a unredacted personal path leak UNEXPECTEDLY PASSED!"
+fi
+pass_msg "M4.5a redaction leak rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
 
 echo "==> All verifier regression tests PASSED!"

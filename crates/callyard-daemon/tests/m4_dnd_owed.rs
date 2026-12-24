@@ -319,10 +319,7 @@ impl CommandRunner for MockHostRunner {
 }
 
 fn op_peer(pid: u32) -> PeerCreds {
-    PeerCreds {
-        uid: current_euid(),
-        pid,
-    }
+    PeerCreds::new(current_euid(), pid)
 }
 
 fn call_ok(broker: &Broker, channel: SocketChannel, pid: u32, req: &RpcRequest) -> RpcResult {

@@ -3,7 +3,9 @@ import Foundation
 @preconcurrency import UserNotifications
 
 private let confirmCategoryId = "CALLYARD_CONFIRM"
+private let confirmReviewOnlyCategoryId = "CALLYARD_CONFIRM_REVIEW_ONLY"
 private let approveActionId = "CALLYARD_APPROVE"
+private let reviewActionId = "CALLYARD_REVIEW"
 private let denyActionId = "CALLYARD_DENY"
 
 private let alertCategoryId = "CALLYARD_ALERT"
@@ -316,22 +318,27 @@ private final class NotifierDelegate: NSObject, UNUserNotificationCenterDelegate
         let userInfo = response.notification.request.content.userInfo
         let cat = response.notification.request.content.categoryIdentifier
 
-        if cat == confirmCategoryId {
+        if cat == confirmCategoryId || cat == confirmReviewOnlyCategoryId {
             guard let targetId = expectedConfirmationId, !confirmResolved else { return }
             let reqId = (userInfo["confirmationId"] as? String) ?? response.notification.request.identifier
             guard reqId == targetId else { return }
 
             let binding = (userInfo["bindingSha256"] as? String) ?? ""
             let bindingMatches = (expectedBindingSha256 == nil) || (binding == expectedBindingSha256)
+            let isReviewOnly = (cat == confirmReviewOnlyCategoryId)
 
             let decision: String
             switch response.actionIdentifier {
             case approveActionId:
-                decision = bindingMatches ? "approved" : "binding_mismatch"
+                // Never emit "approved" on a review-only banner (`ADR-0012` §5, Round 2 High 1)!
+                decision = (!isReviewOnly && bindingMatches) ? "approved" : "review"
+            case reviewActionId:
+                copyToPasteboard("callyard confirm \(targetId) --detail")
+                decision = "review"
             case denyActionId, UNNotificationDismissActionIdentifier:
                 decision = "denied"
             default:
-                decision = "dismissed"
+                decision = isReviewOnly ? "review" : "dismissed"
             }
 
             confirmResolved = true
@@ -435,6 +442,7 @@ private struct CliOptions {
     var waitClickSec: Double = 0.0
     var timeoutSec: Double = 60.0
     var keepDelivered: Bool = false
+    var reviewOnly: Bool = false
     var dryRun: Bool = false
     var noExecCallback: Bool = false
 }
@@ -475,6 +483,7 @@ private func parseArgs(_ args: [String]) -> CliOptions {
         case "--wait-click-sec": opts.waitClickSec = Double(nextVal()) ?? 0.0
         case "--timeout-sec": opts.timeoutSec = Double(nextVal()) ?? 60.0
         case "--keep": opts.keepDelivered = true
+        case "--review-only": opts.reviewOnly = true
         case "--dry-run": opts.dryRun = true
         case "--no-exec-callback": opts.noExecCallback = true
         default: break
@@ -619,6 +628,11 @@ let approveAction = UNNotificationAction(
     title: "Approve",
     options: [.authenticationRequired]
 )
+let reviewAction = UNNotificationAction(
+    identifier: reviewActionId,
+    title: "Review",
+    options: [.foreground]
+)
 let denyAction = UNNotificationAction(
     identifier: denyActionId,
     title: "Deny",
@@ -627,6 +641,12 @@ let denyAction = UNNotificationAction(
 let confirmCategory = UNNotificationCategory(
     identifier: confirmCategoryId,
     actions: [approveAction, denyAction],
+    intentIdentifiers: [],
+    options: [.customDismissAction]
+)
+let confirmReviewOnlyCategory = UNNotificationCategory(
+    identifier: confirmReviewOnlyCategoryId,
+    actions: [reviewAction, denyAction],
     intentIdentifiers: [],
     options: [.customDismissAction]
 )
@@ -647,7 +667,7 @@ let alertCategory = UNNotificationCategory(
     intentIdentifiers: [],
     options: [.customDismissAction]
 )
-center.setNotificationCategories([confirmCategory, alertCategory])
+center.setNotificationCategories([confirmCategory, confirmReviewOnlyCategory, alertCategory])
 
 switch opts.cmd {
 case "callback":
@@ -811,11 +831,27 @@ case "notify":
         }
     }
 
+case "withdraw":
+    let targetId = opts.notifId
+    center.removeDeliveredNotifications(withIdentifiers: [targetId])
+    center.removePendingNotificationRequests(withIdentifiers: [targetId])
+    writeJSON(
+        [
+            "mode": "withdraw",
+            "id": targetId,
+            "withdrawn": true,
+        ],
+        to: opts.outPath
+    )
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+        exit(0)
+    }
+
 case "confirm":
     let content = UNMutableNotificationContent()
     content.title = opts.title.isEmpty ? "Callyard Confirmation Required" : opts.title
     content.body = opts.body
-    content.categoryIdentifier = confirmCategoryId
+    content.categoryIdentifier = opts.reviewOnly ? confirmReviewOnlyCategoryId : confirmCategoryId
     content.userInfo = [
         "confirmationId": opts.notifId,
         "actionKind": opts.actionKind,

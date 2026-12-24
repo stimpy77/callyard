@@ -260,8 +260,8 @@ impl RpcError {
             .take(200)
             .collect();
         let msg = format!(
-            "operator confirmation required: run `callyard confirm {}` from an outside operator terminal ({safe_summary})",
-            prompt.confirmation_id
+            "operator confirmation required: review and approve in Callyard Companion or notification banner, or inspect via `callyard confirm {cid} --detail` (headless fallback: `callyard confirm {cid}`) ({safe_summary})",
+            cid = prompt.confirmation_id
         );
         Self {
             code: ErrorCode::ConfirmationRequired,
@@ -296,6 +296,17 @@ pub struct CallerClaim {
     /// Advisory agent-supplied `--from` flag, always ignored by broker auth (tested for rejection).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spoofed_from: Option<String>,
+}
+
+/// Deserializes an explicit JSON `null` as `Some(None)`, an omitted field (via `#[serde(default)]`)
+/// as `None`, and a present value as `Some(Some(v))` (`H5` double-option wire round-trip fix).
+#[allow(clippy::option_option)]
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// Top-level versioned RPC request envelope.
@@ -656,8 +667,16 @@ pub enum RpcMethod {
         note: String,
     },
     /// Stale-safely focuses a member's recorded terminal host surface (`cmux2`/`rex`/`tmux`/`plain`).
+    /// Companion passes expected `(conversation_id, membership_epoch, attachment_gen)` so mid-flight
+    /// renames or session swaps are rejected before touching any host (`ADR-0012` §8, `B9`).
     FocusMember {
         member_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_conversation_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_membership_epoch: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_attachment_gen: Option<i64>,
     },
     /// Runs a host lifecycle probe / restart-cause sweep (testing & watchdog trigger).
     ProbeRestarts,
@@ -737,6 +756,103 @@ pub enum RpcMethod {
         state: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
+    },
+    /// Outside-operator-only enrollment or revocation of the signed `CallyardCompanion.app`
+    /// bundle (`ADR-0012` §4, `M4.5a-01`).
+    CompanionTrust {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bundle_path: Option<String>,
+        #[serde(default)]
+        revoke: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_id: Option<String>,
+    },
+    /// Inspects current Companion trust enrollment status (`ADR-0012` §4).
+    CompanionTrustStatus,
+    /// Creates a hierarchical group in the unified `@target` namespace (`V5`, `M4.5a-02`).
+    CreateGroup {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_group_id: Option<String>,
+        #[serde(default)]
+        description: String,
+    },
+    /// Updates a group's name, parent (acyclic, depth <= 8), or description guarded by `expected_revision`.
+    UpdateGroup {
+        group_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// `Some(None)` moves to top-level; `Some(Some(pid))` reparents; `None` leaves unchanged.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_double_option"
+        )]
+        parent_group_id: Option<Option<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        expected_revision: i64,
+    },
+    /// Deletes a group, transactionally reparenting child groups and members to its parent (`B6`/`B7`).
+    DeleteGroup {
+        group_id: String,
+        expected_revision: i64,
+    },
+    /// Replaces a group's direct member conversation list (guarded by `expected_revision`).
+    SetGroupMembers {
+        group_id: String,
+        conversation_ids: Vec<String>,
+        expected_revision: i64,
+    },
+    /// Persists custom display ordering for groups and/or ungrouped sessions (`M4.5a-02`, `M11`).
+    ReorderGroups {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        group_orders: Vec<(String, i64)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        member_orders: Vec<(String, i64)>,
+        /// Expected current `revision` for each group in `group_orders` (`M11`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        expected_group_revisions: Vec<(String, i64)>,
+    },
+    /// Lists all hierarchical groups and their ordered member conversation IDs.
+    ListGroups,
+    /// Authoritatively resolves recipient targets (including nested `@group` expansion), active/offline
+    /// counts, post-resolution broadcast status, and canonical `(conv_id, epoch)` digest (`I6`/`I7`).
+    PreviewRecipients {
+        recipients: Vec<String>,
+    },
+    /// Operator-origin or staleness-guarded send carrying an optional `expected_recipient_digest` (`I7`).
+    SendValidated {
+        msg_type: MessageType,
+        recipients: Vec<String>,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_recipient_digest: Option<String>,
+    },
+    /// Converged confirmation approval/denial checking `(confirmation_id, binding_sha256)` atomically
+    /// and enforcing surface separation (`ADR-0012` §5, `B3`/`B4`).
+    ConfirmDecision {
+        confirmation_id: String,
+        binding_sha256: String,
+        decision: ConfirmationDecisionKind,
+    },
+    /// Revokes a `pending` or live unconsumed `confirmed` grant (`ADR-0012` §5, `B4`).
+    RevokeConfirmation {
+        confirmation_id: String,
+    },
+    /// Fetches full untruncated structured display payload for an OOB confirmation (`B4`, `I8`).
+    GetConfirmationDetail {
+        confirmation_id: String,
+    },
+    /// Durably dismisses an alert from the `Attention` queue (`I9`).
+    DismissAlert {
+        alert_id: String,
+    },
+    /// Marks a durable `operator_mailbox` reply as read and/or dismissed (`B5`, `I9`).
+    MarkOperatorReplyRead {
+        msg_id: String,
+        #[serde(default)]
+        dismiss: bool,
     },
 }
 
@@ -841,6 +957,10 @@ pub struct MemberSummary {
     pub dnd_until: Option<i64>,
     #[serde(default)]
     pub urgent_allowed: bool,
+    #[serde(default)]
+    pub display_order: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
 }
 
 /// Per-recipient delivery status shown to the message sender or operator in `callyard show <id>`.
@@ -902,6 +1022,8 @@ pub enum RpcResult {
         daemon_gen: i64,
         guardrails_mode: GuardrailMode,
         persisted_guardrails_mode: GuardrailMode,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capabilities: Vec<String>,
     },
     DaemonStatus {
         machine_id: String,
@@ -1206,6 +1328,155 @@ pub enum RpcResult {
         state: String,
         armed_owed_reminders: usize,
     },
+    CompanionTrust(CompanionTrustView),
+    Group(GroupSummary),
+    GroupsList {
+        groups: Vec<GroupSummary>,
+    },
+    GroupDeleted {
+        group_id: String,
+        reparented_groups: usize,
+        reparented_members: usize,
+    },
+    GroupsReordered {
+        updated_groups: usize,
+        updated_members: usize,
+    },
+    RecipientPreview(RecipientPreviewView),
+    ConfirmationDecided {
+        confirmation_id: String,
+        status: String,
+        action_kind: String,
+        approver_surface: String,
+    },
+    ConfirmationDetail(ConfirmationDetailView),
+    AlertDismissed {
+        alert_id: String,
+        dismissed: bool,
+    },
+    OperatorReplyUpdated {
+        msg_id: String,
+        read_at: Option<i64>,
+        dismissed_at: Option<i64>,
+    },
+}
+
+/// Decision submitted via `ConfirmDecision` (`ADR-0012` §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfirmationDecisionKind {
+    Approve,
+    Deny,
+}
+
+/// Companion bundle enrollment status (`ADR-0012` §4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanionTrustView {
+    pub enrolled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdhash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_policy: Option<String>,
+    #[serde(default)]
+    pub hardened_runtime: bool,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub disconnected_streams: usize,
+}
+
+/// Hierarchical group summary shared by CLI and Companion (`V5`, `ADR-0012` §7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSummary {
+    pub group_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_group_id: Option<String>,
+    pub display_order: i64,
+    pub revision: i64,
+    pub description: String,
+    #[serde(default)]
+    pub member_conv_ids: Vec<String>,
+}
+
+/// Single resolved recipient returned by `PreviewRecipients` (`I7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedRecipientSummary {
+    pub conversation_id: String,
+    pub membership_epoch: i64,
+    pub name: String,
+    pub status: String,
+}
+
+/// Canonical pre-send recipient resolution & broadcast classification (`I6`/`I7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecipientPreviewView {
+    pub recipients: Vec<String>,
+    pub active_count: usize,
+    pub offline_count: usize,
+    pub total_count: usize,
+    pub is_broadcast: bool,
+    pub recipient_digest: String,
+    pub resolved: Vec<ResolvedRecipientSummary>,
+}
+
+/// Bounded summary of a live OOB confirmation for `WatchSnapshot` (`I8`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmationSummaryView {
+    pub confirmation_id: String,
+    pub action_kind: String,
+    pub binding_sha256: String,
+    pub status: String,
+    pub initiator_surface: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver_surface: Option<String>,
+    pub summary_preview: String,
+    pub has_full_detail: bool,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// Full untruncated structured OOB confirmation detail returned by `GetConfirmationDetail` (`B4`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmationDetailView {
+    pub confirmation_id: String,
+    pub action_kind: String,
+    pub binding_sha256: String,
+    pub status: String,
+    pub initiator_surface: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver_surface: Option<String>,
+    pub display_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_json: Option<serde_json::Value>,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// Durable reply received in the operator mailbox (`B5`, `ADR-0012` §6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorMailboxEntryView {
+    pub msg_id: String,
+    pub short_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_msg_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_short_id: Option<String>,
+    pub sender_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_conv_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_epoch: Option<i64>,
+    pub body_preview: String,
+    pub received_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_at: Option<i64>,
 }
 
 /// Lifecycle state of a Type-2 request obligation (`request_obligations`, `M4-04`).
@@ -1270,6 +1541,8 @@ pub struct AlertRecordView {
     pub target_host_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_resume_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_at: Option<i64>,
     pub created_at: i64,
 }
 
@@ -1307,6 +1580,28 @@ pub struct WatchSnapshot {
     pub recent_alerts: Vec<AlertRecordView>,
     pub recent_events: Vec<EventLogEntry>,
     pub latest_seq: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<GroupSummary>,
+    #[serde(default)]
+    pub total_groups: usize,
+    #[serde(default)]
+    pub groups_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_confirmations: Vec<ConfirmationSummaryView>,
+    #[serde(default)]
+    pub total_pending_confirmations: usize,
+    #[serde(default)]
+    pub pending_confirmations_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operator_mailbox: Vec<OperatorMailboxEntryView>,
+    #[serde(default)]
+    pub operator_mailbox_truncated: bool,
+    #[serde(default)]
+    pub unread_operator_replies: usize,
+    #[serde(default)]
+    pub attention_total_count: usize,
+    #[serde(default)]
+    pub companion_trusted: bool,
 }
 
 /// Per-member status inside a `brb` run (`M3-03`).
@@ -1551,5 +1846,39 @@ mod tests {
                 .display_label()
                 .contains("no OS isolation boundary")
         );
+    }
+
+    #[test]
+    fn update_group_parent_double_option_wire_round_trip() {
+        let unchanged = RpcMethod::UpdateGroup {
+            group_id: "grp-1".to_string(),
+            name: None,
+            parent_group_id: None,
+            description: None,
+            expected_revision: 1,
+        };
+        let to_root = RpcMethod::UpdateGroup {
+            group_id: "grp-1".to_string(),
+            name: None,
+            parent_group_id: Some(None),
+            description: None,
+            expected_revision: 1,
+        };
+        let reparent = RpcMethod::UpdateGroup {
+            group_id: "grp-1".to_string(),
+            name: None,
+            parent_group_id: Some(Some("grp-parent".to_string())),
+            description: None,
+            expected_revision: 1,
+        };
+
+        for orig in [unchanged, to_root, reparent] {
+            let wire = serde_json::to_string(&orig).expect("serialize UpdateGroup");
+            let back: RpcMethod = serde_json::from_str(&wire).expect("deserialize UpdateGroup");
+            assert_eq!(
+                back, orig,
+                "wire JSON `{wire}` must preserve parent_group_id state"
+            );
+        }
     }
 }

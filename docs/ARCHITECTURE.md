@@ -19,8 +19,9 @@ One Cargo workspace compiles into a single native binary (`callyard`, symlinked 
 | `callyard-bridge` | Federation | LAN encrypted paired bridge (`@name@machine`, pinned Ed25519) + A2A Internet bridge | `M7b`, `M7d` |
 | `callyard-cli` | Binary (`callyard`) | Unified CLI (`show` delivery status, CLI `op_id` auto-retry + `callyard op`, target `--session`/`--for`, `confirm`, `dev-install`, `config`, `brb --status [run_id]`), `daemon`, fast-path `hook`, `watch`, `doctor`, `install`/`uninstall`, `--doc` | `M0`–`M0.3` (CLI + `--doc`), expanded `M2a`–`M7` |
 
-Out-of-workspace thin adapters under `adapters/`:
-- `adapters/swift-notifier/` — tiny macOS Swift app (`CallyardNotifier.app`) using `UNUserNotificationCenter` (probed in `M1b-03`, minimal OOB-confirm/alert build in `M2b`, full urgent/Focus/click-to-focus build in `M4`).
+Out-of-workspace thin adapters under `adapters/` and optional native GUI apps under `apps/`:
+- `adapters/swift-notifier/` — tiny macOS Swift app (`CallyardNotifier.app`, `dev.callyard.notifier`) using `UNUserNotificationCenter` reserved strictly for urgent alerts & OOB confirmations (`ADR-0011`, full build in `M4`).
+- `apps/callyard-companion/` — excluded nested Cargo package (`gpui-kit` + `tray-icon`, `CallyardCompanion.app`, `dev.callyard.companion`, `LSUIElement` menu-bar-resident) sharing `callyard-protocol` by path while keeping the headless workspace zero-GUI-dep (`ADR-0012`, `M4.5a`/`M4.5b`).
 - `adapters/agy-plugin/` — `hooks.json`, `skills/callyard/SKILL.md`, `sidecars/callyard-bridge/sidecar.json` (`M5`).
 - `adapters/pi-extension/`, `adapters/omp-extension/`, `adapters/opencode-plugin/` — thin TypeScript extensions (`M5`, smoke-probed in `M1b-04`).
 
@@ -84,6 +85,7 @@ Only `callyard daemon` opens the SQLite database:
 - `conversations` — canonical `conversation_id`, `(harness, profile_ns, native_id)` UNIQUE, cwd, git branch, model, resume command
 - `memberships` — `(conversation_id, epoch)`, unique active/offline `name`, description, status (`active|offline|gone|left`), `urgent_allowed`, `dnd_until`
 - `attachments` — monotonic `attachment_gen` per conversation, auth capability hash, PID/start-time, harness version, host kind/instance/surface, state (`working|idle|waiting_approval|detached`), endpoint metadata
+- `groups` & `group_members` (`V5`, `M4.5a`) — hierarchical acyclic `@group` definitions, display ordering, and member assignments shared between CLI `@group` fan-out and the companion sidebar
 - `subscriptions` — active event subscriptions bound to `(conversation_id, membership_epoch)`
 - `messages` — federation-ready envelope (`msg_id`, `short_id`, `origin_machine_id`, sender IDs, `msg_type` integer `1..=6`, `reply_to_msg_id`, `causal_depth`, `body`, `body_sha256`, `created_at`, `expires_at`, `brb_run_id`)
 - `deliveries` — `(msg_id, recipient_conv_id, recipient_epoch)` UNIQUE, `recipient_seq`, `status` (core transport status), orthogonal `held_paused` & `held_dnd` booleans, `claim_owner`, `daemon_gen`, `expected_attachment_gen`, `attempt_id`, `attempt_count`, attempt/observation/reply timestamps & evidence, `native_corr_id`

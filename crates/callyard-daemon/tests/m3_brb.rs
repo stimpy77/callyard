@@ -336,17 +336,11 @@ impl CommandRunner for MockHostRunner {
 }
 
 fn op_peer(pid: u32) -> PeerCreds {
-    PeerCreds {
-        uid: current_euid(),
-        pid,
-    }
+    PeerCreds::new(current_euid(), pid)
 }
 
 fn agent_peer(pid: u32) -> PeerCreds {
-    PeerCreds {
-        uid: current_euid(),
-        pid,
-    }
+    PeerCreds::new(current_euid(), pid)
 }
 
 fn call_op(

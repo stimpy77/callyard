@@ -2726,6 +2726,369 @@ check_m4() {
   check_evidence_redacted
 }
 
+validate_m45a_live_results_json() {
+  local json_path="${1:-docs/evidence/M4.5a/live-results.json}"
+  local ev_dir="${2:-docs/evidence/M4.5a}"
+  local enforce_bin_sha="${3:-1}"
+  local target_ms="${4:-${MILESTONE:-m4.5a}}"
+  local companion_bin_arg="${5:-$HOME/.local/share/callyard/CallyardCompanion.app/Contents/MacOS/callyard-companion}"
+  local manifest_override="${6:-}"
+  validate_live_results_json "$json_path" "$ev_dir" 3
+  python3 - "$json_path" "$ev_dir" "$enforce_bin_sha" "$target_ms" "$companion_bin_arg" "$manifest_override" <<'PY' || fail "M4.5a typed live-results.json verification failed for $json_path"
+import hashlib, json, os, platform, re, sys
+from pathlib import Path
+
+path, ev_dir_str, enforce_bin_sha, target_ms, companion_bin_str, manifest_override = sys.argv[1:7]
+ev_dir = Path(ev_dir_str)
+with open(path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+by_id = {rec["case_id"]: rec for rec in data}
+
+required_bool_obs = {
+    "m45a-live-release-bundle-isolation-and-signing": (
+        "headless_workspace_zero_gui_deps",
+        "codesign_strict_verified",
+        "distinct_bundle_identifier_verified",
+        "lsuielement_accessory_verified",
+        "zero_url_schemes_verified",
+        "entitlement_zero_restricted_bytes",
+        "hardened_runtime_verified",
+        "manifest_provenance_verified",
+        "cargo_json_zero_driver_or_test_support",
+    ),
+    "m45a-live-finder-launch-enrollment-auth-revocation-and-negatives": (
+        "initial_unenrolled_verified",
+        "initial_unenrolled_rejected_by_daemon",
+        "launchservices_ppid1_notty_clean_env",
+        "enrollment_oob_required_in_standard",
+        "enrollment_binding_ceremony_verified",
+        "enrollment_committed_matching_cdhash",
+        "group_cli_create_and_list_verified",
+        "group_move_root_and_delete_verified",
+        "send_preview_verified",
+        "live_release_companion_stream_revoked_immediately",
+        "post_revoke_denial_verified",
+        "copied_tmp_bundle_refused",
+        "daemon_restart_trust_persisted",
+    ),
+    "m45a-live-driver-accesskit-and-rendered-screenshots": (
+        "driver_narrow_obsidian_screenshot_verified",
+        "driver_wide_vellum_screenshot_verified",
+        "driver_compact_amber_screenshot_verified",
+        "driver_live_untrusted_recovery_verified",
+        "composer_in_viewport_verified",
+        "review_armed_in_screenshot_verified",
+    ),
+}
+
+def die(msg):
+    print(f"FAIL: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+def is_sha256(val):
+    return isinstance(val, str) and len(val) == 64 and all(c in "0123456789abcdef" for c in val)
+
+if os.environ.get("CALLYARD_SKIP_BIN_SHA_MATCH"):
+    die("CALLYARD_SKIP_BIN_SHA_MATCH env bypass is forbidden")
+
+missing_cases = sorted(set(required_bool_obs) - set(by_id))
+if missing_cases:
+    die(f"missing required M4.5a live cases: {missing_cases}")
+
+for cid, bool_keys in required_bool_obs.items():
+    obs = by_id[cid].get("observations")
+    if not isinstance(obs, dict):
+        die(f"case '{cid}' requires non-empty observations object")
+    for k in bool_keys:
+        if obs.get(k) is not True:
+            die(f"case '{cid}' requires observations.{k} === true (got {obs.get(k)!r})")
+
+# Strict integer invariants
+c2_obs = by_id["m45a-live-finder-launch-enrollment-auth-revocation-and-negatives"]["observations"]
+disc = c2_obs.get("disconnected_streams_on_revoke")
+if type(disc) is not int or disc < 1:
+    die(f"case 2 requires strict integer observations.disconnected_streams_on_revoke >= 1 (got {disc!r})")
+
+c3_obs = by_id["m45a-live-driver-accesskit-and-rendered-screenshots"]["observations"]
+for key, minimum in (
+    ("accesskit_narrow_button_count", 8),
+    ("accesskit_wide_button_count", 10),
+    ("accesskit_compact_button_count", 8),
+):
+    v = c3_obs.get(key)
+    if type(v) is not int or v < minimum:
+        die(f"case 3 requires strict integer observations.{key} >= {minimum} (got {v!r})")
+
+# Require consistent 6-way SHA-256 provenance across ALL 3 cases (`M12`)!
+prov_keys = (
+    "callyard_bin_sha256",
+    "companion_raw_release_sha256",
+    "companion_signed_installed_sha256",
+    "companion_driver_bin_sha256",
+    "companion_sources_sha256",
+    "probe_script_sha256",
+)
+c1_obs = by_id["m45a-live-release-bundle-isolation-and-signing"]["observations"]
+ref_prov = {}
+for k in prov_keys:
+    val = c1_obs.get(k)
+    if not is_sha256(val):
+        die(f"case 1 requires 64-hex observations.{k} (got {val!r})")
+    ref_prov[k] = val
+
+for cid in required_bool_obs:
+    obs = by_id[cid]["observations"]
+    for k, expected in ref_prov.items():
+        val = obs.get(k)
+        if not is_sha256(val):
+            die(f"{cid} requires 64-hex observations.{k} (got {val!r})")
+        if val != expected:
+            die(f"{cid} observations.{k} ({val}) disagrees with case 1 ({expected}); mixed-build evidence forbidden")
+
+# Verify Markdown report fenced JSON telemetry & rendered PNG screenshots!
+md_path = ev_dir / "live-companion-phase-a.md"
+if not md_path.is_file() or md_path.is_symlink():
+    die(f"missing or symlinked M4.5a evidence report: {md_path}")
+md_text = md_path.read_text(encoding="utf-8", errors="replace")
+md_json_blocks = re.findall(r"```json\s*\n(.*?)\n```", md_text, flags=re.DOTALL)
+if not md_json_blocks:
+    die("live-companion-phase-a.md missing fenced JSON telemetry block")
+try:
+    md_doc = json.loads(md_json_blocks[-1])
+except Exception as exc:
+    die(f"live-companion-phase-a.md fenced JSON telemetry block is invalid JSON: {exc}")
+if not isinstance(md_doc, dict):
+    die("live-companion-phase-a.md telemetry block must be a JSON object")
+if md_doc.get("provenance") != ref_prov:
+    die("live-companion-phase-a.md provenance diverges from live-results.json")
+
+c1_trace = md_doc.get("case1_trace") or {}
+if c1_trace.get("gui_hits_in_root_workspace") != []:
+    die(f"case1_trace.gui_hits_in_root_workspace must be empty list (got {c1_trace.get('gui_hits_in_root_workspace')!r})")
+if c1_trace.get("signing_id") != "dev.callyard.companion":
+    die(f"case1_trace.signing_id must be 'dev.callyard.companion' (got {c1_trace.get('signing_id')!r})")
+
+forbidden_feats = {"driver", "driver-in-release", "test-support"}
+t_feats = c1_trace.get("release_artifact_features")
+if not isinstance(t_feats, dict) or "callyard-companion" not in t_feats or "gpui-kit" not in t_feats:
+    die(f"case1_trace.release_artifact_features must include callyard-companion and gpui-kit (got {t_feats!r})")
+for crate_name, flist in t_feats.items():
+    if not isinstance(flist, list) or (set(flist) & forbidden_feats):
+        die(f"case1_trace.release_artifact_features['{crate_name}'] contains forbidden features: {flist!r}")
+
+c2_trace = md_doc.get("case2_trace") or {}
+if c2_trace.get("launchservices_ppid") != 1 or c2_trace.get("launchservices_tty") != "??" or c2_trace.get("leaked_agent_vars") != []:
+    die(f"case2_trace failed LaunchServices provenance invariants: {c2_trace!r}")
+if c2_trace.get("disconnected_streams_on_revoke") != disc:
+    die(f"case2_trace.disconnected_streams_on_revoke ({c2_trace.get('disconnected_streams_on_revoke')!r}) disagrees with live-results.json ({disc})")
+for rkey in ("unenrolled_reject_count", "post_revoke_reject_count"):
+    rv = c2_trace.get(rkey)
+    if type(rv) is not int or rv < 1:
+        die(f"case2_trace.{rkey} must be strict integer >= 1 proving real daemon rejection (got {rv!r})")
+
+# Verify all 4 rendered PNG screenshots exist inside ev_dir with valid PNG header, size, AND exact SHA-256!
+c3_trace = md_doc.get("case3_trace") or {}
+shot_shas = c3_trace.get("screenshot_sha256")
+if not isinstance(shot_shas, dict):
+    die("case3_trace.screenshot_sha256 missing or non-object")
+for shot_name in (
+    "shot-narrow-obsidian.png",
+    "shot-wide-vellum.png",
+    "shot-compact-amber.png",
+    "shot-untrusted-live.png",
+):
+    shot_p = ev_dir / shot_name
+    if not shot_p.is_file() or shot_p.is_symlink():
+        die(f"missing or symlinked M4.5a screenshot: {shot_p}")
+    raw_bytes = shot_p.read_bytes()
+    if len(raw_bytes) <= 10_000 or not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        die(f"invalid or truncated PNG screenshot: {shot_p} (bytes={len(raw_bytes)})")
+    expected_shot_sha = shot_shas.get(shot_name)
+    actual_shot_sha = hashlib.sha256(raw_bytes).hexdigest()
+    if not is_sha256(expected_shot_sha) or expected_shot_sha != actual_shot_sha:
+        die(f"case3_trace.screenshot_sha256['{shot_name}'] ({expected_shot_sha!r}) disagrees with on-disk PNG ({actual_shot_sha})")
+
+if enforce_bin_sha == "1":
+    def compute_companion_sources_sha256(comp_dir: Path) -> str:
+        h = hashlib.sha256()
+        repo_root = comp_dir.resolve().parent.parent
+        entries = []
+        for rel in ("Cargo.toml", "Cargo.lock", "VERSION", "scripts/bundle-app.sh"):
+            p = comp_dir / rel
+            if p.is_file():
+                entries.append((f"companion/{rel}", p))
+        for sub in ("src", "Resources"):
+            d = comp_dir / sub
+            if d.is_dir():
+                for p in sorted(d.rglob("*")):
+                    if p.is_file() and not p.name.startswith("."):
+                        entries.append((f"companion/{p.relative_to(comp_dir).as_posix()}", p))
+        proto_dir = repo_root / "crates" / "callyard-protocol"
+        if (proto_dir / "Cargo.toml").is_file():
+            entries.append(("callyard-protocol/Cargo.toml", proto_dir / "Cargo.toml"))
+        if (proto_dir / "src").is_dir():
+            for p in sorted((proto_dir / "src").rglob("*")):
+                if p.is_file() and not p.name.startswith("."):
+                    entries.append((f"callyard-protocol/{p.relative_to(proto_dir).as_posix()}", p))
+        entries = sorted(set(entries), key=lambda kv: kv[0])
+        for rel, p in entries:
+            h.update(rel.encode("utf-8"))
+            h.update(b"\x00")
+            h.update(p.read_bytes())
+            h.update(b"\x00")
+        return h.hexdigest()
+
+    bin_path = Path("target/debug/callyard")
+    if not bin_path.is_file():
+        die(f"built binary missing at {bin_path} for M4.5a provenance verification")
+    built_bin_sha = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+    if ref_prov["callyard_bin_sha256"] != built_bin_sha:
+        die(f"observations.callyard_bin_sha256 ({ref_prov['callyard_bin_sha256']}) disagrees with built {bin_path} ({built_bin_sha})")
+
+    probe_path = Path("probes/m45a/live-companion-phase-a.py")
+    if not probe_path.is_file():
+        die(f"missing M4.5a live probe script at {probe_path}")
+    cur_probe_sha = hashlib.sha256(probe_path.read_bytes()).hexdigest()
+    if ref_prov["probe_script_sha256"] != cur_probe_sha:
+        die(f"observations.probe_script_sha256 ({ref_prov['probe_script_sha256']}) disagrees with {probe_path} ({cur_probe_sha})")
+
+    cur_sources_sha = compute_companion_sources_sha256(Path("apps/callyard-companion"))
+    if ref_prov["companion_sources_sha256"] != cur_sources_sha:
+        die(f"observations.companion_sources_sha256 ({ref_prov['companion_sources_sha256']}) disagrees with live apps/callyard-companion sources ({cur_sources_sha}); re-bundle & re-probe required")
+
+    driver_bin = Path("apps/callyard-companion/target/debug/callyard-companion")
+    if not driver_bin.is_file():
+        die(f"missing debug driver Companion executable at {driver_bin}")
+    cur_driver_sha = hashlib.sha256(driver_bin.read_bytes()).hexdigest()
+    if ref_prov["companion_driver_bin_sha256"] != cur_driver_sha:
+        die(f"observations.companion_driver_bin_sha256 ({ref_prov['companion_driver_bin_sha256']}) disagrees with built {driver_bin} ({cur_driver_sha})")
+
+    if platform.system() == "Darwin":
+        comp_path = Path(companion_bin_str)
+        if not comp_path.is_file() or comp_path.is_symlink():
+            die(f"installed CallyardCompanion executable missing or symlinked at {comp_path}")
+        installed_sha = hashlib.sha256(comp_path.read_bytes()).hexdigest()
+        if ref_prov["companion_signed_installed_sha256"] != installed_sha:
+            die(f"observations.companion_signed_installed_sha256 ({ref_prov['companion_signed_installed_sha256']}) disagrees with installed binary ({installed_sha})")
+
+        if manifest_override:
+            manifest_path = Path(manifest_override)
+        elif len(comp_path.parents) >= 3 and comp_path.parents[2].name.endswith(".app"):
+            manifest_path = Path(str(comp_path.parents[2]) + ".manifest.json")
+        else:
+            manifest_path = comp_path.parent / "CallyardCompanion.app.manifest.json"
+        if not manifest_path.is_file() or manifest_path.is_symlink():
+            die(f"missing CallyardCompanion build manifest at {manifest_path}")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("bundle_identifier") != "dev.callyard.companion":
+            die(f"companion manifest unexpected bundle_identifier: {manifest.get('bundle_identifier')!r}")
+        if manifest.get("entitlement_bytes") != 0:
+            die(f"companion manifest entitlement_bytes must be 0, got {manifest.get('entitlement_bytes')!r}")
+        if manifest.get("hardened_runtime") is not True:
+            die(f"companion manifest hardened_runtime must be true, got {manifest.get('hardened_runtime')!r}")
+        if manifest.get("companion_sources_sha256") != cur_sources_sha:
+            die("companion manifest companion_sources_sha256 disagrees with live apps/callyard-companion sources")
+        if manifest.get("signed_installed_bin_sha256") != installed_sha:
+            die("companion manifest signed_installed_bin_sha256 disagrees with installed executable")
+        m_feats = manifest.get("release_artifact_features")
+        if not isinstance(m_feats, dict) or "callyard-companion" not in m_feats or "gpui-kit" not in m_feats:
+            die(f"companion manifest release_artifact_features missing callyard-companion/gpui-kit: {m_feats!r}")
+        for crate_name, flist in m_feats.items():
+            if not isinstance(flist, list) or (set(flist) & forbidden_feats):
+                die(f"companion manifest release_artifact_features['{crate_name}'] contains forbidden features: {flist!r}")
+
+        raw_rel = Path("apps/callyard-companion/target/release/callyard-companion")
+        if not raw_rel.is_file():
+            die(f"missing raw Companion release executable at {raw_rel}")
+        raw_sha = hashlib.sha256(raw_rel.read_bytes()).hexdigest()
+        if manifest.get("raw_release_bin_sha256") != raw_sha or ref_prov["companion_raw_release_sha256"] != raw_sha:
+            die("companion raw_release_bin_sha256 diverges from built release executable")
+
+    print(
+        f"    M4.5a live 6-way provenance verified: callyard={built_bin_sha[:12]}.. "
+        f"companion_signed={ref_prov['companion_signed_installed_sha256'][:12]}.. "
+        f"sources={cur_sources_sha[:12]}.. driver={cur_driver_sha[:12]}.. "
+        f"probe={cur_probe_sha[:12]}.."
+    )
+else:
+    print(f"    M4.5a historical live 6-way provenance verified (target={target_ms}; disk binary match enforced on m4.5a only)")
+PY
+}
+
+check_m45a() {
+  echo "==> [M4.5a] Hierarchical groups (V5), operator mailbox, Companion auth & Phase A gpui-kit UI"
+  require_accepted_adr "0012"
+  require_nonempty_file "docs/SIDEBAR_DESIGN_SPEC.md"
+  require_nonempty_file "docs/milestones/M4.5a-companion-core-ui-and-groups.md"
+  require_nonempty_file "docs/milestones/M4.5b-magnetic-docking-and-layouts.md"
+  require_nonempty_file "apps/callyard-companion/Cargo.toml"
+  require_nonempty_file "apps/callyard-companion/Cargo.lock"
+  require_nonempty_file "apps/callyard-companion/scripts/bundle-app.sh"
+  require_executable_probes "probes/m45a" live-companion-phase-a.py
+
+  echo "==> [M4.5a] Root workspace zero-GUI isolation check (cargo tree)"
+  local tree_out
+  tree_out="$(cargo tree --workspace)" || fail "cargo tree --workspace failed"
+  if printf '%s\n' "$tree_out" | grep -Eq 'gpui-kit|gpui |gpui-pre|tray-icon'; then
+    fail "root headless Cargo workspace unexpectedly depends on GUI crate (gpui/gpui-kit/tray-icon)"
+  fi
+
+  require_executed_tests callyard-protocol "" 23 "callyard-protocol"
+  require_executed_tests callyard-store "" 7 "callyard-store"
+  require_executed_tests callyard-daemon "m45a_groups_" 8 "callyard-daemon::m45a_groups_"
+  require_executed_tests callyard-cli "" 13 "callyard-cli"
+
+  echo "==> [M4.5a] Excluded child workspace apps/callyard-companion fmt, clippy & gpui_kit tests"
+  (cd apps/callyard-companion && cargo fmt --all -- --check)
+  (cd apps/callyard-companion && cargo clippy --all-targets -- -D warnings)
+  (cd apps/callyard-companion && cargo clippy --all-targets --features test-support -- -D warnings)
+  (cd apps/callyard-companion && cargo clippy --all-targets --features driver -- -D warnings)
+
+  local comp_out
+  comp_out="$(cd apps/callyard-companion && cargo test -q --features test-support 2>&1)" || {
+    echo "$comp_out" >&2
+    fail "apps/callyard-companion cargo test --features test-support failed"
+  }
+  TEST_OUT="$comp_out" python3 - <<'PY' || fail "apps/callyard-companion executed test check failed"
+import os, re, sys
+text = os.environ["TEST_OUT"]
+matches = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", text)
+if not matches:
+    print("FAIL: no cargo test summary found for apps/callyard-companion", file=sys.stderr)
+    sys.exit(1)
+passed = sum(int(p) for p, _, _ in matches)
+failed = sum(int(f) for _, f, _ in matches)
+ignored = sum(int(i) for _, _, i in matches)
+if failed > 0 or ignored > 0 or passed < 12:
+    print(f"FAIL: apps/callyard-companion tests had passed={passed}, failed={failed}, ignored={ignored} (expected >=12 passed, 0 failed, 0 ignored)", file=sys.stderr)
+    sys.exit(1)
+PY
+
+  local enforce_bin_sha="0"
+  if [[ "${MILESTONE:-m4.5a}" == "m4.5a" ]]; then
+    enforce_bin_sha="1"
+    cargo build -q -p callyard-cli
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      local comp_app="${HOME}/.local/share/callyard/CallyardCompanion.app"
+      [[ -d "$comp_app" && ! -L "$comp_app" ]] || fail "missing or symlinked installed CallyardCompanion.app: $comp_app"
+      codesign --verify --deep --strict "$comp_app" || fail "CallyardCompanion.app strict deep codesign failed"
+      local ent_out
+      ent_out="$(codesign -d --entitlements - "$comp_app" 2>/dev/null)" || fail "codesign -d --entitlements failed for $comp_app"
+      [[ -z "$ent_out" ]] || fail "CallyardCompanion.app must have zero entitlements"
+    fi
+  fi
+  validate_m45a_live_results_json "docs/evidence/M4.5a/live-results.json" "docs/evidence/M4.5a" "$enforce_bin_sha" "${MILESTONE:-m4.5a}"
+  check_evidence_redacted
+}
+
+check_m45b() {
+  echo "==> [M4.5b] Magnetic host docking, ambient edge sliver & Vorssaint-plus layouts"
+  require_nonempty_file "docs/milestones/M4.5b-magnetic-docking-and-layouts.md"
+  validate_live_results_json "docs/evidence/M4.5b/live-results.json" "docs/evidence/M4.5b" 2
+  check_evidence_redacted
+}
+
 check_m5() {
   echo "==> [M5] agy plugin, pi/omp/opencode TS adapters (tsc + bun test) & 6-harness matrix"
   require_nonempty_file "adapters/agy-plugin/hooks.json"
@@ -2811,23 +3174,29 @@ case "$MILESTONE" in
   m4)
     check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4
     ;;
+  m4.5a)
+    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a
+    ;;
+  m4.5b)
+    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a; check_m45b
+    ;;
   m5)
-    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m5
+    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a; check_m45b; check_m5
     ;;
   m6)
-    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m5; check_m6
+    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a; check_m45b; check_m5; check_m6
     ;;
   m7a)
-    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m5; check_m6; check_m7a
+    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a; check_m45b; check_m5; check_m6; check_m7a
     ;;
   m7b)
-    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m5; check_m6; check_m7a; check_m7b
+    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a; check_m45b; check_m5; check_m6; check_m7a; check_m7b
     ;;
   m7c)
-    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m5; check_m6; check_m7a; check_m7b; check_m7c
+    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a; check_m45b; check_m5; check_m6; check_m7a; check_m7b; check_m7c
     ;;
   m7d)
-    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m5; check_m6; check_m7a; check_m7b; check_m7c; check_m7d
+    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a; check_m45b; check_m5; check_m6; check_m7a; check_m7b; check_m7c; check_m7d
     ;;
   *)
     fail "unknown milestone '$MILESTONE'"

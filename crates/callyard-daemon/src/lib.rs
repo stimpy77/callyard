@@ -7,6 +7,7 @@
 
 pub mod auth;
 pub mod broker;
+pub mod companion_auth;
 pub mod event_runner;
 pub mod launchd;
 pub mod plugin_http;
@@ -21,6 +22,12 @@ pub use auth::{
     ActionClass, AuthDecision, GuardrailState, OperatorSurface, Principal, authorize_control_action,
 };
 pub use broker::{Broker, BrokerConfig, Clock, SocketChannel, SystemClock};
+pub use companion_auth::{
+    CompanionSigningPolicy, EXPECTED_COMPANION_BUNDLE_NAME, EXPECTED_COMPANION_EXE_NAME,
+    EXPECTED_COMPANION_SIGNING_ID, EnrolledCompanionTrust, StaticCompanionInfo,
+    VerifiedCompanionPeer, default_companion_bundle_path, inspect_static_companion_bundle,
+    is_forbidden_temp_path, validate_bundle_filesystem_hygiene, verify_dynamic_companion_peer,
+};
 pub use event_runner::{
     DEFAULT_EVENT_STREAM_CAPACITY, EVENT_RUNNER_DEPTH_ENV, EventCommandRunner, EventStreamHub,
     EventStreamSubscriber, MAX_CONCURRENT_EVENT_CMDS, MAX_EVENT_CMD_QUEUE, MAX_EVENT_CMD_RETRIES,

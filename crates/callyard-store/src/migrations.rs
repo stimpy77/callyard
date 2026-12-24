@@ -26,10 +26,10 @@ use uuid::Uuid;
 
 use crate::error::StoreError;
 
-/// Current Callyard SQLite schema version (`M4`: v4 adds sleep-aware `request_obligations`
-/// reminder tracking & historical `closed_reason`, plus durable `alerts` audit/coalescing/
-/// rate-cap/click-to-focus records and alert/quiet-hours defaults).
-pub const SCHEMA_VERSION: i64 = 4;
+/// Current Callyard SQLite schema version (`M4.5a`: v5 adds hierarchical `groups` &
+/// composite-FK `group_members`, `memberships.display_order`, durable `operator_mailbox`,
+/// `alerts.dismissed_at`, and structured confirmation display/surface metadata per `ADR-0012`).
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// Default plaintext history retention window in days (`ADR-0004`).
 pub const DEFAULT_RETENTION_DAYS: u32 = 30;
@@ -156,6 +156,9 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     }
     if current < 4 {
         apply_v4(&tx)?;
+    }
+    if current < 5 {
+        apply_v5(&tx)?;
     }
 
     tx.commit()?;
@@ -626,5 +629,149 @@ fn apply_v4(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
         "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '4')",
         [],
     )?;
+    Ok(())
+}
+
+const V5_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS groups (
+    group_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    parent_group_id TEXT NULL REFERENCES groups(group_id),
+    display_order INTEGER NOT NULL DEFAULT 0,
+    revision INTEGER NOT NULL DEFAULT 1,
+    description TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_groups_parent_order
+    ON groups(parent_group_id, display_order, name);
+
+CREATE TABLE IF NOT EXISTS group_members (
+    group_id TEXT NOT NULL REFERENCES groups(group_id),
+    conversation_id TEXT NOT NULL,
+    membership_epoch INTEGER NOT NULL,
+    display_order INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (conversation_id, membership_epoch),
+    FOREIGN KEY (conversation_id, membership_epoch) REFERENCES memberships(conversation_id, epoch)
+);
+CREATE INDEX IF NOT EXISTS idx_group_members_group_order
+    ON group_members(group_id, display_order, conversation_id);
+
+ALTER TABLE memberships ADD COLUMN display_order INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS operator_mailbox (
+    msg_id TEXT PRIMARY KEY REFERENCES messages(msg_id) ON DELETE CASCADE,
+    parent_msg_id TEXT,
+    sender_conv_id TEXT,
+    sender_epoch INTEGER,
+    sender_name TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    read_at INTEGER,
+    dismissed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_operator_mailbox_unread
+    ON operator_mailbox(dismissed_at, read_at, received_at);
+
+ALTER TABLE alerts ADD COLUMN dismissed_at INTEGER;
+
+ALTER TABLE pending_confirmations ADD COLUMN display_json TEXT;
+ALTER TABLE pending_confirmations ADD COLUMN initiator_surface TEXT NOT NULL DEFAULT 'outside_terminal';
+ALTER TABLE pending_confirmations ADD COLUMN approver_surface TEXT;
+ALTER TABLE pending_confirmations ADD COLUMN decision_reason TEXT;
+";
+
+fn apply_v5(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute_batch(V5_SCHEMA_SQL)?;
+
+    // Backfill `dismissed_at` on pre-V5 alerts so historical alerts from the 30-day retention
+    // window do not inflate the new V5 `Attention` badge (`M6`).
+    tx.execute(
+        "UPDATE alerts SET dismissed_at = created_at WHERE dismissed_at IS NULL",
+        [],
+    )?;
+
+    // Expire legacy V4 pending/confirmed confirmations that lack the mandatory V5 structured
+    // display payload (`ADR-0012` §5, `B4`).
+    tx.execute(
+        "UPDATE pending_confirmations
+         SET status = 'expired'
+         WHERE status IN ('pending', 'confirmed')
+           AND display_json IS NULL",
+        [],
+    )?;
+
+    // Preserve historical message sender attribution while migrating any pre-existing live
+    // memberships whose name collides with the newly reserved `operator`/`callyard` names (`B7`).
+    let colliding: Vec<(String, i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT conversation_id, epoch, name
+             FROM memberships
+             WHERE status IN ('active', 'offline')
+               AND LOWER(name) IN ('operator', 'callyard')",
+        )?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for (cid, epoch, old_name) in colliding {
+        let short_suffix: String = cid
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(6)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let base = format!(
+            "legacy-{}-{}",
+            old_name.to_ascii_lowercase(),
+            if short_suffix.is_empty() {
+                epoch.to_string()
+            } else {
+                short_suffix
+            }
+        );
+        let mut replacement = base.clone();
+        let mut attempt = 1u32;
+        while tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memberships WHERE status IN ('active', 'offline') AND name = ?1)",
+            [&replacement],
+            |r| r.get::<_, bool>(0),
+        )? {
+            attempt += 1;
+            replacement = format!("{base}-{attempt}");
+        }
+        tx.execute(
+            "UPDATE memberships SET name = ?1
+             WHERE conversation_id = ?2 AND epoch = ?3",
+            rusqlite::params![replacement, cid, epoch],
+        )?;
+    }
+
+    let defaults: &[(&str, &str)] = &[("companion_trust_json", ""), ("companion_trust_gen", "0")];
+    for (k, v) in defaults {
+        tx.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES (?1, ?2)",
+            [k, v],
+        )?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '5')",
+        [],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn init_v4_schema_for_test(conn: &mut Connection) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );",
+    )?;
+    apply_v1(&tx)?;
+    apply_v2(&tx)?;
+    apply_v3(&tx)?;
+    apply_v4(&tx)?;
+    tx.commit()?;
     Ok(())
 }

@@ -1134,7 +1134,12 @@ fn parse_plugin_slash_args(args: &[String]) -> Option<RpcMethod> {
         }
         "focus" => {
             let member_name = args.get(1)?.clone();
-            Some(RpcMethod::FocusMember { member_name })
+            Some(RpcMethod::FocusMember {
+                member_name,
+                expected_conversation_id: None,
+                expected_membership_epoch: None,
+                expected_attachment_gen: None,
+            })
         }
         _ => None,
     }

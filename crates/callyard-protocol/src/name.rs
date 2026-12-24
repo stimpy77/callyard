@@ -9,8 +9,14 @@ pub const MAX_NAME_LEN: usize = 32;
 /// Maximum length of a short message, event, or `brb` run ID (without display `#`).
 pub const MAX_SHORT_ID_LEN: usize = 16;
 
-/// Reserved broadcast target that can never be registered as a member name.
+/// Reserved broadcast target that can never be registered as a member or group name.
 pub const RESERVED_BROADCAST_NAME: &str = "all";
+
+/// Reserved operator principal name (`ADR-0012` §6 — cannot be registered as a member or group).
+pub const RESERVED_OPERATOR_NAME: &str = "operator";
+
+/// Reserved system prefix (`ADR-0012` §6 — cannot be registered as a member or group).
+pub const RESERVED_SYSTEM_NAME: &str = "callyard";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum NameError {
@@ -20,6 +26,10 @@ pub enum NameError {
     TooLong(String),
     #[error("name `all` is reserved for broadcasts and cannot be a member name")]
     ReservedAll,
+    #[error(
+        "name `{0}` is reserved for Callyard system/operator identity and cannot be registered"
+    )]
+    ReservedSystem(String),
     #[error(
         "invalid name `{0}`: must start with ASCII lowercase letter or digit and contain only `a-z`, `0-9`, `-`, or `_`"
     )]
@@ -56,7 +66,7 @@ pub fn parse_short_id(raw: &str) -> Result<String, NameError> {
     Ok(stripped.to_ascii_lowercase())
 }
 
-/// Validates a member name slug (`[a-z0-9][a-z0-9_-]{0,31}` and not `all`).
+/// Validates a member name slug (`[a-z0-9][a-z0-9_-]{0,31}` and not `all`/`operator`/`callyard`).
 pub fn validate_member_name(raw: &str) -> Result<String, NameError> {
     if raw.is_empty() {
         return Err(NameError::Empty);
@@ -64,11 +74,21 @@ pub fn validate_member_name(raw: &str) -> Result<String, NameError> {
     if raw.eq_ignore_ascii_case(RESERVED_BROADCAST_NAME) {
         return Err(NameError::ReservedAll);
     }
+    if raw.eq_ignore_ascii_case(RESERVED_OPERATOR_NAME)
+        || raw.eq_ignore_ascii_case(RESERVED_SYSTEM_NAME)
+    {
+        return Err(NameError::ReservedSystem(raw.to_ascii_lowercase()));
+    }
     if raw.len() > MAX_NAME_LEN {
         return Err(NameError::TooLong(raw.to_string()));
     }
     validate_slug(raw)?;
     Ok(raw.to_string())
+}
+
+/// Validates a hierarchical group name slug (shares the unified `@target` namespace with member names).
+pub fn validate_group_name(raw: &str) -> Result<String, NameError> {
+    validate_member_name(raw)
 }
 
 fn validate_slug(raw: &str) -> Result<(), NameError> {
@@ -204,6 +224,20 @@ mod tests {
         assert_eq!(validate_member_name(""), Err(NameError::Empty));
         assert_eq!(validate_member_name("all"), Err(NameError::ReservedAll));
         assert_eq!(validate_member_name("ALL"), Err(NameError::ReservedAll));
+        assert_eq!(
+            validate_member_name("operator"),
+            Err(NameError::ReservedSystem("operator".to_string()))
+        );
+        assert_eq!(
+            validate_member_name("Operator"),
+            Err(NameError::ReservedSystem("operator".to_string()))
+        );
+        assert_eq!(
+            validate_member_name("callyard"),
+            Err(NameError::ReservedSystem("callyard".to_string()))
+        );
+        assert_eq!(validate_group_name("backend"), Ok("backend".to_string()));
+        assert!(validate_group_name("operator").is_err());
         assert!(matches!(
             validate_member_name("Security"),
             Err(NameError::InvalidSyntax(_))

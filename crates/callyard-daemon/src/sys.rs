@@ -138,11 +138,23 @@ pub fn process_cmdline(pid: u32) -> Option<String> {
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!s.is_empty()).then_some(s)
 }
-/// Kernel-verified Unix domain socket peer identity.
+/// Kernel-verified Unix domain socket peer identity (`LOCAL_PEERCRED` + `LOCAL_PEERPID` +
+/// macOS `LOCAL_PEERTOKEN` audit token for Companion verification per `ADR-0012`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerCreds {
     pub uid: u32,
     pub pid: u32,
+    pub audit_token: Option<[u32; 8]>,
+}
+
+impl PeerCreds {
+    pub const fn new(uid: u32, pid: u32) -> Self {
+        Self {
+            uid,
+            pid,
+            audit_token: None,
+        }
+    }
 }
 
 /// Device/inode identity of the verified `0700` runtime socket directory (used to detect
@@ -213,6 +225,24 @@ pub trait OperatorProbe: Send + Sync {
     /// `CallyardNotifier.app` outside `/tmp` with zero coding-agent ancestors (`M4-02`).
     fn is_notifier_callback(&self, pid: u32) -> bool {
         is_pid_notifier_callback(pid)
+    }
+
+    /// Statically inspects an installed `CallyardCompanion.app` bundle for enrollment (`ADR-0012` §4).
+    fn inspect_companion_bundle(
+        &self,
+        bundle_path: &Path,
+    ) -> Result<crate::companion_auth::StaticCompanionInfo, String> {
+        crate::companion_auth::inspect_static_companion_bundle(bundle_path)
+    }
+
+    /// Dynamically verifies a connected UDS peer against an enrolled `CallyardCompanion.app` trust
+    /// record using `LOCAL_PEERTOKEN` + `SecCodeCheckValidity` + `cdhash` (`ADR-0012` §4).
+    fn check_companion_peer(
+        &self,
+        peer: PeerCreds,
+        enrolled: &crate::companion_auth::EnrolledCompanionTrust,
+    ) -> Result<crate::companion_auth::VerifiedCompanionPeer, String> {
+        crate::companion_auth::verify_dynamic_companion_peer(peer, enrolled)
     }
 }
 
@@ -442,6 +472,7 @@ pub fn default_state_dir() -> PathBuf {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCreds> {
+    const LOCAL_PEERTOKEN: libc::c_int = 0x006;
     let fd = stream.as_raw_fd();
 
     let mut cred: libc::xucred = unsafe { std::mem::zeroed() };
@@ -488,9 +519,29 @@ pub fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCreds> {
         )
     })?;
 
+    let mut audit_token = [0u32; 8];
+    let mut token_len = libc::socklen_t::try_from(std::mem::size_of::<[u32; 8]>()).unwrap_or(0);
+    // SAFETY: `fd` is a live Unix socket descriptor; `audit_token` is a valid 32-byte writable buffer.
+    let rc_token = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_LOCAL,
+            LOCAL_PEERTOKEN,
+            (&raw mut audit_token).cast::<libc::c_void>(),
+            &raw mut token_len,
+        )
+    };
+    let audit_token_opt = if rc_token == 0 && token_len as usize == std::mem::size_of::<[u32; 8]>()
+    {
+        Some(audit_token)
+    } else {
+        None
+    };
+
     Ok(PeerCreds {
         uid: cred.cr_uid,
         pid: pid_u32,
+        audit_token: audit_token_opt,
     })
 }
 
@@ -515,7 +566,7 @@ pub fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCreds> {
     }
     let pid = u32::try_from(cred.pid)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative SO_PEERCRED pid"))?;
-    Ok(PeerCreds { uid: cred.uid, pid })
+    Ok(PeerCreds::new(cred.uid, pid))
 }
 
 /// Ensures `dir` exists as a safe, owner-only `0700` non-symlink directory verified via
@@ -794,8 +845,21 @@ fn verify_current_process_operator_terminal() -> OperatorTerminalVerdict {
     }
 }
 
-/// Server-side fail-closed operator-terminal verification for a peer UDS client PID (`ADR-0007`, `H-E`).
+/// Server-side fail-closed operator-terminal verification for a peer UDS client PID (`ADR-0007`, `H-E`, `L1`).
 fn verify_peer_pid_operator_terminal(peer_pid: u32) -> OperatorTerminalVerdict {
+    // Reject the Companion executable on the `OutsideTerminal` path even if launched from a
+    // terminal with stdio attached (`L1`): Companion MUST authenticate via enrolled LaunchServices
+    // `OperatorSurface::Companion` so it can never bypass the Companion allowlist or revocation!
+    if let Some(exe) = process_executable_path(peer_pid) {
+        let exe_str = exe.to_string_lossy();
+        let exe_name = exe.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if exe_name == "callyard-companion" || exe_str.contains("CallyardCompanion.app/") {
+            return OperatorTerminalVerdict::denied(
+                process_parent_pid(peer_pid).unwrap_or(0),
+                "CallyardCompanion executable cannot authenticate as OutsideTerminal; use enrolled LaunchServices Companion auth",
+            );
+        }
+    }
     let Some((parent_pid, tty, _comm)) = ps_pid_info(peer_pid) else {
         return OperatorTerminalVerdict::denied(0, "failed to inspect peer process via ps");
     };
@@ -934,7 +998,7 @@ pub fn parse_ps_ww_eww_env_keys(ww_stdout: &str, eww_stdout: &str) -> Result<Vec
     Ok(keys)
 }
 
-fn check_pid_env_clean(pid: u32) -> Result<(), String> {
+pub(crate) fn check_pid_env_clean(pid: u32) -> Result<(), String> {
     let pid_str = pid.to_string();
     let ww = Command::new("/bin/ps")
         .args(["ww", "-p", &pid_str])
@@ -994,7 +1058,7 @@ fn verify_pid_fds_match_tty(pid: u32, expected_dev: &str) -> bool {
     fd0_ok && fd1_ok
 }
 
-fn collect_ancestry_nodes(start_pid: u32) -> Result<Vec<AncestryNode>, String> {
+pub(crate) fn collect_ancestry_nodes(start_pid: u32) -> Result<Vec<AncestryNode>, String> {
     let mut nodes = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut cur = start_pid;

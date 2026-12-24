@@ -2,7 +2,7 @@
 //! cold-start `--dangerously-skip-guardrails` authorization, and per-principal ACLs
 //! (`ADR-0004`, `ADR-0007`, `ADR-0008`, `ADR-0009`).
 
-use callyard_protocol::{ErrorCode, GuardrailMode, RpcError};
+use callyard_protocol::{ErrorCode, GuardrailMode, RpcError, RpcMethod};
 use callyard_store::Store;
 
 use crate::sys::OperatorProbe;
@@ -16,6 +16,12 @@ pub enum OperatorSurface {
     ClaudeComposer {
         conversation_id: String,
         attachment_id: String,
+    },
+    /// Enrolled, kernel-verified `CallyardCompanion.app` desktop companion (`ADR-0012` §4).
+    Companion {
+        cdhash: String,
+        bundle_path: String,
+        trust_generation: u64,
     },
 }
 
@@ -52,10 +58,15 @@ impl Principal {
     /// Stable principal key used to scope `idempotency_ops (caller_principal, op_id)`.
     ///
     /// Uses `session:{conversation_id}` for both `JoinedRoot` and `UnjoinedRoot` so
-    /// `joinas` and `leave` retries remain strictly idempotent across membership transitions (`H7`).
+    /// `joinas` and `leave` retries remain strictly idempotent across membership transitions (`H7`),
+    /// and separates `operator:companion` from outside-terminal `"operator"` (`ADR-0012` §5).
     pub fn idempotency_key(&self) -> String {
         match self {
-            Self::Operator { .. } => "operator".to_string(),
+            Self::Operator {
+                surface: OperatorSurface::Companion { .. },
+                ..
+            } => "operator:companion".to_string(),
+            Self::Operator { .. } => "operator:terminal".to_string(),
             Self::JoinedRoot {
                 conversation_id, ..
             }
@@ -67,6 +78,25 @@ impl Principal {
                 attachment_id,
                 ..
             } => format!("hook:{conversation_id}:{attachment_id}"),
+        }
+    }
+
+    pub const fn surface_name(&self) -> &'static str {
+        match self {
+            Self::Operator {
+                surface: OperatorSurface::OutsideTerminal,
+                ..
+            } => "outside_terminal",
+            Self::Operator {
+                surface: OperatorSurface::ClaudeComposer { .. },
+                ..
+            } => "claude_composer",
+            Self::Operator {
+                surface: OperatorSurface::Companion { .. },
+                ..
+            } => "companion",
+            Self::JoinedRoot { .. } | Self::UnjoinedRoot { .. } => "agent",
+            Self::Hook { .. } => "hook",
         }
     }
 
@@ -84,6 +114,41 @@ impl Principal {
         )
     }
 
+    pub const fn is_companion(&self) -> bool {
+        matches!(
+            self,
+            Self::Operator {
+                surface: OperatorSurface::Companion { .. },
+                ..
+            }
+        )
+    }
+
+    pub const fn companion_trust_generation(&self) -> Option<u64> {
+        match self {
+            Self::Operator {
+                surface:
+                    OperatorSurface::Companion {
+                        trust_generation, ..
+                    },
+                ..
+            } => Some(*trust_generation),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` for operator surfaces authorized to read live yard watch snapshots and
+    /// event streams (verified outside terminal OR enrolled kernel-verified Companion, `ADR-0012`).
+    pub const fn is_watch_operator(&self) -> bool {
+        matches!(
+            self,
+            Self::Operator {
+                surface: OperatorSurface::OutsideTerminal | OperatorSurface::Companion { .. },
+                ..
+            }
+        )
+    }
+
     pub const fn is_local_root(&self) -> bool {
         matches!(self, Self::JoinedRoot { .. } | Self::UnjoinedRoot { .. })
     }
@@ -91,6 +156,55 @@ impl Principal {
     pub const fn is_joined_root(&self) -> bool {
         matches!(self, Self::JoinedRoot { .. })
     }
+}
+
+/// Explicit, fail-closed RPC allowlist for `OperatorSurface::Companion` (`ADR-0012` §4, `I2`).
+///
+/// High-impact host controls (`Purge`, `GuardrailsSet`, `EventCmdAdd/Remove`, `BrbStart`,
+/// `CompanionTrust`, `RecordExternalIntent`, `ConfigSetRetentionDays`, `SetUrgentAllowed`,
+/// etc.) are NEVER callable from Companion!
+pub const fn companion_rpc_allowed(method: &RpcMethod) -> bool {
+    matches!(
+        method,
+        RpcMethod::Ping
+            | RpcMethod::DaemonStatus
+            | RpcMethod::ConfigList
+            | RpcMethod::ConfigGet { .. }
+            | RpcMethod::List
+            | RpcMethod::ListOwed { .. }
+            | RpcMethod::Find { .. }
+            | RpcMethod::Show { .. }
+            | RpcMethod::OpLookup { .. }
+            | RpcMethod::WatchSnapshot
+            | RpcMethod::StreamEvents { .. }
+            | RpcMethod::PollEvents { .. }
+            | RpcMethod::Send { .. }
+            | RpcMethod::SendValidated { .. }
+            | RpcMethod::PreviewRecipients { .. }
+            | RpcMethod::Reply { .. }
+            | RpcMethod::Pause { .. }
+            | RpcMethod::Resume { .. }
+            | RpcMethod::SetMute { .. }
+            | RpcMethod::SetDnd { .. }
+            | RpcMethod::SetQuietHours { .. }
+            | RpcMethod::SetAlertConfig { .. }
+            | RpcMethod::DismissAlert { .. }
+            | RpcMethod::MarkOperatorReplyRead { .. }
+            | RpcMethod::FocusMember { .. }
+            | RpcMethod::FocusAlert { .. }
+            | RpcMethod::BrbStatus { .. }
+            | RpcMethod::BrbCancel { .. }
+            | RpcMethod::GetConfirmationDetail { .. }
+            | RpcMethod::ConfirmDecision { .. }
+            | RpcMethod::RevokeConfirmation { .. }
+            | RpcMethod::CompanionTrustStatus
+            | RpcMethod::CreateGroup { .. }
+            | RpcMethod::UpdateGroup { .. }
+            | RpcMethod::DeleteGroup { .. }
+            | RpcMethod::SetGroupMembers { .. }
+            | RpcMethod::ReorderGroups { .. }
+            | RpcMethod::ListGroups
+    )
 }
 
 /// Action categories matching the locked `ADR-0004` permissions table.

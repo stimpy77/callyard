@@ -129,6 +129,11 @@ pub enum SurfaceValidity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FocusOutcome {
     Focused,
+    /// Host selected the target pane/session internally, but could not raise an interactive OS
+    /// window/client (e.g. detached `tmux` server or headless `rex` session without GUI client) (`I10`).
+    SelectedWindowNotRaised {
+        detail: String,
+    },
     StaleSurface {
         reason: String,
         resume_cmd: Option<String>,
@@ -1058,7 +1063,15 @@ mod tests {
             host.validate(&loc).expect("validate live tmux"),
             SurfaceValidity::Live(_)
         ));
-        assert_eq!(host.focus(&loc).expect("focus tmux"), FocusOutcome::Focused);
+        // Isolated headless tmux server has 0 attached clients, so focus honestly reports
+        // `SelectedWindowNotRaised` rather than falsely claiming an OS window was raised (`I10`).
+        assert!(
+            matches!(
+                host.focus(&loc).expect("focus tmux"),
+                FocusOutcome::SelectedWindowNotRaised { .. }
+            ),
+            "detached tmux focus should report SelectedWindowNotRaised"
+        );
         assert!(matches!(
             host.notify_normal(&loc, "t", "b").expect("notify"),
             NotifyNormalOutcome::FallbackRequired { .. }

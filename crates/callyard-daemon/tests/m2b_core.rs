@@ -206,10 +206,7 @@ struct SessionCreds {
 
 impl SessionCreds {
     fn peer(&self) -> PeerCreds {
-        PeerCreds {
-            uid: current_euid(),
-            pid: self.pid,
-        }
+        PeerCreds::new(current_euid(), self.pid)
     }
 
     fn next_tool_use_id(&self) -> String {
@@ -289,10 +286,7 @@ impl SessionCreds {
 }
 
 fn op_peer(pid: u32) -> PeerCreds {
-    PeerCreds {
-        uid: current_euid(),
-        pid,
-    }
+    PeerCreds::new(current_euid(), pid)
 }
 
 fn register_only(
@@ -306,10 +300,7 @@ fn register_only(
     let reg = broker
         .handle_request_on(
             SocketChannel::Hook,
-            PeerCreds {
-                uid: current_euid(),
-                pid: root_pid,
-            },
+            PeerCreds::new(current_euid(), root_pid),
             &RpcRequest::new(
                 None,
                 CallerClaim::default(),
@@ -2379,6 +2370,7 @@ fn m2b_execve_safe_non_shell_literal_punctuation_recursion_skip_retry_and_operat
 
     let my_pid = std::process::id();
     let mut cfg = ServerConfig::with_dirs(rt_dir.clone(), st_dir);
+    cfg.notifier = Some(Arc::new(callyard_notify::NoopNotifier));
     cfg.broker_config = BrokerConfig {
         dangerously_skip_guardrails: false,
         operator_probe: Arc::new(MockProbe::with_operator_pids(&[my_pid])),
@@ -4289,6 +4281,7 @@ fn m2b_acl_round1_audit_regressions_yolo_idempotency_confirm_dedup_paging_holds_
     let st_dir = tmp_tr.path().join("st-m5");
     let my_pid = std::process::id();
     let mut cfg = ServerConfig::with_dirs(rt_dir, st_dir);
+    cfg.notifier = Some(Arc::new(callyard_notify::NoopNotifier));
     cfg.broker_config = BrokerConfig {
         dangerously_skip_guardrails: false,
         operator_probe: Arc::new(MockProbe::with_operator_pids(&[my_pid])),

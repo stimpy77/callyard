@@ -9,7 +9,8 @@ use callyard_harnesses::{
 };
 use callyard_protocol::{
     DEFAULT_INLINE_BODY_LIMIT, DeliveryStatus, MessageType, RestartCause, format_agent_brb_notice,
-    format_incoming_message, format_join_event, format_operator_notice, sha256_hex,
+    format_incoming_message, format_join_event, format_operator_incoming_message,
+    format_operator_notice, sha256_hex,
 };
 use callyard_store::{ClaimedDelivery, DeliveryLane, Store, StoreError};
 use uuid::Uuid;
@@ -249,6 +250,9 @@ pub enum StepOutcome {
 /// Callback reconciling macOS sleep/wake clock offsets before expiry/dispatch (`H4`).
 pub type SleepReconcilerFn = Arc<dyn Fn() -> Result<(), StoreError> + Send + Sync>;
 
+/// Callback notifying the monotonic committed-`event_log` publisher after a SQLite delivery commit (`B8`).
+pub type EventCommitNotifierFn = Arc<dyn Fn() + Send + Sync>;
+
 /// Crash-safe 1-envelope-per-submission delivery worker.
 pub struct DeliveryWorker {
     store: Arc<Store>,
@@ -259,6 +263,7 @@ pub struct DeliveryWorker {
     has_custom_clock: bool,
     probe: Arc<dyn OperatorProbe>,
     sleep_reconciler: Option<SleepReconcilerFn>,
+    event_notifier: Option<EventCommitNotifierFn>,
     lane_filter: Option<DeliveryLane>,
     claim_owner: String,
     daemon_gen: i64,
@@ -284,6 +289,7 @@ impl DeliveryWorker {
             has_custom_clock: false,
             probe: Arc::new(OsOperatorProbe),
             sleep_reconciler: None,
+            event_notifier: None,
             lane_filter: None,
             claim_owner: claim_owner.into(),
             daemon_gen,
@@ -402,6 +408,20 @@ impl DeliveryWorker {
     pub const fn with_lane_filter(mut self, lane: Option<DeliveryLane>) -> Self {
         self.lane_filter = lane;
         self
+    }
+
+    /// Registers a post-commit wakeup callback draining committed `event_log` rows into live
+    /// subscribers (`ADR-0012` §8, `B8`).
+    #[must_use]
+    pub fn with_event_notifier(mut self, notifier: EventCommitNotifierFn) -> Self {
+        self.event_notifier = Some(notifier);
+        self
+    }
+
+    fn notify_events(&self) {
+        if let Some(ref cb) = self.event_notifier {
+            cb();
+        }
     }
 
     /// Claims and processes at most ONE envelope (`1:1` per submission, no v1 batching).
@@ -524,6 +544,7 @@ impl DeliveryWorker {
                 delivery_id: dispatch.delivery_id,
             });
         }
+        self.notify_events();
 
         if !self.hooks.after_attempting_commit(&dispatch) {
             drop(permit);
@@ -603,7 +624,10 @@ impl DeliveryWorker {
         // Fallback safety (`Medium 7`): if persisting the primary attempt outcome failed
         // unexpectedly, try settling the row to `unknown` so the lane never stays stuck in `attempting`.
         let final_status = match persist_res {
-            Ok(status) => status,
+            Ok(status) => {
+                self.notify_events();
+                status
+            }
             Err(err) => {
                 let _ = self.store.record_attempt_unknown(
                     &dispatch.delivery_id,
@@ -611,6 +635,7 @@ impl DeliveryWorker {
                     &format!("failed to persist primary attempt outcome: {err}"),
                     finish_now,
                 );
+                self.notify_events();
                 return Err(err);
             }
         };
@@ -634,6 +659,18 @@ pub fn build_dispatch(claimed: &ClaimedDelivery) -> DeliveryDispatch {
         }
     } else if claimed.msg_type == MessageType::Event {
         format_join_event(&claimed.sender_name, &claimed.short_id, &claimed.body)
+    } else if claimed.sender_conv_id.is_none() {
+        // Operator-origin ordinary mail (Info / Request / Reply) preserves canonical
+        // `callyard operator #id type N:` framing so Claude envelope extraction & SHA-256
+        // correlation stay 100% intact (`ADR-0012` §6, `I4`).
+        format_operator_incoming_message(
+            &claimed.short_id,
+            claimed.msg_type,
+            claimed.reply_to_short_id.as_deref(),
+            &claimed.other_recipients,
+            &claimed.body,
+            DEFAULT_INLINE_BODY_LIMIT,
+        )
     } else {
         format_incoming_message(
             &claimed.sender_name,

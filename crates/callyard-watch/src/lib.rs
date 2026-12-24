@@ -230,7 +230,16 @@ impl WatchState {
                     | "alert_delivery_completed"
                     | "alert_coalesced"
                     | "alert_suppressed"
+                    | "alert_dismissed"
                     | "attachment_state_changed"
+                    | "group_changed"
+                    | "confirmation_created"
+                    | "confirmation_resolved"
+                    | "operator_reply_received"
+                    | "companion_trust_updated"
+                    | "delivery_accepted"
+                    | "delivery_unknown"
+                    | "obligation_owed"
                     | "brb_started"
                     | "brb_replied"
                     | "brb_cancelled"
@@ -951,6 +960,8 @@ mod tests {
                     last_seen_at: 1050,
                     dnd_until: Some(2000),
                     urgent_allowed: true,
+                    display_order: 0,
+                    group_id: None,
                 },
                 MemberSummary {
                     name: "frontend".to_string(),
@@ -974,6 +985,8 @@ mod tests {
                     last_seen_at: 1020,
                     dnd_until: None,
                     urgent_allowed: false,
+                    display_order: 1,
+                    group_id: None,
                 },
             ],
             total_members: 2,
@@ -1013,6 +1026,7 @@ mod tests {
                 coalesced_count: 1,
                 target_host_kind: Some("cmux2".to_string()),
                 target_resume_cmd: Some("claude --resume sess-1".to_string()),
+                dismissed_at: None,
                 created_at: 1040,
             }],
             recent_events: vec![EventLogEntry {
@@ -1022,6 +1036,17 @@ mod tests {
                 created_at: 1000,
             }],
             latest_seq: 42,
+            groups: Vec::new(),
+            total_groups: 0,
+            groups_truncated: false,
+            pending_confirmations: Vec::new(),
+            total_pending_confirmations: 0,
+            pending_confirmations_truncated: false,
+            operator_mailbox: Vec::new(),
+            operator_mailbox_truncated: false,
+            unread_operator_replies: 0,
+            attention_total_count: 1,
+            companion_trusted: false,
         }
     }
 

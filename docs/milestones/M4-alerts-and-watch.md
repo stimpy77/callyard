@@ -1,6 +1,6 @@
 # Milestone M4 — Full Alerts, Swift Notifier, `callyard watch`, DND & Open Requests (`owed`)
 
-- **Status:** `AWAITING_REVIEW`
+- **Status:** `APPROVED`
 - **Spec Step:** Build Order Step 4 (+ locked `ADR-0001` & `ADR-0004` refinements)
 - **Predecessor Tag:** `milestone/m3`
 - **Target Tag:** `milestone/m4`
@@ -67,7 +67,7 @@ Must pass:
   1. **Configurable alert sound default:** `alerts.urgent_sound` defaults to `"default"` (macOS system default sound), accepts any system sound name, custom audio file path, or `"none"`, and has zero hardcoded coupling to `Sosumi` across code, CLI flags, docs, or tests. Live probes verified non-default `Glass.aiff`.
   2. **Signed Swift bundle provenance manifest (`H8`):** Because `adapters/swift-notifier/scripts/bundle-app.sh` ad-hoc signs the copied binary inside `~/.local/share/callyard/CallyardNotifier.app` (outside `/tmp`, 0-byte entitlements), the raw `.build/release/CallyardNotifier` digest differs from the signed installed binary digest. `bundle-app.sh` writes `~/.local/share/callyard/CallyardNotifier.app.manifest.json` beside the bundle (keeping `codesign --verify --deep --strict` sealed), and `scripts/verify-milestone.sh m4` verifies both digests through the manifest.
   3. **Independent cross-vendor audit (5 rounds):** Audited across Rounds 1, 4, and 5 with Anthropic `claude-opus-5-6` (`xhigh` / `high`) and Rounds 2–3 with OpenAI `gpt-6.3-astra` (`xhigh`, until ChatGPT Plus usage cap mid-Round 3), reaching **`VERDICT: APPROVE`** on Round 5 with all blocking/medium findings resolved (including duration-aware `NSSound` paired-audio settle window, durable SQLite alert recovery & live pre-dispatch recheck, `surface_lock -> DispatchBarrier` `focus_validated` serialization, pure read-only `watch` snapshot & obsolete-event discard, `AttachmentStateUpdate` no-op event suppression, and strict phase-equality verifier gates). Non-blocking low notes for `M5`/`M6`: add a fault-injection unit test and growing backoff delay for permanent DB errors in the alert dispatcher; optionally track `last_hook_seen_at` separately if future liveness needs unchanged-state heartbeats.
-- **Operator Sign-Off:** `PENDING`
+- **Operator Sign-Off:** `APPROVED` (2026-12-24 — Jon signed off on `milestone/m4` and authorized the Post-`M4` Companion Sidebar + Menu Bar MVP (`M4.5a` / `M4.5b`) prior to `M5`)
 
 ---
 

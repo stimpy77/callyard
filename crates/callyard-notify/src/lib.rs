@@ -84,6 +84,10 @@ pub struct ConfirmationNotice {
     pub binding_sha256: String,
     pub summary: String,
     pub timeout_secs: u64,
+    /// When `true` (Companion enrolled or truncated high-impact payload like `brb_then` /
+    /// `event_cmd_add`), the banner offers `Review` + `Deny` only and NEVER `Approve` (`ADR-0012` §5).
+    #[serde(default)]
+    pub review_only: bool,
 }
 
 /// Basic human notification payload (`M2b-01`).
@@ -268,6 +272,15 @@ pub trait NotifierBackend: Send + Sync {
 
     /// Presents an interactive OOB confirmation prompt bound to `notice.binding_sha256`.
     fn prompt_confirmation(&self, notice: &ConfirmationNotice) -> ConfirmationOutcome;
+
+    /// Returns `true` iff this backend can present interactive OOB confirmation banners on this host.
+    fn supports_interactive_confirmation(&self) -> bool {
+        false
+    }
+
+    /// Best-effort asynchronous withdrawal of a previously delivered notification or confirmation
+    /// banner once resolved elsewhere (e.g. Companion UI or terminal `callyard confirm`, `I1`).
+    fn withdraw_notification(&self, _id: &str) {}
 }
 
 /// Default no-op notifier used in headless tests or when no local notifier is configured.
@@ -452,7 +465,7 @@ impl MacOsSwiftNotifier {
 
     /// Builds the fixed `execve` argument vector for an OOB confirmation prompt.
     pub fn build_confirm_argv(&self, notice: &ConfirmationNotice) -> Vec<String> {
-        vec![
+        let mut argv = vec![
             "confirm".to_string(),
             "--id".to_string(),
             notice.confirmation_id.clone(),
@@ -468,7 +481,11 @@ impl MacOsSwiftNotifier {
             self.urgent_sound.as_cli_arg(),
             "--timeout-sec".to_string(),
             notice.timeout_secs.clamp(5, 300).to_string(),
-        ]
+        ];
+        if notice.review_only {
+            argv.push("--review-only".to_string());
+        }
+        argv
     }
 
     /// Parses and verifies the structured JSON confirmation response against the expected
@@ -497,6 +514,12 @@ impl MacOsSwiftNotifier {
         }
         match parsed.decision.as_deref() {
             Some("approved") => {
+                if expected.review_only {
+                    return ConfirmationOutcome::Unavailable(
+                        "notifier banner approval refused for review-only confirmation (`ADR-0012` §5)"
+                            .to_string(),
+                    );
+                }
                 if parsed.confirmation_id.as_deref() == Some(expected.confirmation_id.as_str())
                     && parsed.binding_sha256.as_deref() == Some(expected.binding_sha256.as_str())
                 {
@@ -510,6 +533,9 @@ impl MacOsSwiftNotifier {
                     )
                 }
             }
+            Some("review") => ConfirmationOutcome::Unavailable(
+                "operator chose Review in Companion/terminal".to_string(),
+            ),
             Some("denied" | "dismissed") => ConfirmationOutcome::Denied,
             Some("timeout") => ConfirmationOutcome::TimedOut,
             other => ConfirmationOutcome::Unavailable(format!(
@@ -867,6 +893,11 @@ fn drain_single_notify_pipe<R: Read>(
 }
 
 impl NotifierBackend for MacOsSwiftNotifier {
+    fn supports_interactive_confirmation(&self) -> bool {
+        validate_non_temp_bundle_path(&self.app_bundle_path).is_ok()
+            && self.executable_path().is_file()
+    }
+
     fn send_alert(&self, alert: &BasicAlert) -> NotifyDispatchOutcome {
         let argv = self.build_alert_argv(alert);
         let route = match alert.urgency {
@@ -967,6 +998,14 @@ impl NotifierBackend for MacOsSwiftNotifier {
             std::time::Duration::from_secs(notice.timeout_secs.clamp(5, 300).saturating_add(10));
         self.prompt_confirmation_with_timeout(notice, hard_timeout)
     }
+
+    fn withdraw_notification(&self, id: &str) {
+        if id.trim().is_empty() {
+            return;
+        }
+        let argv = vec!["withdraw".to_string(), "--id".to_string(), id.to_string()];
+        let _ = self.run_bounded_exec(&argv, Duration::from_secs(3));
+    }
 }
 
 #[cfg(test)]
@@ -1056,11 +1095,25 @@ mod tests {
             binding_sha256: "deadbeef0011".to_string(),
             summary: "add event command $(touch /tmp/pwn)".to_string(),
             timeout_secs: 45,
+            review_only: false,
         };
         let c_argv = notifier.build_confirm_argv(&notice);
         assert_eq!(c_argv[0], "confirm");
         assert!(c_argv.contains(&"Ping.aiff".to_string()));
         assert!(c_argv.contains(&"deadbeef0011".to_string()));
+        assert!(!c_argv.contains(&"--review-only".to_string()));
+
+        let mut ro_notice = notice.clone();
+        ro_notice.review_only = true;
+        let ro_argv = notifier.build_confirm_argv(&ro_notice);
+        assert!(ro_argv.contains(&"--review-only".to_string()));
+        assert!(matches!(
+            MacOsSwiftNotifier::parse_confirm_response(
+                r#"{"confirmationId":"cfm-abc123","bindingSha256":"deadbeef0011","decision":"approved"}"#,
+                &ro_notice,
+            ),
+            ConfirmationOutcome::Unavailable(_)
+        ));
 
         // Matching binding approves; tampered binding or mismatched ID fails closed!
         let ok_json = r#"{"confirmationId":"cfm-abc123","bindingSha256":"deadbeef0011","decision":"approved"}"#;
