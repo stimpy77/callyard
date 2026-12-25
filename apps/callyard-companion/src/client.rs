@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use callyard_protocol::{
     CallerClaim, ConfirmationDecisionKind, ErrorCode, EventStreamPacket, MessageType, RpcError,
@@ -161,6 +161,25 @@ impl CompanionClient {
         }
     }
 
+    pub fn preview_reply(
+        &self,
+        target_short_id: String,
+        extra_recipients: Vec<String>,
+    ) -> Result<callyard_protocol::RecipientPreviewView, ClientError> {
+        match self.call(
+            false,
+            RpcMethod::PreviewReply {
+                target_short_id,
+                extra_recipients,
+            },
+        )? {
+            RpcResult::RecipientPreview(p) => Ok(p),
+            _ => Err(ClientError::Offline(
+                "unexpected response to PreviewReply".to_string(),
+            )),
+        }
+    }
+
     pub fn send_validated(
         &self,
         op_id: String,
@@ -185,14 +204,16 @@ impl CompanionClient {
         op_id: String,
         target_short_id: String,
         body: String,
+        expected_recipient_digest: Option<String>,
     ) -> Result<RpcResult, ClientError> {
         self.call_with_op_id(
             Some(op_id),
-            RpcMethod::Reply {
+            RpcMethod::ReplyValidated {
                 target_short_id,
                 body,
                 note: None,
                 extra_recipients: Vec::new(),
+                expected_recipient_digest,
             },
         )
     }
@@ -371,6 +392,8 @@ impl CompanionClient {
         group_id: String,
         conversation_ids: Vec<String>,
         expected_revision: i64,
+        expected_members: Vec<callyard_protocol::ExpectedMemberMove>,
+        expected_source_group_revisions: Vec<(String, i64)>,
     ) -> Result<RpcResult, ClientError> {
         self.call(
             true,
@@ -378,6 +401,8 @@ impl CompanionClient {
                 group_id,
                 conversation_ids,
                 expected_revision,
+                expected_members,
+                expected_source_group_revisions,
             },
         )
     }
@@ -482,13 +507,27 @@ impl IncrementalFrameReader {
     }
 }
 
+/// Controls how a `WatchSnapshot` interacts with the contiguous live stream cursor (`H2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotSyncMode {
+    /// First connection (or DB reset where `latest_seq` moved backward): initializes the stream
+    /// cursor from `snapshot.latest_seq` and clears any prior gap notice.
+    InitialConnect,
+    /// Routine mutation/keepalive/reconnect reconciliation: updates durable collections and merges
+    /// `recent_events`, NEVER jumping `stream_cursor_seq` over queued stream events or clearing gaps.
+    Reconcile,
+    /// Explicit user-requested resync (`Resync Now` / Command Palette): acknowledges any active
+    /// gap notice and advances `stream_cursor_seq` to `snapshot.latest_seq`.
+    ExplicitGapResync,
+}
+
 /// Messages pushed from the background UDS stream worker into the GPUI UI thread.
 #[derive(Debug, Clone)]
 pub enum DaemonUpdate {
     Snapshot {
         snapshot: Box<WatchSnapshot>,
         capabilities: Vec<String>,
-        clear_gap: bool,
+        sync_mode: SnapshotSyncMode,
     },
     Packet(EventStreamPacket),
     UntrustedOrRevoked {
@@ -502,18 +541,27 @@ pub enum DaemonUpdate {
 /// Control handle for the background `WatchSnapshot` + `StreamEvents` UDS worker thread.
 pub struct StreamHandle {
     shutdown: Arc<AtomicBool>,
-    resync_requested: Arc<AtomicBool>,
+    refresh_requested: Arc<AtomicBool>,
+    gap_resync_requested: Arc<AtomicBool>,
     reconnect_now: Arc<AtomicBool>,
 }
 
 impl StreamHandle {
-    pub fn request_resync(&self) {
-        self.resync_requested.store(true, Ordering::SeqCst);
+    /// Requests a routine durable snapshot reconciliation WITHOUT advancing `stream_cursor_seq`
+    /// or dismissing any active sequence-gap banner (`H2`).
+    pub fn request_refresh(&self) {
+        self.refresh_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Requests an explicit user-initiated gap resync (`Resync Now`), advancing the stream cursor
+    /// and acknowledging any displayed gap notice (`H2`).
+    pub fn request_gap_resync(&self) {
+        self.gap_resync_requested.store(true, Ordering::SeqCst);
     }
 
     pub fn request_reconnect(&self) {
         self.reconnect_now.store(true, Ordering::SeqCst);
-        self.resync_requested.store(true, Ordering::SeqCst);
+        self.refresh_requested.store(true, Ordering::SeqCst);
     }
 
     pub fn shutdown(&self) {
@@ -532,17 +580,26 @@ impl Drop for StreamHandle {
 pub fn spawn_daemon_stream(client: CompanionClient) -> (StreamHandle, Receiver<DaemonUpdate>) {
     let (tx, rx) = mpsc::channel();
     let shutdown = Arc::new(AtomicBool::new(false));
-    let resync_requested = Arc::new(AtomicBool::new(false));
+    let refresh_requested = Arc::new(AtomicBool::new(false));
+    let gap_resync_requested = Arc::new(AtomicBool::new(false));
     let reconnect_now = Arc::new(AtomicBool::new(false));
 
     let handle = StreamHandle {
         shutdown: Arc::clone(&shutdown),
-        resync_requested: Arc::clone(&resync_requested),
+        refresh_requested: Arc::clone(&refresh_requested),
+        gap_resync_requested: Arc::clone(&gap_resync_requested),
         reconnect_now: Arc::clone(&reconnect_now),
     };
 
     thread::spawn(move || {
-        run_stream_loop(&client, &tx, &shutdown, &resync_requested, &reconnect_now);
+        run_stream_loop(
+            &client,
+            &tx,
+            &shutdown,
+            &refresh_requested,
+            &gap_resync_requested,
+            &reconnect_now,
+        );
     });
 
     (handle, rx)
@@ -553,11 +610,13 @@ fn run_stream_loop(
     client: &CompanionClient,
     tx: &Sender<DaemonUpdate>,
     shutdown: &AtomicBool,
-    resync_requested: &AtomicBool,
+    refresh_requested: &AtomicBool,
+    gap_resync_requested: &AtomicBool,
     reconnect_now: &AtomicBool,
 ) {
     let backoffs_ms: [u64; 3] = [1000, 2000, 5000];
     let mut backoff_idx = 0usize;
+    let mut last_stream_seq: Option<i64> = None;
 
     while !shutdown.load(Ordering::SeqCst) {
         reconnect_now.store(false, Ordering::SeqCst);
@@ -618,12 +677,25 @@ fn run_stream_loop(
         };
 
         backoff_idx = 0;
-        let after_seq = snap.latest_seq;
+        // On initial connect (or if the database was reset backward), anchor the stream cursor
+        // at `snap.latest_seq`. On reconnect to the same timeline, resume `StreamEvents` from the
+        // last contiguous sequence so the daemon replays every missed event or emits an explicit
+        // `EventStreamPacket::Gap` for any pruned backlog (`H2`).
+        let is_initial_or_reset = last_stream_seq.is_none_or(|prev| snap.latest_seq < prev);
+        let (sync_mode, after_seq) = if is_initial_or_reset {
+            last_stream_seq = Some(snap.latest_seq);
+            (SnapshotSyncMode::InitialConnect, snap.latest_seq)
+        } else {
+            (
+                SnapshotSyncMode::Reconcile,
+                last_stream_seq.unwrap_or(snap.latest_seq),
+            )
+        };
         if tx
             .send(DaemonUpdate::Snapshot {
                 snapshot: Box::new(snap),
                 capabilities,
-                clear_gap: true,
+                sync_mode,
             })
             .is_err()
         {
@@ -659,7 +731,9 @@ fn run_stream_loop(
                 if let Some(err) = resp.error {
                     if matches!(
                         err.code,
-                        ErrorCode::NotOperatorTerminal | ErrorCode::Unauthorized
+                        ErrorCode::NotOperatorTerminal
+                            | ErrorCode::Unauthorized
+                            | ErrorCode::Forbidden
                     ) {
                         let _ = tx.send(DaemonUpdate::UntrustedOrRevoked {
                             reason: err.message,
@@ -683,82 +757,160 @@ fn run_stream_loop(
         }
 
         // Read stream packets with short read timeout using a stateful incremental frame reader so
-        // partial bytes arriving across a 350ms timeout NEVER discard or desync the stream (`L11`).
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+        // partial bytes arriving across a timeout NEVER discard or desync the stream (`L11`).
+        // Coalesce burst refreshes (`H6`), retry failed refreshes (`M1`), and periodically reconcile
+        // so Companion can never remain indefinitely stale!
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
         let mut frame_reader = IncrementalFrameReader::new();
-        while !shutdown.load(Ordering::SeqCst) && !reconnect_now.load(Ordering::SeqCst) {
-            if resync_requested.swap(false, Ordering::SeqCst)
-                && let Ok(fresh) = client.fetch_watch_snapshot()
-            {
-                let _ = tx.send(DaemonUpdate::Snapshot {
-                    snapshot: Box::new(fresh),
-                    capabilities: Vec::new(),
-                    clear_gap: true,
-                });
+        let mut pending_refresh = false;
+        let mut pending_gap_resync = false;
+        let mut last_refresh_at = Instant::now();
+        let mut last_refresh_attempt_at = Instant::now();
+        let mut consecutive_refresh_failures = 0u32;
+
+        'stream_loop: while !shutdown.load(Ordering::SeqCst)
+            && !reconnect_now.load(Ordering::SeqCst)
+        {
+            if refresh_requested.swap(false, Ordering::SeqCst) {
+                pending_refresh = true;
+            }
+            if gap_resync_requested.swap(false, Ordering::SeqCst) {
+                pending_refresh = true;
+                pending_gap_resync = true;
             }
 
-            match frame_reader.try_read_next::<EventStreamPacket>(&mut stream) {
-                Ok(Some(pkt)) => {
-                    let needs_refresh = match &pkt {
-                        EventStreamPacket::Gap { .. } => true,
-                        EventStreamPacket::Event(ev) => matches!(
-                            ev.event_kind.as_str(),
-                            "member_joined"
-                                | "member_left"
-                                | "member_renamed"
-                                | "member_described"
-                                | "member_dnd_changed"
-                                | "member_dnd_expired"
-                                | "member_urgent_acl_changed"
-                                | "group_changed"
-                                | "confirmation_created"
-                                | "confirmation_resolved"
-                                | "operator_reply_received"
-                                | "alert_sent"
-                                | "alert_dismissed"
-                                | "alert_delivery_completed"
-                                | "obligation_owed"
-                                | "message_replied"
-                                | "attachment_state_changed"
-                                | "yard_paused"
-                                | "yard_resumed"
-                                | "alerts_mute_changed"
-                                | "guardrails_changed"
-                                | "brb_started"
-                                | "brb_replied"
-                                | "brb_cancelled"
-                                | "brb_proceeded"
-                                | "companion_trust_updated"
-                        ),
-                        EventStreamPacket::Keepalive { .. } => false,
-                    };
-                    if tx.send(DaemonUpdate::Packet(pkt)).is_err() {
-                        return;
+            // Drain up to 128 immediately available packets before triggering a coalesced snapshot
+            // refresh so a 64-recipient burst issues ONE refresh instead of 65 (`H6`).
+            let mut drained_any = false;
+            for _ in 0..128 {
+                match frame_reader.try_read_next::<EventStreamPacket>(&mut stream) {
+                    Ok(Some(pkt)) => {
+                        drained_any = true;
+                        match &pkt {
+                            EventStreamPacket::Event(ev) => {
+                                last_stream_seq =
+                                    Some(last_stream_seq.map_or(ev.seq, |cur| cur.max(ev.seq)));
+                            }
+                            EventStreamPacket::Gap {
+                                last_missed_seq, ..
+                            } => {
+                                last_stream_seq = Some(
+                                    last_stream_seq
+                                        .map_or(*last_missed_seq, |cur| cur.max(*last_missed_seq)),
+                                );
+                            }
+                            EventStreamPacket::Keepalive { .. } => {}
+                        }
+                        let needs_refresh = match &pkt {
+                            EventStreamPacket::Gap { .. } => true,
+                            EventStreamPacket::Event(ev) => matches!(
+                                ev.event_kind.as_str(),
+                                "member_joined"
+                                    | "member_left"
+                                    | "member_renamed"
+                                    | "member_described"
+                                    | "member_dnd_changed"
+                                    | "member_dnd_expired"
+                                    | "member_urgent_acl_changed"
+                                    | "member_reclaimed"
+                                    | "session_ended"
+                                    | "group_changed"
+                                    | "confirmation_created"
+                                    | "confirmation_resolved"
+                                    | "confirmation_consumed"
+                                    | "operator_reply_received"
+                                    | "operator_reply_updated"
+                                    | "alert_sent"
+                                    | "alert_dismissed"
+                                    | "alert_delivery_completed"
+                                    | "obligation_owed"
+                                    | "message_replied"
+                                    | "attachment_state_changed"
+                                    | "yard_paused"
+                                    | "yard_resumed"
+                                    | "alerts_mute_changed"
+                                    | "guardrails_changed"
+                                    | "brb_started"
+                                    | "brb_replied"
+                                    | "brb_cancelled"
+                                    | "brb_proceeded"
+                                    | "companion_trust_updated"
+                            ),
+                            EventStreamPacket::Keepalive { .. } => {
+                                last_refresh_at.elapsed() >= Duration::from_secs(15)
+                            }
+                        };
+                        if needs_refresh {
+                            pending_refresh = true;
+                        }
+                        if tx.send(DaemonUpdate::Packet(pkt)).is_err() {
+                            return;
+                        }
                     }
-                    if needs_refresh && let Ok(fresh) = client.fetch_watch_snapshot() {
-                        let _ = tx.send(DaemonUpdate::Snapshot {
-                            snapshot: Box::new(fresh),
-                            capabilities: Vec::new(),
-                            clear_gap: false,
-                        });
+                    Ok(None) => break,
+                    Err(err) => {
+                        // Check immediately if trust was revoked vs daemon offline (`B1`).
+                        match client.fetch_watch_snapshot() {
+                            Err(ClientError::UntrustedOrRevoked(reason)) => {
+                                let _ = tx.send(DaemonUpdate::UntrustedOrRevoked { reason });
+                            }
+                            _ => {
+                                let _ = tx.send(DaemonUpdate::Offline {
+                                    reason: format!("event stream closed ({err})"),
+                                });
+                            }
+                        }
+                        break 'stream_loop;
                     }
                 }
-                Ok(None) => {
-                    // Normal poll timeout with any partial frame bytes safely preserved in `frame_reader`.
-                }
-                Err(err) => {
-                    // Check immediately if trust was revoked vs daemon offline (`B1`).
-                    match client.fetch_watch_snapshot() {
-                        Err(ClientError::UntrustedOrRevoked(reason)) => {
-                            let _ = tx.send(DaemonUpdate::UntrustedOrRevoked { reason });
+            }
+
+            if !drained_any && last_refresh_at.elapsed() >= Duration::from_secs(15) {
+                pending_refresh = true;
+            }
+
+            let refresh_wait_ms =
+                250u64.saturating_mul(1u64 << consecutive_refresh_failures.min(4));
+            if pending_refresh
+                && (consecutive_refresh_failures == 0
+                    || last_refresh_attempt_at.elapsed() >= Duration::from_millis(refresh_wait_ms))
+            {
+                last_refresh_attempt_at = Instant::now();
+                match client.fetch_watch_snapshot() {
+                    Ok(fresh) => {
+                        pending_refresh = false;
+                        let explicit_gap = std::mem::take(&mut pending_gap_resync);
+                        if explicit_gap {
+                            last_stream_seq = Some(
+                                last_stream_seq
+                                    .map_or(fresh.latest_seq, |cur| cur.max(fresh.latest_seq)),
+                            );
                         }
-                        _ => {
-                            let _ = tx.send(DaemonUpdate::Offline {
-                                reason: format!("event stream closed ({err})"),
-                            });
+                        consecutive_refresh_failures = 0;
+                        last_refresh_at = Instant::now();
+                        if tx
+                            .send(DaemonUpdate::Snapshot {
+                                snapshot: Box::new(fresh),
+                                capabilities: Vec::new(),
+                                sync_mode: if explicit_gap {
+                                    SnapshotSyncMode::ExplicitGapResync
+                                } else {
+                                    SnapshotSyncMode::Reconcile
+                                },
+                            })
+                            .is_err()
+                        {
+                            return;
                         }
                     }
-                    break;
+                    Err(ClientError::UntrustedOrRevoked(reason)) => {
+                        let _ = tx.send(DaemonUpdate::UntrustedOrRevoked { reason });
+                        break 'stream_loop;
+                    }
+                    Err(_) => {
+                        consecutive_refresh_failures =
+                            consecutive_refresh_failures.saturating_add(1);
+                    }
                 }
             }
         }
@@ -772,5 +924,265 @@ fn sleep_interruptible(dur: Duration, shutdown: &AtomicBool, wake: &AtomicBool) 
             return;
         }
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::AtomicUsize;
+
+    fn minimal_snapshot(latest_seq: i64, recent_seqs: &[i64]) -> WatchSnapshot {
+        WatchSnapshot {
+            machine_id: "tardis".to_string(),
+            daemon_gen: 1,
+            guardrails_mode: callyard_protocol::GuardrailMode::Standard,
+            persisted_guardrails_mode: callyard_protocol::GuardrailMode::Standard,
+            process_yolo_override: false,
+            paused: false,
+            paused_reason: None,
+            alerts_muted: false,
+            alerts_muted_until: None,
+            quiet_hours: None,
+            quiet_hours_active: false,
+            urgent_sound: "default".to_string(),
+            members: Vec::new(),
+            total_members: 0,
+            members_truncated: false,
+            open_owed: Vec::new(),
+            total_open_owed: 0,
+            open_owed_truncated: false,
+            active_brb: None,
+            recent_alerts: Vec::new(),
+            alerts_truncated: false,
+            recent_events: recent_seqs
+                .iter()
+                .map(|&seq| callyard_protocol::EventLogEntry {
+                    seq,
+                    event_kind: "message_sent".to_string(),
+                    payload: serde_json::json!({ "seq": seq }),
+                    created_at: 1000 + seq,
+                })
+                .collect(),
+            latest_seq,
+            groups: Vec::new(),
+            total_groups: 0,
+            groups_truncated: false,
+            pending_confirmations: Vec::new(),
+            total_pending_confirmations: 0,
+            pending_confirmations_truncated: false,
+            operator_mailbox: Vec::new(),
+            operator_mailbox_truncated: false,
+            unread_operator_replies: 0,
+            attention_total_count: 0,
+            companion_trusted: true,
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn h2_stream_worker_resumes_from_last_contiguous_seq_and_surfaces_pruned_gaps() {
+        let short_tag = &Uuid::now_v7().simple().to_string()[..8];
+        let dir = PathBuf::from("/tmp").join(format!("cyrd-h2-{short_tag}"));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let sock_path = dir.join("broker.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock uds");
+        let stream_after_seqs: Arc<std::sync::Mutex<Vec<i64>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&stream_after_seqs);
+        let stream_connects = Arc::new(AtomicUsize::new(0));
+        let connects_srv = Arc::clone(&stream_connects);
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop_srv);
+        let snap_calls = Arc::new(AtomicUsize::new(0));
+        let snap_srv = Arc::clone(&snap_calls);
+
+        let srv = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_flag.load(Ordering::SeqCst) {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let _ = conn.set_nonblocking(false);
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = conn.set_write_timeout(Some(Duration::from_secs(2)));
+                let Ok(req) = read_frame::<_, RpcRequest>(&mut conn) else {
+                    continue;
+                };
+                match req.method {
+                    RpcMethod::Ping => {
+                        let resp = RpcResponse::success(
+                            req.op_id,
+                            RpcResult::Pong {
+                                daemon_gen: 1,
+                                guardrails_mode: callyard_protocol::GuardrailMode::Standard,
+                                persisted_guardrails_mode:
+                                    callyard_protocol::GuardrailMode::Standard,
+                                capabilities: vec!["groups_v1".to_string()],
+                            },
+                        );
+                        let _ = write_frame(&mut conn, &resp);
+                    }
+                    RpcMethod::WatchSnapshot => {
+                        let n = snap_srv.fetch_add(1, Ordering::SeqCst);
+                        let snap = if n == 0 {
+                            minimal_snapshot(100, &[100])
+                        } else {
+                            // Subsequent snapshots jump to 165 with only 116..=165!
+                            let recent: Vec<i64> = (116..=165).collect();
+                            minimal_snapshot(165, &recent)
+                        };
+                        let resp = RpcResponse::success(
+                            req.op_id,
+                            RpcResult::WatchSnapshot(Box::new(snap)),
+                        );
+                        let _ = write_frame(&mut conn, &resp);
+                    }
+                    RpcMethod::StreamEvents { after_seq } => {
+                        recorded.lock().unwrap().push(after_seq);
+                        let c = connects_srv.fetch_add(1, Ordering::SeqCst);
+                        let stop_conn = Arc::clone(&stop_flag);
+                        thread::spawn(move || {
+                            let init = RpcResponse::success(
+                                req.op_id,
+                                RpcResult::EventPollResult {
+                                    events: Vec::new(),
+                                    latest_seq: if c == 0 { 101 } else { 165 },
+                                    gap_dropped: 0,
+                                },
+                            );
+                            if write_frame(&mut conn, &init).is_err() {
+                                return;
+                            }
+                            if c == 0 {
+                                // First connection: emit event 101, then drop connection cleanly
+                                // (simulating transient daemon disconnect before 102..=115!).
+                                let ev101 =
+                                    EventStreamPacket::Event(callyard_protocol::EventLogEntry {
+                                        seq: 101,
+                                        event_kind: "message_sent".to_string(),
+                                        payload: serde_json::json!({ "seq": 101 }),
+                                        created_at: 1101,
+                                    });
+                                let _ = write_frame(&mut conn, &ev101);
+                                thread::sleep(Duration::from_millis(60));
+                                // Close stream to trigger reconnect!
+                            } else {
+                                // Reconnect: MUST have subscribed from `after_seq = 101` (NOT 165!).
+                                // Emit a pruned Gap 102..=110 followed by catch-up events 111..=115.
+                                let _ = write_frame(
+                                    &mut conn,
+                                    &EventStreamPacket::Gap {
+                                        dropped_count: 9,
+                                        first_missed_seq: 102,
+                                        last_missed_seq: 110,
+                                    },
+                                );
+                                for seq in 111..=115 {
+                                    let _ = write_frame(
+                                        &mut conn,
+                                        &EventStreamPacket::Event(
+                                            callyard_protocol::EventLogEntry {
+                                                seq,
+                                                event_kind: "message_sent".to_string(),
+                                                payload: serde_json::json!({ "seq": seq }),
+                                                created_at: 1000 + seq,
+                                            },
+                                        ),
+                                    );
+                                }
+                                while !stop_conn.load(Ordering::SeqCst) {
+                                    thread::sleep(Duration::from_millis(20));
+                                }
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (handle, rx) = spawn_daemon_stream(CompanionClient::new(sock_path));
+        let mut st = crate::state::CompanionState::default();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut saw_gap_and_catchup = false;
+        let mut requested_routine_refresh = false;
+        let mut saw_reconcile_keeping_gap = false;
+        let mut sent_explicit_resync = false;
+        let mut gap_cleared_after_explicit_resync = false;
+
+        while Instant::now() < deadline {
+            if let Ok(upd) = rx.recv_timeout(Duration::from_millis(50)) {
+                match upd {
+                    DaemonUpdate::Snapshot {
+                        snapshot,
+                        capabilities,
+                        sync_mode,
+                    } => {
+                        st.apply_snapshot(*snapshot, capabilities, sync_mode, now_ms(), 1000);
+                        if requested_routine_refresh
+                            && !saw_reconcile_keeping_gap
+                            && sync_mode == SnapshotSyncMode::Reconcile
+                        {
+                            // Routine Reconcile snapshot ACTUALLY applied while gap is open:
+                            // `gap_notice` MUST survive!
+                            assert!(
+                                st.gap_notice.is_some(),
+                                "H2: applied routine Reconcile snapshot must NEVER clear an unacknowledged gap"
+                            );
+                            saw_reconcile_keeping_gap = true;
+                            sent_explicit_resync = true;
+                            handle.request_gap_resync();
+                        } else if sent_explicit_resync
+                            && sync_mode == SnapshotSyncMode::ExplicitGapResync
+                            && st.gap_notice.is_none()
+                        {
+                            gap_cleared_after_explicit_resync = true;
+                            break;
+                        }
+                    }
+                    DaemonUpdate::Packet(pkt) => {
+                        st.apply_packet(pkt, now_ms());
+                        if !saw_gap_and_catchup
+                            && st.gap_notice.is_some()
+                            && st.events.iter().any(|e| e.seq == 115)
+                        {
+                            saw_gap_and_catchup = true;
+                            // Trigger routine mutation refresh FIRST and wait for its `Reconcile`
+                            // snapshot to actually arrive and be applied above!
+                            requested_routine_refresh = true;
+                            handle.request_refresh();
+                        }
+                    }
+                    DaemonUpdate::Offline { reason } => st.set_offline(reason),
+                    DaemonUpdate::UntrustedOrRevoked { reason } => st.set_untrusted(reason),
+                }
+            }
+        }
+
+        handle.shutdown();
+        stop_srv.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let afters = stream_after_seqs.lock().unwrap().clone();
+        assert!(
+            afters.len() >= 2 && afters[0] == 100 && afters[1] == 101,
+            "H2: reconnect must resume StreamEvents from last contiguous seq 101 (not snapshot tip 165), got {afters:?}"
+        );
+        assert!(
+            saw_gap_and_catchup,
+            "H2: reconnect must deliver both pruned Gap (102..=110) and catch-up events (111..=115)"
+        );
+        assert!(
+            saw_reconcile_keeping_gap,
+            "H2: routine Reconcile snapshot must arrive and preserve gap_notice before explicit resync"
+        );
+        assert!(
+            gap_cleared_after_explicit_resync,
+            "H2: explicit request_gap_resync must clear gap_notice"
+        );
     }
 }

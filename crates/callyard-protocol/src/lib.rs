@@ -15,9 +15,9 @@ pub use format::{
     build_brb_cancel_body, build_brb_countdown_body, build_brb_welcome_back_body,
     build_unplanned_restart_body, format_agent_brb_notice, format_brb_cancel_notice,
     format_brb_notice, format_brb_welcome_back, format_incoming_message, format_join_event,
-    format_operator_incoming_message, format_operator_notice, format_safe_resume_cmd,
-    format_unplanned_restart_notice, indent_continuation_lines, sanitize_inline_text,
-    truncate_body_preview,
+    format_message_envelope, format_operator_incoming_message, format_operator_notice,
+    format_safe_resume_cmd, format_unplanned_restart_notice, indent_continuation_lines,
+    sanitize_inline_text, truncate_body_preview,
 };
 pub use name::{
     NameError, RESERVED_BROADCAST_NAME, RESERVED_OPERATOR_NAME, RESERVED_SYSTEM_NAME,
@@ -27,10 +27,10 @@ pub use name::{
 pub use rpc::{
     AlertRecordView, BrbMemberView, BrbRunView, CallerClaim, CompanionTrustView,
     ConfirmationDecisionKind, ConfirmationDetailView, ConfirmationSummaryView, ErrorCode,
-    EventCmdPolicy, EventCommandSpec, EventLogEntry, EventStreamPacket, FrameError, GroupSummary,
-    InboxItem, IsolationBoundary, MAX_FRAME_BYTES, MemberSummary, OperatorMailboxEntryView,
-    OwedObligationState, OwedObligationView, PendingConfirmationPrompt, PluginAckRequest,
-    PluginCmdRequest, PluginCmdResponse, PluginHelloRequest, PluginHelloResponse,
+    EventCmdPolicy, EventCommandSpec, EventLogEntry, EventStreamPacket, ExpectedMemberMove,
+    FrameError, GroupSummary, InboxItem, IsolationBoundary, MAX_FRAME_BYTES, MemberSummary,
+    OperatorMailboxEntryView, OwedObligationState, OwedObligationView, PendingConfirmationPrompt,
+    PluginAckRequest, PluginCmdRequest, PluginCmdResponse, PluginHelloRequest, PluginHelloResponse,
     PluginOutboundEvent, RecipientDeliveryView, RecipientPreviewView, ReclaimCandidate,
     ResolvedRecipientSummary, RetentionSweepSummary, RpcError, RpcMethod, RpcRequest, RpcResponse,
     RpcResult, WatchSnapshot, canonical_command_sha256, canonical_request_digest,

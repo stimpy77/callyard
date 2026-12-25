@@ -20,6 +20,8 @@ use callyard_protocol::{
     WatchSnapshot,
 };
 
+use crate::client::SnapshotSyncMode;
+use crate::config::{CompanionConfig, DEFAULT_UI_SCALE, normalize_canvas_fps};
 use crate::theme::ThemeId;
 use crate::tray::{TrayAttentionEntry, TrayViewModel};
 
@@ -95,23 +97,34 @@ impl StreamFilter {
                     | "message_replied"
                     | "delivery_attempting"
                     | "delivery_accepted"
+                    | "delivery_retryable"
+                    | "delivery_dropped"
                     | "delivery_unknown"
             ),
             Self::Alerts => kind.starts_with("alert_"),
             Self::Owed => kind == "obligation_owed" || kind == "owed_reminder_enqueued",
-            Self::OperatorReplies => kind == "operator_reply_received",
+            Self::OperatorReplies => {
+                matches!(kind, "operator_reply_received" | "operator_reply_updated")
+            }
             Self::System => matches!(
                 kind,
                 "member_joined"
                     | "member_left"
                     | "member_renamed"
+                    | "member_described"
                     | "member_dnd_changed"
+                    | "member_dnd_expired"
+                    | "member_urgent_acl_changed"
+                    | "member_reclaimed"
+                    | "session_ended"
                     | "group_changed"
                     | "yard_paused"
                     | "yard_resumed"
+                    | "alerts_mute_changed"
                     | "guardrails_changed"
                     | "confirmation_created"
                     | "confirmation_resolved"
+                    | "confirmation_consumed"
                     | "brb_started"
                     | "brb_replied"
                     | "brb_cancelled"
@@ -201,8 +214,19 @@ pub struct TrafficPulse {
     pub is_group_wave: bool,
     pub kind: TrafficKind,
     pub short_id: Option<String>,
+    pub alert_id: Option<String>,
     pub started_at_ms: u64,
     pub duration_ms: u64,
+}
+
+/// Immutable record of an in-flight or uncertain Operator Mail submission (`H3`), preserved across
+/// Composer edits, connection transitions, and sidebar hide/reopen until its outcome is confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InFlightComposerOp {
+    pub op_id: String,
+    pub draft: String,
+    pub mode: ComposerMode,
+    pub target_tokens: Vec<String>,
 }
 
 /// Slow-reader sequence gap indicator (`Codex #7`).
@@ -296,12 +320,20 @@ pub enum RosterTreeNode {
 #[derive(Debug, Clone)]
 pub struct CompanionState {
     pub theme: ThemeId,
+    pub ui_scale: f32,
+    pub canvas_fps: u32,
+    pub compact_canvas_legend: bool,
+    pub os_reduce_motion: bool,
+    pub reduce_motion_override: Option<bool>,
     pub reduce_motion: bool,
     pub connection: ConnectionState,
     pub capabilities: Vec<String>,
     pub snapshot: Option<WatchSnapshot>,
     pub last_snapshot_at: Option<i64>,
     pub events: VecDeque<EventLogEntry>,
+    /// Independent contiguous live-stream sequence cursor (never jumped ahead by partial 50-event
+    /// `WatchSnapshot` refreshes so 64-recipient bursts lose zero events, `H6`).
+    pub stream_cursor_seq: i64,
     pub gap_notice: Option<GapNotice>,
 
     // Layout & navigation
@@ -310,6 +342,7 @@ pub struct CompanionState {
     pub attention_collapsed: bool,
     pub header_overflow_open: bool,
     pub palette_open: bool,
+    pub settings_open: bool,
     pub collapsed_groups: HashSet<String>,
 
     // Anti-misclick Attention engine (`M1`: freeze on hover OR keyboard focus, 400ms modal disarm & obsolescence)
@@ -323,8 +356,10 @@ pub struct CompanionState {
     pub modal_obsolete: bool,
     pub confirmation_detail_error: Option<String>,
 
-    // Selection & Composer (draft preserved unconditionally; `M4` reuses `pending_send_op_id`, `L8` tracks preview_failed!)
+    // Selection & Composer (draft preserved unconditionally; `H3` tracks immutable `submitted_op`,
+    // `H4` binds direct member selection to `(conv_id, membership_epoch)`, `L8` tracks `preview_failed`!)
     pub selected_member_conv_id: Option<String>,
+    pub selected_member_binding: Option<(String, i64)>,
     pub selected_group_id: Option<String>,
     pub composer_mode: ComposerMode,
     pub target_tokens: Vec<String>,
@@ -333,10 +368,14 @@ pub struct CompanionState {
     pub preview_stale_notice: Option<String>,
     pub draft_text: String,
     pub composer_sending: bool,
+    pub submitted_op: Option<InFlightComposerOp>,
     pub pending_send_op_id: Option<String>,
     pub pending_send_draft: Option<String>,
     pub uncertain_op_id: Option<String>,
+    pub op_check_in_flight: bool,
+    pub op_check_gen: u64,
     pub composer_error: Option<String>,
+    pub config_save_error: Option<String>,
 
     // Stream & Inspector
     pub stream_filter: StreamFilter,
@@ -363,18 +402,25 @@ impl CompanionState {
     pub fn new(theme: ThemeId, reduce_motion: bool) -> Self {
         Self {
             theme,
+            ui_scale: DEFAULT_UI_SCALE,
+            canvas_fps: 120,
+            compact_canvas_legend: true,
+            os_reduce_motion: reduce_motion,
+            reduce_motion_override: None,
             reduce_motion,
             connection: ConnectionState::Connecting,
             capabilities: Vec::new(),
             snapshot: None,
             last_snapshot_at: None,
             events: VecDeque::with_capacity(MAX_STREAM_EVENTS),
+            stream_cursor_seq: 0,
             gap_notice: None,
             active_tab: ActiveTab::Roster,
             canvas_collapsed: false,
             attention_collapsed: false,
             header_overflow_open: false,
             palette_open: false,
+            settings_open: false,
             collapsed_groups: HashSet::new(),
             attention_rows: Vec::new(),
             attention_first_seen: HashMap::new(),
@@ -386,6 +432,7 @@ impl CompanionState {
             modal_obsolete: false,
             confirmation_detail_error: None,
             selected_member_conv_id: None,
+            selected_member_binding: None,
             selected_group_id: None,
             composer_mode: ComposerMode::default(),
             target_tokens: Vec::new(),
@@ -394,10 +441,14 @@ impl CompanionState {
             preview_stale_notice: None,
             draft_text: String::new(),
             composer_sending: false,
+            submitted_op: None,
             pending_send_op_id: None,
             pending_send_draft: None,
             uncertain_op_id: None,
+            op_check_in_flight: false,
+            op_check_gen: 0,
             composer_error: None,
+            config_save_error: None,
             stream_filter: StreamFilter::All,
             stream_search: String::new(),
             inspected: None,
@@ -407,27 +458,141 @@ impl CompanionState {
         }
     }
 
-    /// Returns the broker-authoritative total `Attention` count (accurate even when truncated).
+    /// Returns the broker-authoritative total `Attention` count (0 when not connected, `M10`).
     pub fn attention_total_count(&self) -> usize {
+        if !matches!(self.connection, ConnectionState::Connected) {
+            return 0;
+        }
         self.snapshot
             .as_ref()
             .map_or(0, |s| s.attention_total_count)
     }
 
+    /// Normalizes `active_tab` when window width leaves `CompactNarrow` so `ActiveTab::Graph`
+    /// never renders a duplicate canvas below the inline canvas (`M11`).
+    pub const fn normalize_active_tab(&mut self, is_compact_narrow: bool) {
+        if !is_compact_narrow && matches!(self.active_tab, ActiveTab::Graph) {
+            self.active_tab = ActiveTab::Roster;
+        }
+    }
+
+    /// Applies persisted [`CompanionConfig`] visual & density settings onto live state.
+    pub fn apply_config(&mut self, cfg: &CompanionConfig, now_ms: u64) {
+        self.theme = cfg.theme;
+        self.ui_scale = if cfg.ui_scale.is_finite() {
+            cfg.ui_scale.clamp(0.65, 1.30)
+        } else {
+            DEFAULT_UI_SCALE
+        };
+        self.canvas_fps = normalize_canvas_fps(cfg.canvas_fps);
+        self.compact_canvas_legend = cfg.compact_canvas_legend;
+        self.reduce_motion_override = cfg.reduce_motion_override;
+        self.canvas_collapsed = cfg.canvas_collapsed;
+        self.attention_collapsed = cfg.attention_collapsed;
+        let eff = self.reduce_motion_override.unwrap_or(self.os_reduce_motion);
+        self.set_reduce_motion(eff, now_ms);
+    }
+
+    /// Updates the observed macOS Accessibility `Reduce Motion` toggle while respecting any
+    /// explicit user override from Companion Preferences.
+    pub fn set_os_reduce_motion(&mut self, os_enabled: bool, now_ms: u64) -> bool {
+        self.os_reduce_motion = os_enabled;
+        let eff = self.reduce_motion_override.unwrap_or(self.os_reduce_motion);
+        if eff == self.reduce_motion {
+            false
+        } else {
+            self.set_reduce_motion(eff, now_ms);
+            true
+        }
+    }
+
+    /// Sets an explicit Reduce Motion override (`None` = follow System Accessibility).
+    pub fn set_reduce_motion_override(&mut self, ov: Option<bool>, now_ms: u64) {
+        self.reduce_motion_override = ov;
+        let eff = ov.unwrap_or(self.os_reduce_motion);
+        self.set_reduce_motion(eff, now_ms);
+    }
+
+    /// Computes an 8-bin micro activity histogram (`0..=4`) from real recent events involving
+    /// `conv_id` for crisp per-agent telemetry sparklines on Roster rows.
+    pub fn member_activity_buckets(&self, conv_id: &str) -> [u8; 8] {
+        let mut buckets = [0u8; 8];
+        if self.events.is_empty() {
+            return buckets;
+        }
+        let max_seq = self.events.back().map_or(0, |e| e.seq);
+        let min_seq = self.events.front().map_or(max_seq, |e| e.seq);
+        let span = (max_seq - min_seq).max(7);
+        for ev in &self.events {
+            let sender_match = ev
+                .payload
+                .get("sender_conv_id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s == conv_id);
+            let recip_match = ev
+                .payload
+                .get("recipient_conv_id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s == conv_id)
+                || ev
+                    .payload
+                    .get("recipient_conv_ids")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some(conv_id)));
+            if sender_match || recip_match {
+                let rel = (ev.seq - min_seq).max(0);
+                let idx = usize::try_from((rel * 7) / span).unwrap_or(7).min(7);
+                buckets[idx] = buckets[idx].saturating_add(1).min(4);
+            }
+        }
+        buckets
+    }
+
+    /// Updates live `Reduce Motion` state and clamps any active traffic pulses (`L2`).
+    pub fn set_reduce_motion(&mut self, enabled: bool, now_ms: u64) {
+        if self.reduce_motion == enabled {
+            return;
+        }
+        self.reduce_motion = enabled;
+        let next_dur = if enabled { 1500 } else { 350 };
+        for pulse in &mut self.traffic_pulses {
+            pulse.duration_ms = next_dur;
+            if now_ms.saturating_sub(pulse.started_at_ms) >= next_dur {
+                pulse.started_at_ms = now_ms.saturating_sub(next_dur);
+            }
+        }
+    }
+
+    /// Returns `true` when the open confirmation detail modal has expired locally (`M1`).
+    pub fn is_modal_expired(&self, wall_secs: i64) -> bool {
+        self.active_confirmation_detail
+            .as_ref()
+            .is_some_and(|d| d.expires_at <= wall_secs)
+    }
+
     /// Applies an authoritative `WatchSnapshot`, merging `recent_events` into the 512-event ring
-    /// by `seq` (preserving full history & canvas animations, `M9`), updating or obsoleting any
-    /// open confirmation modal (`M1`), and respecting hover/focus anti-misclick protection!
+    /// by `seq` WITHOUT jumping `stream_cursor_seq` over queued live stream packets (`H2`, `H6`, `M9`),
+    /// updating or obsoleting any open confirmation modal (`M1`, `M8`), and respecting hover/focus
+    /// anti-misclick protection!
     pub fn apply_snapshot(
         &mut self,
         fresh: WatchSnapshot,
         capabilities: Vec<String>,
-        clear_gap: bool,
+        sync_mode: SnapshotSyncMode,
         now_ms: u64,
         wall_secs: i64,
     ) {
         if !capabilities.is_empty() {
             self.capabilities = capabilities;
         }
+        // Reset cached stream state cleanly if `InitialConnect` observed a recreated/purged DB.
+        if sync_mode == SnapshotSyncMode::InitialConnect
+            && fresh.latest_seq < self.stream_cursor_seq
+        {
+            self.events.clear();
+            self.stream_cursor_seq = fresh.latest_seq;
+        }
+
         let prev_max_seq = self.events.back().map_or(0, |e| e.seq);
         let mut by_seq: std::collections::BTreeMap<i64, EventLogEntry> =
             self.events.drain(..).map(|e| (e.seq, e)).collect();
@@ -447,7 +612,18 @@ impl CompanionState {
         }
         self.events.extend(by_seq.into_values());
 
-        // Update or mark obsolete any open confirmation detail modal (`M1`).
+        // Advance `stream_cursor_seq` and clear `gap_notice` ONLY on `InitialConnect` or explicit
+        // user-confirmed `ExplicitGapResync` — NEVER on routine `Reconcile` refreshes (`H2`)!
+        let clear_gap = matches!(
+            sync_mode,
+            SnapshotSyncMode::InitialConnect | SnapshotSyncMode::ExplicitGapResync
+        );
+        if clear_gap {
+            self.stream_cursor_seq = self.stream_cursor_seq.max(fresh.latest_seq);
+            self.gap_notice = None;
+        }
+
+        // Update or mark obsolete any open confirmation detail modal (`M1`, `M8` sleep expiry!).
         if let Some(ref mut detail) = self.active_confirmation_detail {
             if let Some(sum) = fresh
                 .pending_confirmations
@@ -456,7 +632,8 @@ impl CompanionState {
             {
                 detail.status.clone_from(&sum.status);
                 detail.approver_surface.clone_from(&sum.approver_surface);
-                self.modal_obsolete = false;
+                detail.expires_at = sum.expires_at;
+                self.modal_obsolete = detail.expires_at <= wall_secs;
             } else {
                 detail.status = "obsolete".to_string();
                 self.modal_obsolete = true;
@@ -466,9 +643,6 @@ impl CompanionState {
         self.snapshot = Some(fresh);
         self.last_snapshot_at = Some(wall_secs);
         self.connection = ConnectionState::Connected;
-        if clear_gap {
-            self.gap_notice = None;
-        }
         for ev in &newly_seen_for_pulse {
             self.record_traffic_pulse(ev, now_ms);
         }
@@ -493,16 +667,57 @@ impl CompanionState {
         self.set_attention_frozen(self.attention_hovered || self.attention_focused, now_ms);
     }
 
-    /// Applies a single live `EventStreamPacket`, discarding obsolete `seq <= latest_seq` packets
-    /// and spawning 2D Switchboard Canvas traffic pulses strictly keyed by `conversation_id`!
+    /// Applies a single live `EventStreamPacket`, deduplicating by exact `seq` (NEVER discarding
+    /// queued live packets solely because a partial 50-event `WatchSnapshot` carried a higher
+    /// `latest_seq`, `H6`), detecting genuine sequence holes (`R2-Low5`), and spawning 2D
+    /// Switchboard Canvas traffic pulses strictly keyed by `conversation_id`!
+    #[allow(clippy::too_many_lines)]
     pub fn apply_packet(&mut self, packet: EventStreamPacket, now_ms: u64) {
         match packet {
             EventStreamPacket::Event(ev) => {
-                if let Some(ref mut snap) = self.snapshot {
-                    if ev.seq <= snap.latest_seq {
-                        return;
+                // Deduplicate strictly by exact sequence presence in our ring OR already-passed
+                // contiguous cursor (`H6`).
+                let already_present = self.events.iter().any(|existing| existing.seq == ev.seq);
+                if already_present
+                    || (self.stream_cursor_seq > 0 && ev.seq <= self.stream_cursor_seq)
+                {
+                    if self.stream_cursor_seq > 0 && ev.seq == self.stream_cursor_seq + 1 {
+                        self.stream_cursor_seq = ev.seq;
                     }
-                    snap.latest_seq = ev.seq;
+                    return;
+                }
+
+                // Detect genuine contiguous sequence holes (`H6`, `R2-Low5`) with exact missing bounds.
+                if self.stream_cursor_seq > 0 && ev.seq > self.stream_cursor_seq + 1 {
+                    let scan_start = self.stream_cursor_seq + 1;
+                    let scan_end = ev.seq - 1;
+                    let mut missing_count = 0usize;
+                    let mut first_missing: Option<i64> = None;
+                    let mut last_missing: Option<i64> = None;
+                    let mut check = scan_start;
+                    while check <= scan_end {
+                        if !self.events.iter().any(|e| e.seq == check) {
+                            missing_count = missing_count.saturating_add(1);
+                            if first_missing.is_none() {
+                                first_missing = Some(check);
+                            }
+                            last_missing = Some(check);
+                        }
+                        check += 1;
+                    }
+                    if let (Some(fm), Some(lm)) = (first_missing, last_missing) {
+                        self.gap_notice = Some(GapNotice {
+                            dropped_count: missing_count,
+                            first_missed_seq: fm,
+                            last_missed_seq: lm,
+                        });
+                    }
+                }
+
+                if let Some(ref mut snap) = self.snapshot {
+                    if ev.seq > snap.latest_seq {
+                        snap.latest_seq = ev.seq;
+                    }
                     match ev.event_kind.as_str() {
                         "yard_paused" => {
                             snap.paused = true;
@@ -530,11 +745,36 @@ impl CompanionState {
                         _ => {}
                     }
                 }
+
+                let ev_seq = ev.seq;
                 self.record_traffic_pulse(&ev, now_ms);
-                if self.events.len() == MAX_STREAM_EVENTS {
-                    self.events.pop_front();
+                let mut by_seq: std::collections::BTreeMap<i64, EventLogEntry> =
+                    self.events.drain(..).map(|e| (e.seq, e)).collect();
+                by_seq.insert(ev_seq, ev);
+                while by_seq.len() > MAX_STREAM_EVENTS {
+                    if let Some(first_key) = by_seq.keys().next().copied() {
+                        by_seq.remove(&first_key);
+                    } else {
+                        break;
+                    }
                 }
-                self.events.push_back(ev);
+                self.events.extend(by_seq.into_values());
+
+                // Advance contiguous `stream_cursor_seq` as far as consecutive entries exist.
+                if self.stream_cursor_seq == 0 {
+                    self.stream_cursor_seq = ev_seq;
+                } else {
+                    while self
+                        .events
+                        .iter()
+                        .any(|e| e.seq == self.stream_cursor_seq + 1)
+                    {
+                        self.stream_cursor_seq += 1;
+                    }
+                    if ev_seq > self.stream_cursor_seq {
+                        self.stream_cursor_seq = ev_seq;
+                    }
+                }
             }
             EventStreamPacket::Gap {
                 dropped_count,
@@ -546,6 +786,7 @@ impl CompanionState {
                 {
                     snap.latest_seq = last_missed_seq;
                 }
+                self.stream_cursor_seq = self.stream_cursor_seq.max(last_missed_seq);
                 self.gap_notice = Some(GapNotice {
                     dropped_count,
                     first_missed_seq,
@@ -556,9 +797,27 @@ impl CompanionState {
         }
     }
 
+    fn preserve_inflight_send_as_uncertain(&mut self, reason: &str) {
+        if self.composer_sending {
+            self.composer_sending = false;
+            if let Some(op_id) = self
+                .submitted_op
+                .as_ref()
+                .map(|op| op.op_id.clone())
+                .or_else(|| self.pending_send_op_id.clone())
+            {
+                self.pending_send_op_id = Some(op_id.clone());
+                self.uncertain_op_id = Some(op_id);
+                self.composer_error = Some(reason.to_string());
+            }
+        }
+    }
+
     pub fn set_untrusted(&mut self, reason: String) {
         self.connection = ConnectionState::UntrustedOrRevoked { reason };
-        self.composer_sending = false;
+        self.preserve_inflight_send_as_uncertain(
+            "Connection became untrusted while send was in flight; check op status once re-enrolled.",
+        );
     }
 
     pub fn set_offline(&mut self, reason: String) {
@@ -566,7 +825,9 @@ impl CompanionState {
             reason,
             last_snapshot_at: self.last_snapshot_at,
         };
-        self.composer_sending = false;
+        self.preserve_inflight_send_as_uncertain(
+            "Daemon disconnected while send was in flight; check op status before retrying.",
+        );
     }
 
     /// Toggles anti-misclick `Attention` ordering freeze (set while hovering or focused inside `Attention`).
@@ -627,13 +888,21 @@ impl CompanionState {
             );
         }
 
-        // 2. Active `brb` run awaiting operator go-ahead.
+        // 2. Active `brb` run requiring operator attention (exact parity with broker
+        //    `brb_needs_operator`: only when a member requested `WaitPls` or `DepartedMidRun`, `M10`).
         if let Some(ref brb) = snap.active_brb
             && matches!(
                 brb.status,
                 callyard_protocol::BrbRunStatus::AwaitingOperator
                     | callyard_protocol::BrbRunStatus::Active
             )
+            && brb.members.iter().any(|m| {
+                matches!(
+                    m.decision,
+                    callyard_protocol::BrbDecision::WaitPls
+                        | callyard_protocol::BrbDecision::DepartedMidRun
+                )
+            })
         {
             push_row(
                 format!("brb:{}", brb.run_id),
@@ -649,9 +918,13 @@ impl CompanionState {
             );
         }
 
-        // 3. Undismissed alerts (urgent first).
+        // 3. Undismissed actionable alerts (excluding suppressed alerts for exact parity with
+        //    broker `attention_total_count`, `M10`).
         for a in &snap.recent_alerts {
-            if a.dismissed_at.is_some() {
+            if a.dismissed_at.is_some()
+                || a.suppressed_reason.is_some()
+                || a.route_taken.starts_with("suppressed")
+            {
                 continue;
             }
             let is_urgent = a.urgency.eq_ignore_ascii_case("urgent");
@@ -881,9 +1154,12 @@ impl CompanionState {
         out
     }
 
-    /// Selects a single member for direct 1:1 Operator Mail targeting.
+    /// Selects a single member for direct 1:1 Operator Mail targeting, binding the selection to
+    /// `(conversation_id, membership_epoch)` so a rename/reclaim before preview is caught (`H4`).
     pub fn select_member_target(&mut self, member: &MemberSummary) {
         self.selected_member_conv_id = Some(member.conversation_id.clone());
+        self.selected_member_binding =
+            Some((member.conversation_id.clone(), member.membership_epoch));
         self.selected_group_id = None;
         self.composer_mode = ComposerMode::NewMessage {
             msg_type: match self.composer_mode {
@@ -900,6 +1176,7 @@ impl CompanionState {
     pub fn select_group_target(&mut self, group: &GroupSummary) {
         self.selected_group_id = Some(group.group_id.clone());
         self.selected_member_conv_id = None;
+        self.selected_member_binding = None;
         self.composer_mode = ComposerMode::NewMessage {
             msg_type: match self.composer_mode {
                 ComposerMode::NewMessage { msg_type } => msg_type,
@@ -911,7 +1188,53 @@ impl CompanionState {
         self.composer_error = None;
     }
 
+    /// Validates that a `PreviewRecipients` response still matches any direct roster member
+    /// selection's `(conversation_id, membership_epoch)` in `NewMessage` mode (`H4`, `R7 Low 1`).
+    pub fn validate_recipient_preview(&self, preview: &RecipientPreviewView) -> Result<(), String> {
+        if !matches!(self.composer_mode, ComposerMode::NewMessage { .. }) {
+            return Ok(());
+        }
+        if let Some((ref expected_cid, expected_epoch)) = self.selected_member_binding {
+            let matches_bound = preview.resolved.len() == 1
+                && preview.resolved[0].conversation_id == *expected_cid
+                && preview.resolved[0].membership_epoch == expected_epoch;
+            if !matches_bound {
+                return Err(
+                    "Selected member changed identity or epoch since click — re-select target before sending."
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the immutable identity of a newly submitted Composer operation (`H3`).
+    pub fn begin_composer_submit(&mut self, op_id: String, draft: String) {
+        self.submitted_op = Some(InFlightComposerOp {
+            op_id: op_id.clone(),
+            draft: draft.clone(),
+            mode: self.composer_mode.clone(),
+            target_tokens: self.target_tokens.clone(),
+        });
+        self.pending_send_op_id = Some(op_id);
+        self.pending_send_draft = Some(draft);
+        self.composer_sending = true;
+        self.composer_error = None;
+        self.preview_stale_notice = None;
+    }
+
+    /// Clears all in-flight / pending Composer operation tracking after a terminal outcome.
+    pub fn clear_composer_op_tracking(&mut self) {
+        self.composer_sending = false;
+        self.submitted_op = None;
+        self.pending_send_op_id = None;
+        self.pending_send_draft = None;
+        self.uncertain_op_id = None;
+    }
+
     /// Switches Composer into explicit `Reply to #short_id` mode (`SIDEBAR_DESIGN_SPEC.md` §4.3).
+    /// Preserves `selected_member_binding` alongside `target_tokens` so cancelling or completing
+    /// the reply returns to `NewMessage` with the direct member `(conv_id, epoch)` binding intact!
     pub fn prime_reply_mode(
         &mut self,
         short_id: String,
@@ -923,28 +1246,29 @@ impl CompanionState {
             parent_sender,
             effective_recipients,
         };
-        self.pending_send_op_id = None;
+        if !self.composer_sending && self.uncertain_op_id.is_none() && self.submitted_op.is_none() {
+            self.pending_send_op_id = None;
+            self.pending_send_draft = None;
+        }
+        self.recipient_preview = None;
+        self.preview_failed = false;
         self.preview_stale_notice = None;
         self.composer_error = None;
     }
 
     /// Cleans transient window-scoped flags before persisting `CompanionState` across sidebar
-    /// hide/close (`Round 2 Medium 2`):
-    /// - Converts any in-flight `composer_sending` into an uncertain op (so reopening never sticks
-    ///   permanently on `"Sending…"`).
+    /// hide/close (`M1`, `H3`, `Round 2 Medium 2`):
+    /// - Converts any in-flight `composer_sending` into an uncertain op (preserving `submitted_op`).
+    /// - Resets window-scoped `op_check_in_flight` and bumps `op_check_gen` so reopening never
+    ///   leaves `"Check op"` permanently stuck on `"Checking…"` (`M1`).
     /// - Clears `attention_hovered` and `attention_focused` so stale hover/focus never keeps
     ///   Attention permanently frozen on reopen.
     pub fn sanitize_for_window_hide(&mut self, now_ms: u64) {
-        if self.composer_sending {
-            self.composer_sending = false;
-            if let Some(op_id) = self.pending_send_op_id.clone() {
-                self.uncertain_op_id = Some(op_id);
-                self.composer_error = Some(
-                    "Sidebar closed while send was in flight; check op status before retrying."
-                        .to_string(),
-                );
-            }
-        }
+        self.preserve_inflight_send_as_uncertain(
+            "Sidebar closed while send was in flight; check op status before retrying.",
+        );
+        self.op_check_in_flight = false;
+        self.op_check_gen = self.op_check_gen.wrapping_add(1);
         self.attention_hovered = false;
         self.attention_focused = false;
         self.set_attention_frozen(false, now_ms);
@@ -980,7 +1304,15 @@ impl CompanionState {
             return false;
         }
         match self.composer_mode {
-            ComposerMode::ReplyTo { .. } => true,
+            ComposerMode::ReplyTo { .. } => {
+                // Require broker-authoritative `PreviewReply` before sending so operator-originated
+                // outgoing messages NEVER mislead the operator about effective recipients (`H2`).
+                !self.preview_failed
+                    && self
+                        .recipient_preview
+                        .as_ref()
+                        .is_some_and(|p| p.total_count > 0)
+            }
             ComposerMode::NewMessage { .. } => {
                 if self.target_tokens.is_empty() || self.preview_failed {
                     return false;
@@ -1012,10 +1344,12 @@ impl CompanionState {
             .collect()
     }
 
-    /// Records a `conversation_id`-keyed animated traffic pulse for the 2D Metal Switchboard Canvas.
+    /// Records a `conversation_id`-keyed animated traffic pulse for the 2D Metal Switchboard Canvas
+    /// (`350ms` normal duration per `SIDEBAR_DESIGN_SPEC.md` §4.4, `1500ms` static highlight under
+    /// `Reduce Motion`, `L2`).
     #[allow(clippy::too_many_lines)]
     pub fn record_traffic_pulse(&mut self, ev: &EventLogEntry, now_ms: u64) {
-        let duration_ms = if self.reduce_motion { 1500 } else { 700 };
+        let duration_ms = if self.reduce_motion { 1500 } else { 350 };
         let short_id = ev
             .payload
             .get("short_id")
@@ -1061,20 +1395,30 @@ impl CompanionState {
                         TrafficKind::Info
                     },
                     short_id,
+                    alert_id: None,
                     started_at_ms: now_ms,
                     duration_ms,
                 })
             }
-            "message_replied" => Some(TrafficPulse {
-                id: format!("ev-{}", ev.seq),
-                from_conv_id: from_conv,
-                to_conv_ids: to_convs,
-                is_group_wave: false,
-                kind: TrafficKind::Reply,
-                short_id,
-                started_at_ms: now_ms,
-                duration_ms,
-            }),
+            "message_replied" => {
+                let is_group = to_convs.len() > 1
+                    || ev
+                        .payload
+                        .get("group_names")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty());
+                Some(TrafficPulse {
+                    id: format!("ev-{}", ev.seq),
+                    from_conv_id: from_conv,
+                    to_conv_ids: to_convs,
+                    is_group_wave: is_group,
+                    kind: TrafficKind::Reply,
+                    short_id,
+                    alert_id: None,
+                    started_at_ms: now_ms,
+                    duration_ms,
+                })
+            }
             "operator_reply_received" => Some(TrafficPulse {
                 id: format!("ev-{}", ev.seq),
                 from_conv_id: from_conv,
@@ -1082,6 +1426,7 @@ impl CompanionState {
                 is_group_wave: false,
                 kind: TrafficKind::OperatorReply,
                 short_id,
+                alert_id: None,
                 started_at_ms: now_ms,
                 duration_ms,
             }),
@@ -1091,7 +1436,8 @@ impl CompanionState {
                 to_conv_ids: Vec::new(),
                 is_group_wave: false,
                 kind: TrafficKind::Alert,
-                short_id: ev
+                short_id: None,
+                alert_id: ev
                     .payload
                     .get("alert_id")
                     .and_then(|v| v.as_str())
@@ -1112,6 +1458,7 @@ impl CompanionState {
                     is_group_wave: false,
                     kind: TrafficKind::DeliveryUnknown,
                     short_id,
+                    alert_id: None,
                     started_at_ms: now_ms,
                     duration_ms,
                 })
@@ -1131,7 +1478,7 @@ impl CompanionState {
 
     pub fn prune_expired_pulses(&mut self, now_ms: u64) {
         self.traffic_pulses
-            .retain(|p| now_ms.saturating_sub(p.started_at_ms) <= p.duration_ms + 300);
+            .retain(|p| now_ms.saturating_sub(p.started_at_ms) <= p.duration_ms + 650);
     }
 
     /// Formats a copyable CLI command using BARE short IDs per `ADR-0003` (never `#short_id`!).
@@ -1142,28 +1489,32 @@ impl CompanionState {
 
     /// Projects current state into the OS menu bar [`TrayViewModel`].
     pub fn to_tray_view_model(&self, sidebar_visible: bool, sliver_visible: bool) -> TrayViewModel {
-        let top_attention: Vec<TrayAttentionEntry> = self
-            .attention_rows
-            .iter()
-            .filter(|r| !r.obsolete)
-            .take(6)
-            .map(|r| {
-                let (id, is_confirmation) = match &r.kind {
-                    AttentionKind::Confirmation(c) => (c.confirmation_id.clone(), true),
-                    _ => (r.key.clone(), false),
-                };
-                TrayAttentionEntry {
-                    id,
-                    label: r.title.clone(),
-                    is_confirmation,
-                }
-            })
-            .collect();
+        let connected = matches!(self.connection, ConnectionState::Connected);
+        let top_attention: Vec<TrayAttentionEntry> = if connected {
+            self.attention_rows
+                .iter()
+                .filter(|r| !r.obsolete)
+                .take(6)
+                .map(|r| {
+                    let (id, is_confirmation) = match &r.kind {
+                        AttentionKind::Confirmation(c) => (c.confirmation_id.clone(), true),
+                        _ => (r.key.clone(), false),
+                    };
+                    TrayAttentionEntry {
+                        id,
+                        label: r.title.clone(),
+                        is_confirmation,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         TrayViewModel {
             attention_count: self.attention_total_count(),
             top_attention,
-            daemon_connected: matches!(self.connection, ConnectionState::Connected),
+            daemon_connected: connected,
             untrusted: matches!(self.connection, ConnectionState::UntrustedOrRevoked { .. }),
             member_count: self.snapshot.as_ref().map_or(0, |s| s.total_members),
             paused: self.snapshot.as_ref().is_some_and(|s| s.paused),
@@ -1244,6 +1595,7 @@ mod tests {
             open_owed_truncated: false,
             active_brb: None,
             recent_alerts: Vec::new(),
+            alerts_truncated: false,
             recent_events: Vec::new(),
             latest_seq: 10,
             groups: vec![
@@ -1293,7 +1645,13 @@ mod tests {
     #[test]
     fn attention_hover_freeze_keeps_order_disables_obsolete_and_disarms_new_rows() {
         let mut st = CompanionState::default();
-        st.apply_snapshot(base_snapshot(), Vec::new(), true, 1000, 100);
+        st.apply_snapshot(
+            base_snapshot(),
+            Vec::new(),
+            SnapshotSyncMode::InitialConnect,
+            1000,
+            100,
+        );
         assert_eq!(st.attention_rows.len(), 1);
         assert!(
             st.attention_rows[0].is_disarmed(1100),
@@ -1319,7 +1677,7 @@ mod tests {
             created_at: 1005,
             expires_at: 2005,
         }];
-        st.apply_snapshot(s2, Vec::new(), false, 1600, 105);
+        st.apply_snapshot(s2, Vec::new(), SnapshotSyncMode::Reconcile, 1600, 105);
 
         assert_eq!(st.attention_rows.len(), 2);
         assert_eq!(st.attention_rows[0].key, "cfm:cfm-1");
@@ -1339,7 +1697,13 @@ mod tests {
     #[test]
     fn roster_tree_recursive_counts_draft_preservation_and_bare_short_id_copy() {
         let mut st = CompanionState::default();
-        st.apply_snapshot(base_snapshot(), Vec::new(), true, 1000, 100);
+        st.apply_snapshot(
+            base_snapshot(),
+            Vec::new(),
+            SnapshotSyncMode::InitialConnect,
+            1000,
+            100,
+        );
 
         let tree = st.build_roster_tree();
         assert_eq!(tree.len(), 5); // eng, backend, alpha, beta, solo
@@ -1379,7 +1743,13 @@ mod tests {
     #[test]
     fn canvas_pulses_keyed_by_conversation_id_and_discard_obsolete_seq() {
         let mut st = CompanionState::default();
-        st.apply_snapshot(base_snapshot(), Vec::new(), true, 1000, 100);
+        st.apply_snapshot(
+            base_snapshot(),
+            Vec::new(),
+            SnapshotSyncMode::InitialConnect,
+            1000,
+            100,
+        );
         // Obsolete seq <= 10 discarded.
         st.apply_packet(
             EventStreamPacket::Event(EventLogEntry {
@@ -1437,7 +1807,7 @@ mod tests {
             })
             .collect();
         s1.latest_seq = 60;
-        st.apply_snapshot(s1, Vec::new(), true, 1000, 100);
+        st.apply_snapshot(s1, Vec::new(), SnapshotSyncMode::InitialConnect, 1000, 100);
         assert_eq!(st.events.len(), 60);
 
         // M9: A subsequent refresh with only the newest 50 events (41..=90) MERGES by seq
@@ -1457,7 +1827,13 @@ mod tests {
             })
             .collect();
         s2.latest_seq = 90;
-        st.apply_snapshot(s2, Vec::new(), true, 1200, 120);
+        st.apply_snapshot(
+            s2,
+            Vec::new(),
+            SnapshotSyncMode::ExplicitGapResync,
+            1200,
+            120,
+        );
         assert_eq!(st.events.len(), 90);
         assert_eq!(st.events.front().map(|e| e.seq), Some(1));
         assert_eq!(st.events.back().map(|e| e.seq), Some(90));
@@ -1504,5 +1880,339 @@ mod tests {
         assert_eq!(st.uncertain_op_id.as_deref(), Some("cmp-reuse-1"));
         assert!(!st.attention_frozen);
         assert!(!st.attention_focused);
+    }
+
+    #[test]
+    fn h6_64_recipient_burst_interleaved_with_50_event_snapshot_loses_zero_events_and_detects_real_gaps()
+     {
+        let mut st = CompanionState::default();
+        let mut init = base_snapshot();
+        init.latest_seq = 100;
+        init.recent_events = vec![EventLogEntry {
+            seq: 100,
+            event_kind: "member_joined".to_string(),
+            payload: serde_json::json!({}),
+            created_at: 1000,
+        }];
+        st.apply_snapshot(
+            init,
+            Vec::new(),
+            SnapshotSyncMode::InitialConnect,
+            1000,
+            100,
+        );
+        assert_eq!(st.stream_cursor_seq, 100);
+
+        // A 64-recipient Type-2 request generates 65 sequential events: 101..=165.
+        let burst: Vec<EventLogEntry> = (101..=165)
+            .map(|seq| EventLogEntry {
+                seq,
+                event_kind: if seq == 165 {
+                    "message_sent".to_string()
+                } else {
+                    "obligation_owed".to_string()
+                },
+                payload: serde_json::json!({ "short_id": "b64", "seq": seq }),
+                created_at: 1000 + seq,
+            })
+            .collect();
+
+        // 1. Live stream delivers event 101 -> triggers a mutation/routine `Reconcile` refresh
+        //    carrying ONLY the latest 50 events (116..=165) with `latest_seq = 165`!
+        st.apply_packet(EventStreamPacket::Event(burst[0].clone()), 1010);
+        let mut mid_snap = base_snapshot();
+        mid_snap.latest_seq = 165;
+        mid_snap.recent_events = burst[15..].to_vec(); // 116..=165 (50 events)
+        st.apply_snapshot(mid_snap, Vec::new(), SnapshotSyncMode::Reconcile, 1020, 102);
+
+        // 2. Queued live events 102..=165 now arrive from the healthy 512-entry stream ring!
+        for ev in &burst[1..] {
+            st.apply_packet(EventStreamPacket::Event(ev.clone()), 1030);
+        }
+
+        // 3. Assert ALL 65 events (101..=165) are retained in exact order with ZERO dropped events
+        //    and ZERO false gap notices!
+        let retained_seqs: Vec<i64> = st.events.iter().map(|e| e.seq).collect();
+        let expected_seqs: Vec<i64> = (100..=165).collect();
+        assert_eq!(
+            retained_seqs, expected_seqs,
+            "H6: 64-recipient burst interleaved with 50-event WatchSnapshot must retain every sequence"
+        );
+        assert!(
+            st.gap_notice.is_none(),
+            "H6: contiguous delivery must not raise a false gap notice"
+        );
+
+        // 4. Genuine missing sequence hole (skip 166..=168, deliver 169) MUST raise an explicit gap notice!
+        st.apply_packet(
+            EventStreamPacket::Event(EventLogEntry {
+                seq: 169,
+                event_kind: "message_sent".to_string(),
+                payload: serde_json::json!({}),
+                created_at: 1200,
+            }),
+            1040,
+        );
+        let gap = st
+            .gap_notice
+            .as_ref()
+            .expect("H6/R2-Low5: genuine sequence hole must surface explicit gap notice");
+        assert_eq!(gap.dropped_count, 3);
+        assert_eq!(gap.first_missed_seq, 166);
+        assert_eq!(gap.last_missed_seq, 168);
+    }
+
+    #[test]
+    fn h2_m10_l2_reply_preview_gate_suppressed_alerts_excluded_and_live_reduce_motion() {
+        let mut st = CompanionState::default();
+        let mut snap = base_snapshot();
+        snap.pending_confirmations.clear();
+        snap.total_pending_confirmations = 0;
+        // Suppressed alert must be excluded from Attention rows, matching broker `attention_total_count = 0` (`M10`).
+        snap.recent_alerts = vec![AlertRecordView {
+            alert_id: "alrt-sup".to_string(),
+            sender_name: "alpha".to_string(),
+            urgency: "normal".to_string(),
+            message: "muted alert".to_string(),
+            route_taken: "suppressed".to_string(),
+            suppressed_reason: Some("muted".to_string()),
+            coalesced_count: 1,
+            target_host_kind: None,
+            target_resume_cmd: None,
+            dismissed_at: None,
+            created_at: 1000,
+        }];
+        snap.attention_total_count = 0;
+        st.apply_snapshot(
+            snap,
+            Vec::new(),
+            SnapshotSyncMode::InitialConnect,
+            1000,
+            100,
+        );
+        assert!(
+            st.attention_rows.is_empty(),
+            "M10: suppressed alert must not render in Attention strip when attention_total_count=0"
+        );
+
+        // `H2`: ReplyTo stays disabled until broker `PreviewReply` resolves!
+        st.draft_text = "follow up".to_string();
+        st.prime_reply_mode(
+            "k7q".to_string(),
+            "callyard operator".to_string(),
+            Vec::new(),
+        );
+        assert!(
+            !st.can_submit_composer(),
+            "H2: ReplyTo must stay disabled until broker PreviewReply resolves"
+        );
+        st.recipient_preview = Some(RecipientPreviewView {
+            recipients: vec!["alpha".to_string(), "beta".to_string()],
+            active_count: 2,
+            offline_count: 0,
+            total_count: 2,
+            is_broadcast: false,
+            recipient_digest: "d".repeat(64),
+            resolved: Vec::new(),
+        });
+        assert!(st.can_submit_composer());
+
+        // `L2`: Regular traffic pulse duration is 350ms, and live `set_reduce_motion(true)` updates
+        // both state and active pulses cleanly!
+        let ev = EventLogEntry {
+            seq: 20,
+            event_kind: "message_sent".to_string(),
+            payload: serde_json::json!({
+                "short_id": "p1",
+                "sender_conv_id": "c1",
+                "recipient_conv_ids": ["c2"],
+                "msg_type": 1
+            }),
+            created_at: 1010,
+        };
+        st.record_traffic_pulse(&ev, 2000);
+        assert_eq!(st.traffic_pulses.last().map(|p| p.duration_ms), Some(350));
+        st.set_reduce_motion(true, 2050);
+        assert!(st.reduce_motion);
+        assert_eq!(st.traffic_pulses.last().map(|p| p.duration_ms), Some(1500));
+
+        // `M11`: `normalize_active_tab` clears `ActiveTab::Graph` when leaving compact narrow!
+        st.active_tab = ActiveTab::Graph;
+        st.normalize_active_tab(true);
+        assert_eq!(st.active_tab, ActiveTab::Graph);
+        st.normalize_active_tab(false);
+        assert_eq!(st.active_tab, ActiveTab::Roster);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r3_h2_h3_h4_m1_m2_m8_m12_state_invariants() {
+        let mut st = CompanionState::default();
+        st.apply_snapshot(
+            base_snapshot(),
+            Vec::new(),
+            SnapshotSyncMode::InitialConnect,
+            1000,
+            100,
+        );
+
+        // H3 + M1: In-flight send survives disconnect AND window hide; op_check_in_flight resets!
+        st.begin_composer_submit("cmp-op-77".to_string(), "deploy patch".to_string());
+        st.set_offline("socket closed".to_string());
+        assert!(!st.composer_sending);
+        assert_eq!(st.uncertain_op_id.as_deref(), Some("cmp-op-77"));
+        assert!(st.submitted_op.is_some());
+        assert!(
+            st.to_tray_view_model(true, false).top_attention.is_empty(),
+            "M2: disconnected tray must not expose stale top_attention rows"
+        );
+
+        st.op_check_in_flight = true;
+        let prev_gen = st.op_check_gen;
+        st.sanitize_for_window_hide(1200);
+        assert!(
+            !st.op_check_in_flight,
+            "M1: hide must clear op_check_in_flight"
+        );
+        assert_ne!(st.op_check_gen, prev_gen, "M1: hide must bump op_check_gen");
+        assert_eq!(st.uncertain_op_id.as_deref(), Some("cmp-op-77"));
+
+        // H4: Direct member selection binds `(conv_id, epoch)` and rejects renamed/replaced preview!
+        let m_alpha = st.snapshot.as_ref().unwrap().members[0].clone();
+        st.select_member_target(&m_alpha);
+        let mismatched = RecipientPreviewView {
+            recipients: vec!["alpha".to_string()],
+            active_count: 1,
+            offline_count: 0,
+            total_count: 1,
+            is_broadcast: false,
+            recipient_digest: "e".repeat(64),
+            resolved: vec![callyard_protocol::ResolvedRecipientSummary {
+                conversation_id: "c-other".to_string(),
+                membership_epoch: 1,
+                name: "alpha".to_string(),
+                status: "active".to_string(),
+            }],
+        };
+        assert!(
+            st.validate_recipient_preview(&mismatched).is_err(),
+            "H4: preview resolving a different conversation_id must be rejected"
+        );
+        let matched = RecipientPreviewView {
+            resolved: vec![callyard_protocol::ResolvedRecipientSummary {
+                conversation_id: "c1".to_string(),
+                membership_epoch: 1,
+                name: "alpha".to_string(),
+                status: "active".to_string(),
+            }],
+            ..mismatched
+        };
+        assert!(st.validate_recipient_preview(&matched).is_ok());
+
+        // M8: Snapshot refreshes confirmation detail `expires_at` (sleep reconciliation extension).
+        st.active_confirmation_detail = Some(ConfirmationDetailView {
+            confirmation_id: "cfm-1".to_string(),
+            action_kind: "purge".to_string(),
+            binding_sha256: "sha1".to_string(),
+            status: "pending".to_string(),
+            initiator_surface: "outside_terminal".to_string(),
+            approver_surface: None,
+            display_summary: "purge".to_string(),
+            display_json: Some(serde_json::json!({"complete": true})),
+            created_at: 1000,
+            expires_at: 1500,
+        });
+        let mut s_ext = base_snapshot();
+        s_ext.pending_confirmations[0].expires_at = 2500;
+        st.apply_snapshot(s_ext, Vec::new(), SnapshotSyncMode::Reconcile, 1300, 1600);
+        assert_eq!(
+            st.active_confirmation_detail.as_ref().map(|d| d.expires_at),
+            Some(2500),
+            "M8: open confirmation modal must adopt updated expires_at from snapshot"
+        );
+        assert!(!st.modal_obsolete);
+
+        // M12: `alert_sent` uses `sender_conv_id` + `alert_id` (not `short_id`), and multi-recipient
+        // `message_replied` activates `is_group_wave`!
+        st.record_traffic_pulse(
+            &EventLogEntry {
+                seq: 30,
+                event_kind: "alert_sent".to_string(),
+                payload: serde_json::json!({
+                    "alert_id": "alrt-42",
+                    "sender_conv_id": "c1",
+                    "sender_name": "alpha"
+                }),
+                created_at: 1600,
+            },
+            2000,
+        );
+        let alert_p = st.traffic_pulses.last().expect("alert pulse");
+        assert_eq!(alert_p.from_conv_id.as_deref(), Some("c1"));
+        assert_eq!(alert_p.alert_id.as_deref(), Some("alrt-42"));
+        assert!(alert_p.short_id.is_none());
+
+        st.record_traffic_pulse(
+            &EventLogEntry {
+                seq: 31,
+                event_kind: "message_replied".to_string(),
+                payload: serde_json::json!({
+                    "short_id": "r8z",
+                    "sender_conv_id": "c1",
+                    "recipient_conv_ids": ["c2", "c3"],
+                    "group_names": ["eng"]
+                }),
+                created_at: 1601,
+            },
+            2010,
+        );
+        let reply_p = st.traffic_pulses.last().expect("reply pulse");
+        assert!(
+            reply_p.is_group_wave,
+            "M12: group reply must emit group wave"
+        );
+        assert_eq!(reply_p.short_id.as_deref(), Some("r8z"));
+
+        // Astra R4 + R7 Low 1: Returning from ReplyTo preserves prior NewMessage `(conv_id, epoch)`
+        // binding, AND while in ReplyTo mode `validate_recipient_preview` does NOT reject multi-recipient replies!
+        let saved_binding = st.selected_member_binding.clone();
+        st.prime_reply_mode("k7q".to_string(), "alpha".to_string(), Vec::new());
+        assert_eq!(
+            st.selected_member_binding, saved_binding,
+            "entering ReplyTo must preserve prior NewMessage selected_member_binding for Cancel/return"
+        );
+        let reply_preview = RecipientPreviewView {
+            recipients: vec!["alpha".to_string(), "beta".to_string()],
+            active_count: 2,
+            offline_count: 0,
+            total_count: 2,
+            is_broadcast: false,
+            recipient_digest: "f".repeat(64),
+            resolved: vec![
+                callyard_protocol::ResolvedRecipientSummary {
+                    conversation_id: "c1".to_string(),
+                    membership_epoch: 1,
+                    name: "alpha".to_string(),
+                    status: "active".to_string(),
+                },
+                callyard_protocol::ResolvedRecipientSummary {
+                    conversation_id: "c2".to_string(),
+                    membership_epoch: 1,
+                    name: "beta".to_string(),
+                    status: "active".to_string(),
+                },
+            ],
+        };
+        assert!(
+            st.validate_recipient_preview(&reply_preview).is_ok(),
+            "R7 Low 1: ReplyTo preview validation must not reject using preserved NewMessage binding"
+        );
+        assert!(StreamFilter::Messages.matches("delivery_retryable"));
+        assert!(StreamFilter::Messages.matches("delivery_dropped"));
+        assert!(StreamFilter::OperatorReplies.matches("operator_reply_updated"));
+        assert!(StreamFilter::System.matches("confirmation_consumed"));
+        assert!(StreamFilter::System.matches("member_described"));
+        assert!(StreamFilter::System.matches("session_ended"));
+        assert!(StreamFilter::System.matches("alerts_mute_changed"));
     }
 }

@@ -3411,9 +3411,27 @@ impl Store {
         Ok(Some(conv_id))
     }
 
+    /// Reads an active attachment's current host surface tuple and monotonic `location_rev` (`H7`).
+    #[allow(clippy::type_complexity)]
+    pub fn get_attachment_surface_and_rev(
+        &self,
+        attachment_id: &str,
+    ) -> Result<Option<(String, Option<String>, Option<String>, i64)>, StoreError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT host_kind, host_instance, host_surface, location_rev
+             FROM attachments WHERE attachment_id = ?1 AND active = 1",
+            [attachment_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
     /// Updates an active attachment's host surface and OS window metadata after asynchronous
     /// daemon-side host enrichment (keeps `SessionStart` hooks strictly subprocess-free and well
-    /// under the 150 ms budget!).
+    /// under the 150 ms budget!). When `expected_location_rev` is supplied, atomically rejects
+    /// stale out-of-order enrichment tasks and bumps `location_rev` on commit (`H7`).
     #[allow(clippy::too_many_arguments)]
     pub fn update_attachment_host_surface(
         &self,
@@ -3423,20 +3441,27 @@ impl Store {
         host_surface: &str,
         os_window_meta: &serde_json::Value,
         extra_endpoint_fields: &serde_json::Map<String, serde_json::Value>,
+        expected_location_rev: Option<i64>,
         now: i64,
     ) -> Result<bool, StoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing_meta: Option<String> = tx
+        let existing: Option<(String, i64)> = tx
             .query_row(
-                "SELECT endpoint_meta_json FROM attachments WHERE attachment_id = ?1 AND active = 1",
+                "SELECT endpoint_meta_json, location_rev
+                 FROM attachments WHERE attachment_id = ?1 AND active = 1",
                 [attachment_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some(meta_str) = existing_meta else {
+        let Some((meta_str, cur_rev)) = existing else {
             return Ok(false);
         };
+        if let Some(exp_rev) = expected_location_rev
+            && cur_rev != exp_rev
+        {
+            return Ok(false);
+        }
         let mut merged: serde_json::Value =
             serde_json::from_str(&meta_str).unwrap_or_else(|_| serde_json::json!({}));
         if let Some(dst) = merged.as_object_mut() {
@@ -3455,8 +3480,9 @@ impl Store {
                  host_surface = ?3,
                  os_window_meta_json = ?4,
                  endpoint_meta_json = ?5,
+                 location_rev = location_rev + 1,
                  updated_at = ?6
-             WHERE attachment_id = ?7 AND active = 1",
+             WHERE attachment_id = ?7 AND active = 1 AND location_rev = ?8",
             params![
                 host_kind,
                 host_instance,
@@ -3464,7 +3490,8 @@ impl Store {
                 ow_str,
                 new_meta_str,
                 now,
-                attachment_id
+                attachment_id,
+                cur_rev
             ],
         )?;
         tx.commit()?;

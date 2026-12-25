@@ -8,9 +8,7 @@ use callyard_harnesses::{
     DeliveryAttemptOutcome, DeliveryDispatch, HarnessDeliverer, STANDING_GUIDANCE,
 };
 use callyard_protocol::{
-    DEFAULT_INLINE_BODY_LIMIT, DeliveryStatus, MessageType, RestartCause, format_agent_brb_notice,
-    format_incoming_message, format_join_event, format_operator_incoming_message,
-    format_operator_notice, sha256_hex,
+    DEFAULT_INLINE_BODY_LIMIT, DeliveryStatus, RestartCause, format_message_envelope, sha256_hex,
 };
 use callyard_store::{ClaimedDelivery, DeliveryLane, Store, StoreError};
 use uuid::Uuid;
@@ -651,37 +649,16 @@ impl DeliveryWorker {
 /// Renders a single Callyard delivery envelope with anti-header-forgery framing and
 /// post-compaction guidance metadata (`ADR-0004`, `ADR-0009`).
 pub fn build_dispatch(claimed: &ClaimedDelivery) -> DeliveryDispatch {
-    let rendered_text = if claimed.msg_type == MessageType::Operator {
-        if claimed.sender_conv_id.is_some() {
-            format_agent_brb_notice(&claimed.sender_name, &claimed.short_id, &claimed.body)
-        } else {
-            format_operator_notice(&claimed.short_id, &claimed.body)
-        }
-    } else if claimed.msg_type == MessageType::Event {
-        format_join_event(&claimed.sender_name, &claimed.short_id, &claimed.body)
-    } else if claimed.sender_conv_id.is_none() {
-        // Operator-origin ordinary mail (Info / Request / Reply) preserves canonical
-        // `callyard operator #id type N:` framing so Claude envelope extraction & SHA-256
-        // correlation stay 100% intact (`ADR-0012` §6, `I4`).
-        format_operator_incoming_message(
-            &claimed.short_id,
-            claimed.msg_type,
-            claimed.reply_to_short_id.as_deref(),
-            &claimed.other_recipients,
-            &claimed.body,
-            DEFAULT_INLINE_BODY_LIMIT,
-        )
-    } else {
-        format_incoming_message(
-            &claimed.sender_name,
-            &claimed.short_id,
-            claimed.msg_type,
-            claimed.reply_to_short_id.as_deref(),
-            &claimed.other_recipients,
-            &claimed.body,
-            DEFAULT_INLINE_BODY_LIMIT,
-        )
-    };
+    let rendered_text = format_message_envelope(
+        claimed.sender_conv_id.is_none(),
+        &claimed.sender_name,
+        &claimed.short_id,
+        claimed.msg_type,
+        claimed.reply_to_short_id.as_deref(),
+        &claimed.other_recipients,
+        &claimed.body,
+        DEFAULT_INLINE_BODY_LIMIT,
+    );
     let rendered_envelope_sha256 = sha256_hex(rendered_text.as_bytes());
     let restore_guidance = claimed.guidance_delivered_epoch < claimed.compaction_epoch;
     let guidance_text = restore_guidance.then(|| STANDING_GUIDANCE.to_string());

@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use callyard_protocol::{
     DEFAULT_INLINE_BODY_LIMIT, DeliveryStatus, EventCmdPolicy, EventCommandSpec, EventLogEntry,
     GuardrailMode, HoldFlags, InboxItem, IsolationBoundary, MAX_JOIN_DESC_BYTES, MemberSummary,
-    MessageType, PendingConfirmationPrompt, RecipientDeliveryView, ReclaimCandidate,
-    RetentionSweepSummary, classify_isolation, format_agent_brb_notice, format_incoming_message,
-    format_join_event, format_operator_notice, sanitize_inline_text, sha256_hex, wildcard_matches,
+    MessageType, PendingConfirmationPrompt, RecipientDeliveryView, RecipientPreviewView,
+    ReclaimCandidate, ResolvedRecipientSummary, RetentionSweepSummary, classify_isolation,
+    format_message_envelope, sanitize_inline_text, sha256_hex, wildcard_matches,
 };
 use rand::Rng;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -181,6 +181,7 @@ pub struct RegisteredAttachment {
     pub conversation_id: String,
     pub attachment_id: String,
     pub attachment_gen: i64,
+    pub location_rev: i64,
     pub hook_token: String,
     pub already_joined_as: Option<String>,
     pub reclaim_candidate: Option<ReclaimCandidate>,
@@ -828,9 +829,19 @@ impl Store {
         };
 
         // Check for any existing active attachment on this conversation.
-        let existing_active: Option<(String, i64, i64, String, String, String, String)> = tx
+        #[allow(clippy::type_complexity)]
+        let existing_active: Option<(
+            String,
+            i64,
+            i64,
+            i64,
+            String,
+            String,
+            String,
+            String,
+        )> = tx
             .query_row(
-                "SELECT attachment_id, attachment_gen, root_pid, endpoint_meta_json,
+                "SELECT attachment_id, attachment_gen, location_rev, root_pid, endpoint_meta_json,
                         harness_version, sandbox_mode, permission_mode
                  FROM attachments
                  WHERE conversation_id = ?1 AND active = 1
@@ -845,155 +856,224 @@ impl Store {
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
                     ))
                 },
             )
             .optional()?;
 
-        let (attachment_id, attachment_gen, hook_token, took_over_different_pid) = if let Some((
-            att_id,
-            att_gen,
-            existing_root_pid,
-            old_meta_json,
-            old_ver,
-            old_sb,
-            old_perm,
-        )) =
-            existing_active
-        {
-            if existing_root_pid == i64::from(p.root_pid) {
-                // Exact same live OS `root_pid`: co-bind the requested channel token without
-                // invalidating the sibling channel, and refresh version/sandbox/permission (`M8`).
-                let token = random_token(32);
-                let cap_hash = sha256_hex(token.as_bytes());
-                let mut merged_meta =
-                    serde_json::from_str::<serde_json::Value>(&old_meta_json).unwrap_or_default();
-                if let (Some(dst), Some(src)) =
-                    (merged_meta.as_object_mut(), p.endpoint_meta.as_object())
-                {
-                    for (k, v) in src {
-                        if !v.is_null() {
-                            dst.insert(k.clone(), v.clone());
+        let (attachment_id, attachment_gen, location_rev, hook_token, took_over_different_pid) =
+            if let Some((
+                att_id,
+                att_gen,
+                existing_loc_rev,
+                existing_root_pid,
+                old_meta_json,
+                old_ver,
+                old_sb,
+                old_perm,
+            )) = existing_active
+            {
+                if existing_root_pid == i64::from(p.root_pid) {
+                    // Exact same live OS `root_pid`: co-bind the requested channel token without
+                    // invalidating the sibling channel, refresh version/sandbox/permission (`M8`),
+                    // and bump `location_rev` so out-of-order background enrichment never clobbers
+                    // newer registrations (`H7`).
+                    let token = random_token(32);
+                    let cap_hash = sha256_hex(token.as_bytes());
+                    let mut merged_meta = serde_json::from_str::<serde_json::Value>(&old_meta_json)
+                        .unwrap_or_default();
+                    if let (Some(dst), Some(src)) =
+                        (merged_meta.as_object_mut(), p.endpoint_meta.as_object())
+                    {
+                        for (k, v) in src {
+                            if !v.is_null() {
+                                dst.insert(k.clone(), v.clone());
+                            }
                         }
                     }
-                }
-                let meta_str = serde_json::to_string(&merged_meta)?;
-                let new_ver = if !p.harness_version.is_empty() && p.harness_version != "unknown" {
-                    p.harness_version.as_str()
+                    let meta_str = serde_json::to_string(&merged_meta)?;
+                    let new_ver = if !p.harness_version.is_empty() && p.harness_version != "unknown"
+                    {
+                        p.harness_version.as_str()
+                    } else {
+                        old_ver.as_str()
+                    };
+                    let new_sb = if !is_plugin_channel
+                        || (!p.sandbox_mode.is_empty()
+                            && p.sandbox_mode != "default"
+                            && p.sandbox_mode != "unknown")
+                    {
+                        p.sandbox_mode.as_str()
+                    } else {
+                        old_sb.as_str()
+                    };
+                    let new_perm = if !is_plugin_channel
+                        || (!p.permission_mode.is_empty()
+                            && p.permission_mode != "default"
+                            && p.permission_mode != "unknown")
+                    {
+                        p.permission_mode.as_str()
+                    } else {
+                        old_perm.as_str()
+                    };
+                    // Only bump `location_rev` when this registration actually supplies host/location
+                    // metadata (or comes from the non-plugin hook channel that schedules host discovery).
+                    // Metadata-only Claude plugin `/hello` calls carry no host location and MUST NOT
+                    // invalidate an in-flight `SessionStart` hook's host enrichment (`Astra M7 / Opus M-1`)!
+                    let supplies_location = !is_plugin_channel
+                        || host_kind_meta.is_some()
+                        || host_instance_meta.is_some()
+                        || host_surface_meta.is_some()
+                        || os_window_meta_str.is_some();
+                    let next_loc_rev = if supplies_location {
+                        existing_loc_rev.saturating_add(1)
+                    } else {
+                        existing_loc_rev
+                    };
+                    if is_plugin_channel {
+                        tx.execute(
+                            "UPDATE attachments
+                             SET plugin_cap_hash = ?1, endpoint_meta_json = ?2,
+                                 harness_version = ?3, sandbox_mode = ?4, permission_mode = ?5,
+                                 host_kind = CASE WHEN ?6 IS NOT NULL AND (?6 != 'plain' OR host_kind = 'plain') THEN ?6 ELSE host_kind END,
+                                 host_instance = COALESCE(?7, host_instance),
+                                 host_surface = COALESCE(?8, host_surface),
+                                 root_pid_start_time = COALESCE(?9, root_pid_start_time),
+                                 os_window_meta_json = COALESCE(?10, os_window_meta_json),
+                                 location_rev = ?11,
+                                 updated_at = ?12
+                             WHERE attachment_id = ?13",
+                            params![
+                                cap_hash,
+                                meta_str,
+                                new_ver,
+                                new_sb,
+                                new_perm,
+                                host_kind_meta,
+                                host_instance_meta,
+                                host_surface_meta,
+                                root_pid_start_time_meta,
+                                os_window_meta_str,
+                                next_loc_rev,
+                                p.now,
+                                att_id
+                            ],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "UPDATE attachments
+                             SET auth_cap_hash = ?1, endpoint_meta_json = ?2,
+                                 harness_version = ?3, sandbox_mode = ?4, permission_mode = ?5,
+                                 host_kind = CASE WHEN ?6 IS NOT NULL AND (?6 != 'plain' OR host_kind = 'plain') THEN ?6 ELSE host_kind END,
+                                 host_instance = COALESCE(?7, host_instance),
+                                 host_surface = COALESCE(?8, host_surface),
+                                 root_pid_start_time = COALESCE(?9, root_pid_start_time),
+                                 os_window_meta_json = COALESCE(?10, os_window_meta_json),
+                                 location_rev = ?11,
+                                 updated_at = ?12
+                             WHERE attachment_id = ?13",
+                            params![
+                                cap_hash,
+                                meta_str,
+                                new_ver,
+                                new_sb,
+                                new_perm,
+                                host_kind_meta,
+                                host_instance_meta,
+                                host_surface_meta,
+                                root_pid_start_time_meta,
+                                os_window_meta_str,
+                                next_loc_rev,
+                                p.now,
+                                att_id
+                            ],
+                        )?;
+                    }
+                    (att_id, att_gen, next_loc_rev, token, false)
                 } else {
-                    old_ver.as_str()
-                };
-                let new_sb = if !is_plugin_channel
-                    || (!p.sandbox_mode.is_empty()
-                        && p.sandbox_mode != "default"
-                        && p.sandbox_mode != "unknown")
-                {
-                    p.sandbox_mode.as_str()
-                } else {
-                    old_sb.as_str()
-                };
-                let new_perm = if !is_plugin_channel
-                    || (!p.permission_mode.is_empty()
-                        && p.permission_mode != "default"
-                        && p.permission_mode != "unknown")
-                {
-                    p.permission_mode.as_str()
-                } else {
-                    old_perm.as_str()
-                };
-                if is_plugin_channel {
+                    // Different root_pid attempting to replace an active attachment (`C2`):
+                    // refuse unless caller proved prior PID is dead or has explicit operator approval!
+                    if !allow_takeover {
+                        return Err(StoreError::Forbidden(format!(
+                            "refusing unauthorized takeover of live attachment `{att_id}` (root_pid={existing_root_pid})"
+                        )));
+                    }
+                    let next_gen: i64 = tx.query_row(
+                        "SELECT COALESCE(MAX(attachment_gen), 0) + 1 FROM attachments WHERE conversation_id = ?1",
+                        [&conversation_id],
+                        |r| r.get(0),
+                    )?;
                     tx.execute(
-                        "UPDATE attachments
-                         SET plugin_cap_hash = ?1, endpoint_meta_json = ?2,
-                             harness_version = ?3, sandbox_mode = ?4, permission_mode = ?5,
-                             host_kind = CASE WHEN ?6 IS NOT NULL AND (?6 != 'plain' OR host_kind = 'plain') THEN ?6 ELSE host_kind END,
-                             host_instance = COALESCE(?7, host_instance),
-                             host_surface = COALESCE(?8, host_surface),
-                             root_pid_start_time = COALESCE(?9, root_pid_start_time),
-                             os_window_meta_json = COALESCE(?10, os_window_meta_json),
-                             updated_at = ?11
-                         WHERE attachment_id = ?12",
+                        "UPDATE attachments SET active = 0, state = 'detached', updated_at = ?1
+                         WHERE conversation_id = ?2 AND active = 1",
+                        params![p.now, conversation_id],
+                    )?;
+                    let new_att_id = format!("att-{}", Uuid::now_v7().simple());
+                    let token = random_token(32);
+                    let cap_hash = sha256_hex(token.as_bytes());
+                    // Strictly separate plugin channel hash from hook channel hash (`C3`).
+                    let (auth_hash, plugin_hash) = if is_plugin_channel {
+                        (String::new(), Some(cap_hash))
+                    } else {
+                        (cap_hash, None)
+                    };
+                    let meta_json = serde_json::to_string(&p.endpoint_meta)?;
+                    tx.execute(
+                        "INSERT INTO attachments
+                            (attachment_id, conversation_id, attachment_gen, auth_cap_hash, plugin_cap_hash,
+                             root_pid, root_pid_start_time, harness, harness_version, sandbox_mode, permission_mode,
+                             host_kind, host_instance, host_surface, os_window_meta_json,
+                             state, endpoint_meta_json, active, location_rev, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'idle', ?16, 1, 0, ?17, ?17)",
                         params![
-                            cap_hash,
-                            meta_str,
-                            new_ver,
-                            new_sb,
-                            new_perm,
-                            host_kind_meta,
+                            new_att_id,
+                            conversation_id,
+                            next_gen,
+                            auth_hash,
+                            plugin_hash,
+                            i64::from(p.root_pid),
+                            root_pid_start_time_meta,
+                            p.harness,
+                            p.harness_version,
+                            p.sandbox_mode,
+                            p.permission_mode,
+                            host_kind_meta.unwrap_or("plain"),
                             host_instance_meta,
                             host_surface_meta,
-                            root_pid_start_time_meta,
-                            os_window_meta_str,
-                            p.now,
-                            att_id
+                            os_window_meta_str.as_deref().unwrap_or("{}"),
+                            meta_json,
+                            p.now
                         ],
                     )?;
-                } else {
-                    tx.execute(
-                        "UPDATE attachments
-                         SET auth_cap_hash = ?1, endpoint_meta_json = ?2,
-                             harness_version = ?3, sandbox_mode = ?4, permission_mode = ?5,
-                             host_kind = CASE WHEN ?6 IS NOT NULL AND (?6 != 'plain' OR host_kind = 'plain') THEN ?6 ELSE host_kind END,
-                             host_instance = COALESCE(?7, host_instance),
-                             host_surface = COALESCE(?8, host_surface),
-                             root_pid_start_time = COALESCE(?9, root_pid_start_time),
-                             os_window_meta_json = COALESCE(?10, os_window_meta_json),
-                             updated_at = ?11
-                         WHERE attachment_id = ?12",
-                        params![
-                            cap_hash,
-                            meta_str,
-                            new_ver,
-                            new_sb,
-                            new_perm,
-                            host_kind_meta,
-                            host_instance_meta,
-                            host_surface_meta,
-                            root_pid_start_time_meta,
-                            os_window_meta_str,
-                            p.now,
-                            att_id
-                        ],
-                    )?;
+                    (new_att_id, next_gen, 0, token, true)
                 }
-                (att_id, att_gen, token, false)
             } else {
-                // Different root_pid attempting to replace an active attachment (`C2`):
-                // refuse unless caller proved prior PID is dead or has explicit operator approval!
-                if !allow_takeover {
-                    return Err(StoreError::Forbidden(format!(
-                        "refusing unauthorized takeover of live attachment `{att_id}` (root_pid={existing_root_pid})"
-                    )));
-                }
                 let next_gen: i64 = tx.query_row(
                     "SELECT COALESCE(MAX(attachment_gen), 0) + 1 FROM attachments WHERE conversation_id = ?1",
                     [&conversation_id],
                     |r| r.get(0),
                 )?;
-                tx.execute(
-                    "UPDATE attachments SET active = 0, state = 'detached', updated_at = ?1
-                     WHERE conversation_id = ?2 AND active = 1",
-                    params![p.now, conversation_id],
-                )?;
-                let new_att_id = format!("att-{}", Uuid::now_v7().simple());
+
+                let att_id = format!("att-{}", Uuid::now_v7().simple());
                 let token = random_token(32);
                 let cap_hash = sha256_hex(token.as_bytes());
-                // Strictly separate plugin channel hash from hook channel hash (`C3`).
                 let (auth_hash, plugin_hash) = if is_plugin_channel {
                     (String::new(), Some(cap_hash))
                 } else {
                     (cap_hash, None)
                 };
                 let meta_json = serde_json::to_string(&p.endpoint_meta)?;
+
                 tx.execute(
                     "INSERT INTO attachments
                         (attachment_id, conversation_id, attachment_gen, auth_cap_hash, plugin_cap_hash,
                          root_pid, root_pid_start_time, harness, harness_version, sandbox_mode, permission_mode,
                          host_kind, host_instance, host_surface, os_window_meta_json,
-                         state, endpoint_meta_json, active, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'idle', ?16, 1, ?17, ?17)",
+                         state, endpoint_meta_json, active, location_rev, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'idle', ?16, 1, 0, ?17, ?17)",
                     params![
-                        new_att_id,
+                        att_id,
                         conversation_id,
                         next_gen,
                         auth_hash,
@@ -1012,54 +1092,8 @@ impl Store {
                         p.now
                     ],
                 )?;
-                (new_att_id, next_gen, token, true)
-            }
-        } else {
-            let next_gen: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(attachment_gen), 0) + 1 FROM attachments WHERE conversation_id = ?1",
-                [&conversation_id],
-                |r| r.get(0),
-            )?;
-
-            let att_id = format!("att-{}", Uuid::now_v7().simple());
-            let token = random_token(32);
-            let cap_hash = sha256_hex(token.as_bytes());
-            let (auth_hash, plugin_hash) = if is_plugin_channel {
-                (String::new(), Some(cap_hash))
-            } else {
-                (cap_hash, None)
+                (att_id, next_gen, 0, token, false)
             };
-            let meta_json = serde_json::to_string(&p.endpoint_meta)?;
-
-            tx.execute(
-                "INSERT INTO attachments
-                    (attachment_id, conversation_id, attachment_gen, auth_cap_hash, plugin_cap_hash,
-                     root_pid, root_pid_start_time, harness, harness_version, sandbox_mode, permission_mode,
-                     host_kind, host_instance, host_surface, os_window_meta_json,
-                     state, endpoint_meta_json, active, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'idle', ?16, 1, ?17, ?17)",
-                params![
-                    att_id,
-                    conversation_id,
-                    next_gen,
-                    auth_hash,
-                    plugin_hash,
-                    i64::from(p.root_pid),
-                    root_pid_start_time_meta,
-                    p.harness,
-                    p.harness_version,
-                    p.sandbox_mode,
-                    p.permission_mode,
-                    host_kind_meta.unwrap_or("plain"),
-                    host_instance_meta,
-                    host_surface_meta,
-                    os_window_meta_str.as_deref().unwrap_or("{}"),
-                    meta_json,
-                    p.now
-                ],
-            )?;
-            (att_id, next_gen, token, false)
-        };
 
         // Clear any prior session-end markers now that this conversation has a live attachment,
         // and bump the daemon's monotonic `last_daemon_alive_at` heartbeat (`R8-#4`).
@@ -1234,6 +1268,7 @@ impl Store {
             conversation_id,
             attachment_id,
             attachment_gen,
+            location_rev,
             hook_token,
             already_joined_as,
             reclaim_candidate,
@@ -2255,15 +2290,15 @@ impl Store {
                     COALESCE(a.updated_at, c.updated_at, m.joined_at),
                     m.dnd_until,
                     m.urgent_allowed,
-                    m.display_order,
-                    (SELECT gm.group_id FROM group_members gm
-                     WHERE gm.conversation_id = m.conversation_id AND gm.membership_epoch = m.epoch
-                     LIMIT 1)
+                    COALESCE(gm.display_order, m.display_order) AS effective_display_order,
+                    gm.group_id
              FROM memberships m
              JOIN conversations c ON c.conversation_id = m.conversation_id
              LEFT JOIN attachments a ON a.conversation_id = m.conversation_id AND a.active = 1
+             LEFT JOIN group_members gm
+               ON gm.conversation_id = m.conversation_id AND gm.membership_epoch = m.epoch
              WHERE m.status IN ('active', 'offline')
-             ORDER BY m.display_order ASC, m.name ASC",
+             ORDER BY effective_display_order ASC, m.name ASC",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -2747,7 +2782,9 @@ impl Store {
 
         // Emit `message_sent` atomically inside the originating message transaction so delivery
         // workers can NEVER emit `delivery_attempting` ahead of `message_sent` (`B5`/`B8`).
-        if p.msg_type != MessageType::Reply && p.msg_type != MessageType::Event {
+        // Suppress only for linked replies (whose dedicated `message_replied` event is emitted by
+        // `record_reply_tx` / `record_operator_reply_tx`) — standalone Type-3 sends emit `message_sent` (`M6`).
+        if p.msg_type != MessageType::Event && p.reply_to_msg_id.is_none() {
             let recipient_conv_ids: Vec<&str> =
                 p.recipients.iter().map(|(c, _, _)| c.as_str()).collect();
             let recipient_epochs: Vec<i64> = p.recipients.iter().map(|(_, e, _)| *e).collect();
@@ -2807,6 +2844,7 @@ impl Store {
         target_short_id: &str,
         body: &str,
         extra_recipients: &[callyard_protocol::RecipientTarget],
+        expected_recipient_digest: Option<&str>,
         limits: RateLimitPolicy,
         now: i64,
     ) -> Result<RecordedReply, StoreError> {
@@ -2877,6 +2915,7 @@ impl Store {
             parent_type_raw != MessageType::Event.as_u8() && parent_sender_conv.is_none();
         let mut extra_expanded_group = false;
         let mut extra_saw_all = false;
+        let mut extra_group_names: Vec<String> = Vec::new();
 
         if parent_type_raw == MessageType::Event.as_u8() {
             // Reply to a registry `join` event routes strictly to the exact newcomer
@@ -2967,7 +3006,8 @@ impl Store {
                 extra_recipients,
                 false,
             )?;
-            extra_expanded_group = !resolved_extras.matched_group_names.is_empty();
+            extra_group_names = resolved_extras.matched_group_names;
+            extra_expanded_group = !extra_group_names.is_empty();
             extra_saw_all = extra_recipients
                 .iter()
                 .any(|t| matches!(t, callyard_protocol::RecipientTarget::All));
@@ -2975,6 +3015,20 @@ impl Store {
                 if !reply_recipients.iter().any(|r| r.0 == cid && r.1 == ep) {
                     reply_recipients.push((cid, ep, nm));
                 }
+            }
+        }
+
+        if let Some(exp_digest) = expected_recipient_digest {
+            let digest_input: Vec<(String, i64, String, String)> = reply_recipients
+                .iter()
+                .map(|(cid, ep, nm)| (cid.clone(), *ep, nm.clone(), "active".to_string()))
+                .collect();
+            let actual_digest = crate::m45a_store::compute_recipient_digest(&digest_input);
+            if actual_digest != exp_digest {
+                return Err(StoreError::InvalidState(
+                    "recipient set changed since preview — refresh preview before retrying reply"
+                        .to_string(),
+                ));
             }
         }
 
@@ -3146,6 +3200,16 @@ impl Store {
             })
             .take(256)
             .collect();
+        let reply_target_expr = if parent_is_operator_origin && created.recipient_names.is_empty() {
+            "callyard operator".to_string()
+        } else {
+            created
+                .recipient_names
+                .iter()
+                .map(|r| format!("@{r}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         Self::append_event_log_tx(
             tx,
             "message_replied",
@@ -3159,6 +3223,8 @@ impl Store {
                 "sender_epoch": caller_epoch,
                 "recipients": created.recipient_names,
                 "recipient_conv_ids": recipient_conv_ids,
+                "target_expr": reply_target_expr,
+                "group_names": extra_group_names,
                 "closed_obligation": closed_obligation,
                 "to_operator_mailbox": parent_is_operator_origin,
                 "body_len": body.len(),
@@ -3194,17 +3260,35 @@ impl Store {
         })
     }
 
-    /// Creates an operator-origin Type-3 reply to an existing message (`ADR-0012` §6, `B5`/`B6`).
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-    pub fn record_operator_reply_tx(
+    /// Resolves effective recipients, canonical `(conv_id, epoch)` digest, and broadcast
+    /// classification for an operator-origin reply (`H2`), shared by `PreviewReply` and
+    /// `record_operator_reply_tx`.
+    #[allow(clippy::type_complexity, clippy::too_many_lines)]
+    fn resolve_operator_reply_targets_tx(
         tx: &Transaction<'_>,
         target_short_id: &str,
-        body: &str,
         extra_recipients: &[callyard_protocol::RecipientTarget],
-        limits: RateLimitPolicy,
-        now: i64,
-    ) -> Result<RecordedReply, StoreError> {
-        let (parent_msg_id, parent_short_id, parent_sender_conv, parent_sender_epoch, parent_sender_name, parent_type_raw, parent_depth): (
+    ) -> Result<
+        (
+            String,
+            String,
+            i64,
+            Vec<(String, i64, String)>,
+            Vec<String>,
+            bool,
+            bool,
+        ),
+        StoreError,
+    > {
+        let (
+            parent_msg_id,
+            parent_short_id,
+            parent_sender_conv,
+            parent_sender_epoch,
+            parent_sender_name,
+            parent_type_raw,
+            parent_depth,
+        ): (
             String,
             String,
             Option<String>,
@@ -3290,7 +3374,8 @@ impl Store {
                  FROM deliveries d
                  JOIN memberships m
                    ON m.conversation_id = d.recipient_conv_id AND m.epoch = d.recipient_epoch
-                 WHERE d.msg_id = ?1 AND m.status IN ('active', 'offline')",
+                 WHERE d.msg_id = ?1 AND m.status IN ('active', 'offline')
+                 ORDER BY m.name ASC",
             )?;
             let rows = stmt
                 .query_map([&parent_msg_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -3298,6 +3383,7 @@ impl Store {
             reply_recipients.extend(rows);
         }
 
+        let mut matched_group_names: Vec<String> = Vec::new();
         let mut extra_expanded_group = false;
         let mut extra_saw_all = false;
         if !extra_recipients.is_empty() {
@@ -3308,6 +3394,7 @@ impl Store {
                 false,
             )?;
             extra_expanded_group = !resolved_extras.matched_group_names.is_empty();
+            matched_group_names = resolved_extras.matched_group_names;
             extra_saw_all = extra_recipients
                 .iter()
                 .any(|t| matches!(t, callyard_protocol::RecipientTarget::All));
@@ -3322,6 +3409,107 @@ impl Store {
             return Err(StoreError::NotFound(
                 "no live or offline recipients available for operator reply".to_string(),
             ));
+        }
+
+        Ok((
+            parent_msg_id,
+            parent_short_id,
+            parent_depth,
+            reply_recipients,
+            matched_group_names,
+            extra_saw_all,
+            extra_expanded_group,
+        ))
+    }
+
+    /// Broker-authoritative preview of effective operator reply recipients and canonical
+    /// `(conv_id, epoch)` digest (`H2`, `SIDEBAR_DESIGN_SPEC.md` §4.3).
+    pub fn preview_operator_reply_tx(
+        tx: &Transaction<'_>,
+        target_short_id: &str,
+        extra_recipients: &[callyard_protocol::RecipientTarget],
+    ) -> Result<RecipientPreviewView, StoreError> {
+        let (_, _, _, reply_recipients, _matched_group_names, extra_saw_all, extra_expanded_group) =
+            Self::resolve_operator_reply_targets_tx(tx, target_short_id, extra_recipients)?;
+        let is_broadcast = crate::m45a_store::is_final_set_broadcast_tx(
+            tx,
+            &crate::m45a_store::SenderPrincipal::Operator,
+            &reply_recipients,
+            extra_saw_all,
+            extra_expanded_group,
+        )?;
+        let mut active_count = 0usize;
+        let mut offline_count = 0usize;
+        let mut resolved_tuples = Vec::with_capacity(reply_recipients.len());
+        let mut resolved = Vec::with_capacity(reply_recipients.len());
+        let mut recipients = Vec::with_capacity(reply_recipients.len());
+        for (cid, ep, name) in reply_recipients {
+            let status: String = tx
+                .query_row(
+                    "SELECT status FROM memberships WHERE conversation_id = ?1 AND epoch = ?2",
+                    params![cid, ep],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| "offline".to_string());
+            if status == "active" {
+                active_count += 1;
+            } else {
+                offline_count += 1;
+            }
+            recipients.push(name.clone());
+            resolved_tuples.push((cid.clone(), ep, name.clone(), status.clone()));
+            resolved.push(ResolvedRecipientSummary {
+                conversation_id: cid,
+                membership_epoch: ep,
+                name,
+                status,
+            });
+        }
+        let digest = crate::m45a_store::compute_recipient_digest(&resolved_tuples);
+        Ok(RecipientPreviewView {
+            recipients,
+            active_count,
+            offline_count,
+            total_count: resolved.len(),
+            is_broadcast,
+            recipient_digest: digest,
+            resolved,
+        })
+    }
+
+    /// Creates an operator-origin Type-3 reply to an existing message (`ADR-0012` §6, `B5`/`B6`, `H2`).
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub fn record_operator_reply_tx(
+        tx: &Transaction<'_>,
+        target_short_id: &str,
+        body: &str,
+        extra_recipients: &[callyard_protocol::RecipientTarget],
+        expected_recipient_digest: Option<&str>,
+        limits: RateLimitPolicy,
+        now: i64,
+    ) -> Result<RecordedReply, StoreError> {
+        let (
+            parent_msg_id,
+            parent_short_id,
+            parent_depth,
+            reply_recipients,
+            matched_group_names,
+            extra_saw_all,
+            extra_expanded_group,
+        ) = Self::resolve_operator_reply_targets_tx(tx, target_short_id, extra_recipients)?;
+
+        if let Some(expected) = expected_recipient_digest {
+            let tuples: Vec<(String, i64, String, String)> = reply_recipients
+                .iter()
+                .map(|(cid, ep, name)| (cid.clone(), *ep, name.clone(), String::new()))
+                .collect();
+            let actual = crate::m45a_store::compute_recipient_digest(&tuples);
+            if actual != expected {
+                return Err(StoreError::InvalidState(format!(
+                    "recipient set changed since preview (expected {expected}, current {actual}); re-preview and retry"
+                )));
+            }
         }
 
         let is_broadcast = crate::m45a_store::is_final_set_broadcast_tx(
@@ -3363,6 +3551,12 @@ impl Store {
             .iter()
             .map(|(c, _, _)| c.as_str())
             .collect();
+        let target_expr = created
+            .recipient_names
+            .iter()
+            .map(|r| format!("@{r}"))
+            .collect::<Vec<_>>()
+            .join(" ");
         let body_preview: String = sanitize_inline_text(body)
             .chars()
             .map(|c| {
@@ -3387,6 +3581,8 @@ impl Store {
                 "sender_epoch": serde_json::Value::Null,
                 "recipients": created.recipient_names,
                 "recipient_conv_ids": recipient_conv_ids,
+                "target_expr": target_expr,
+                "group_names": matched_group_names,
                 "closed_obligation": false,
                 "to_operator_mailbox": false,
                 "body_len": body.len(),
@@ -3776,25 +3972,16 @@ impl Store {
             key,
         ) in rows
         {
-            let mut rendered_preview = if msg_type == MessageType::Operator {
-                if sender_conv_id.is_some() {
-                    format_agent_brb_notice(&sender_name, &short_id, &body)
-                } else {
-                    format_operator_notice(&short_id, &body)
-                }
-            } else if msg_type == MessageType::Event {
-                format_join_event(&sender_name, &short_id, &body)
-            } else {
-                format_incoming_message(
-                    &sender_name,
-                    &short_id,
-                    msg_type,
-                    reply_to_short_id.as_deref(),
-                    &[],
-                    &body,
-                    DEFAULT_INLINE_BODY_LIMIT,
-                )
-            };
+            let mut rendered_preview = format_message_envelope(
+                sender_conv_id.is_none(),
+                &sender_name,
+                &short_id,
+                msg_type,
+                reply_to_short_id.as_deref(),
+                &[],
+                &body,
+                DEFAULT_INLINE_BODY_LIMIT,
+            );
             if rendered_preview.len() > MAX_SINGLE_PREVIEW_BYTES {
                 let mut end = MAX_SINGLE_PREVIEW_BYTES;
                 while end > 0 && !rendered_preview.is_char_boundary(end) {
@@ -4623,6 +4810,33 @@ impl Store {
         if recipient_left {
             let _ = crate::m4_store::sync_closed_request_obligations_tx(&tx, now)?;
         }
+        let msg_id_for_ev: Option<String> = tx
+            .query_row(
+                "SELECT msg_id FROM deliveries WHERE delivery_id = ?1",
+                [delivery_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let ev_kind = if recipient_left {
+            "delivery_dropped"
+        } else {
+            "delivery_retryable"
+        };
+        Self::append_event_log_tx(
+            &tx,
+            ev_kind,
+            &serde_json::json!({
+                "delivery_id": delivery_id,
+                "attempt_id": attempt_id,
+                "msg_id": msg_id_for_ev,
+                "recipient_conv_id": recipient_conv_id,
+                "recipient_epoch": recipient_epoch,
+                "status": target_status_str,
+                "reason": reason,
+                "next_retry_at": if recipient_left { None } else { Some(next_retry_at) },
+            }),
+            now,
+        )?;
         tx.commit()?;
         Ok(target_status)
     }
@@ -5175,6 +5389,16 @@ impl Store {
                 confirmation_id: confirmation_id.to_string(),
             });
         }
+        Self::append_event_log_tx(
+            tx,
+            "confirmation_consumed",
+            &serde_json::json!({
+                "confirmation_id": confirmation_id,
+                "action_kind": action_kind,
+                "status": "consumed",
+            }),
+            now,
+        )?;
         Ok(())
     }
 
@@ -5641,6 +5865,12 @@ impl Store {
                AND NOT EXISTS (
                    SELECT 1 FROM request_obligations o
                    WHERE o.msg_id = m.msg_id AND o.state = 'open'
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM operator_mailbox om
+                   WHERE om.msg_id = m.msg_id
+                     AND om.read_at IS NULL
+                     AND om.dismissed_at IS NULL
                )",
         )?;
         let to_purge: Vec<(String, String)> = stmt

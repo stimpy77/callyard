@@ -181,7 +181,9 @@ pub const fn companion_rpc_allowed(method: &RpcMethod) -> bool {
             | RpcMethod::Send { .. }
             | RpcMethod::SendValidated { .. }
             | RpcMethod::PreviewRecipients { .. }
+            | RpcMethod::PreviewReply { .. }
             | RpcMethod::Reply { .. }
+            | RpcMethod::ReplyValidated { .. }
             | RpcMethod::Pause { .. }
             | RpcMethod::Resume { .. }
             | RpcMethod::SetMute { .. }

@@ -389,7 +389,10 @@ impl TerminalHost for RexHost {
                 });
             }
         };
+        self.focus_validated(&live)
+    }
 
+    fn focus_validated(&self, live: &HostSurfaceLocation) -> Result<FocusOutcome, HostError> {
         let bin = self.resolve_bin();
         let mut args = Self::base_args(live.socket_path.as_deref());
         args.push("focus".to_string());
@@ -405,7 +408,7 @@ impl TerminalHost for RexHost {
         if out.exit_code != 0 {
             return Ok(FocusOutcome::StaleSurface {
                 reason: format!("rex focus failed: {}", out.stderr.trim()),
-                resume_cmd: live.resume_cmd,
+                resume_cmd: live.resume_cmd.clone(),
             });
         }
 
@@ -541,5 +544,76 @@ impl TerminalHost for RexHost {
             host_instance: host_instance.to_string(),
             host_pid,
         }])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CmdOutput, CommandRunner, OsWindowMeta};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    struct RecordingRunner {
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl CommandRunner for RecordingRunner {
+        fn run(
+            &self,
+            _program: &Path,
+            args: &[String],
+            _env_overrides: &[(&str, &str)],
+            _timeout: Duration,
+        ) -> Result<CmdOutput, HostError> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            let stdout = if args.iter().any(|a| a == "clients") {
+                serde_json::json!([{"client_id": "app-1", "kind": "app", "connected": true}])
+                    .to_string()
+            } else {
+                "{}".to_string()
+            };
+            Ok(CmdOutput {
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn rex_focus_validated_skips_redundant_validate_commands() {
+        let runner = Arc::new(RecordingRunner {
+            calls: Mutex::new(Vec::new()),
+        });
+        let host = RexHost::with_runner(Arc::clone(&runner) as Arc<dyn CommandRunner>);
+        let live = HostSurfaceLocation {
+            host_kind: TerminalHostKind::Rex,
+            host_instance: "rex-inst-1".to_string(),
+            surface_id: "blk-9".to_string(),
+            socket_path: Some("/tmp/rex.sock".to_string()),
+            workspace_id: Some("sess-1".to_string()),
+            tab_id: Some("win-1".to_string()),
+            pane_id: Some("blk-9".to_string()),
+            tty: None,
+            cwd: None,
+            os_window: OsWindowMeta::default(),
+            resume_cmd: None,
+        };
+        let out = host.focus_validated(&live).expect("focus_validated");
+        assert!(
+            matches!(
+                out,
+                FocusOutcome::Focused | FocusOutcome::SelectedWindowNotRaised { .. }
+            ),
+            "unexpected focus outcome: {out:?}"
+        );
+        let calls = runner.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .all(|c| !c.iter().any(|a| a == "whoami" || a == "block")),
+            "M9: rex focus_validated must NOT re-run validate (whoami/block); calls={calls:?}"
+        );
     }
 }

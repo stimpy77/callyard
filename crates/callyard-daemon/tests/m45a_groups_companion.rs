@@ -619,6 +619,8 @@ fn m45a_groups_hierarchy_broadcast_parity_preview_digest_staleness_and_yolo_acl(
             group_id: backend.group_id.clone(),
             conversation_ids: vec![conv_a.clone(), conv_b.clone()],
             expected_revision: backend.revision,
+            expected_members: Vec::new(),
+            expected_source_group_revisions: Vec::new(),
         },
     )
     .expect("set backend members");
@@ -632,6 +634,8 @@ fn m45a_groups_hierarchy_broadcast_parity_preview_digest_staleness_and_yolo_acl(
             group_id: frontend.group_id.clone(),
             conversation_ids: vec![conv_c.clone()],
             expected_revision: frontend.revision,
+            expected_members: Vec::new(),
+            expected_source_group_revisions: Vec::new(),
         },
     )
     .expect("set frontend members");
@@ -647,6 +651,8 @@ fn m45a_groups_hierarchy_broadcast_parity_preview_digest_staleness_and_yolo_acl(
             group_id: backend.group_id.clone(),
             conversation_ids: vec![conv_a.clone()],
             expected_revision: backend.revision, // stale! already bumped to rev 2
+            expected_members: Vec::new(),
+            expected_source_group_revisions: Vec::new(),
         },
     )
     .expect_err("stale revision must fail");
@@ -702,7 +708,7 @@ fn m45a_groups_hierarchy_broadcast_parity_preview_digest_staleness_and_yolo_acl(
     .expect("send validated");
 
     // Mutate `@backend` membership (remove beta) -> preview digest changes!
-    let RpcResult::GroupsList { groups } = call_broker(
+    let RpcResult::GroupsList { groups, .. } = call_broker(
         &broker,
         SocketChannel::Broker,
         OP_PID,
@@ -724,6 +730,8 @@ fn m45a_groups_hierarchy_broadcast_parity_preview_digest_staleness_and_yolo_acl(
             group_id: be_now.group_id.clone(),
             conversation_ids: vec![conv_a.clone()],
             expected_revision: be_now.revision,
+            expected_members: Vec::new(),
+            expected_source_group_revisions: Vec::new(),
         },
     )
     .expect("shrink backend");
@@ -758,7 +766,9 @@ fn m45a_groups_hierarchy_broadcast_parity_preview_digest_staleness_and_yolo_acl(
     assert_eq!(stale_send.code, ErrorCode::BadRequest);
 
     // Reorder alpha (with owning group's current revision) and verify `/clear --reclaim` preserves group & display_order!
-    let RpcResult::GroupsList { groups: cur_grps } = call_broker(
+    let RpcResult::GroupsList {
+        groups: cur_grps, ..
+    } = call_broker(
         &broker,
         SocketChannel::Broker,
         OP_PID,
@@ -766,7 +776,8 @@ fn m45a_groups_hierarchy_broadcast_parity_preview_digest_staleness_and_yolo_acl(
         CallerClaim::default(),
         RpcMethod::ListGroups,
     )
-    .expect("list groups") else {
+    .expect("list groups")
+    else {
         panic!("expected GroupList");
     };
     let be_grp = cur_grps
@@ -1014,6 +1025,8 @@ fn m45a_groups_operator_mailbox_canonical_header_correlation_and_replies() {
             group_id: grp.group_id,
             conversation_ids: vec![conv_a, conv_b],
             expected_revision: grp.revision,
+            expected_members: Vec::new(),
+            expected_source_group_revisions: Vec::new(),
         },
     )
     .expect("set members");
@@ -1736,6 +1749,7 @@ fn m45a_groups_stale_safe_focus_member_expected_identity_and_window_not_raised()
         "%1",
         &serde_json::json!({}),
         &serde_json::Map::new(),
+        None,
         clock.now_secs(),
     );
 
@@ -2131,6 +2145,8 @@ fn m45a_groups_audit_r1_regressions_brb_then_ceremony_revisions_mailbox_and_broa
             group_id: parent.group_id.clone(),
             conversation_ids: vec![c_cid.clone(), d_cid.clone()],
             expected_revision: parent.revision,
+            expected_members: Vec::new(),
+            expected_source_group_revisions: Vec::new(),
         },
     )
     .expect("assign gamma, delta to eng") else {
@@ -2180,6 +2196,7 @@ fn m45a_groups_audit_r1_regressions_brb_then_ceremony_revisions_mailbox_and_broa
     assert_eq!(updated_members, 2);
     let RpcResult::GroupsList {
         groups: after_swap_grps,
+        ..
     } = call_broker(
         &broker,
         SocketChannel::Broker,
@@ -2364,6 +2381,8 @@ fn m45a_groups_audit_r1_regressions_brb_then_ceremony_revisions_mailbox_and_broa
                 group_id: parent.group_id.clone(),
                 conversation_ids: vec![c_cid],
                 expected_revision: rev_before_leave,
+                expected_members: Vec::new(),
+                expected_source_group_revisions: Vec::new(),
             },
         )
         .is_err(),
@@ -2544,5 +2563,1125 @@ fn m45a_groups_notifier_banner_active_blocks_then_unavailable_unblocks_terminal_
     assert!(
         approved,
         "R3-Medium2: outside-terminal fallback must succeed once banner becomes Unavailable"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m45a_groups_h2_h4_h5_m1_m5_m6_reply_preview_idempotency_alerts_inbox_and_events() {
+    use callyard_notify::{BasicAlert, NotifierBackend, NotifyDispatchOutcome};
+
+    struct ImmediateAlertNotifier;
+    impl NotifierBackend for ImmediateAlertNotifier {
+        fn send_alert(&self, _alert: &BasicAlert) -> NotifyDispatchOutcome {
+            NotifyDispatchOutcome::Submitted {
+                route: "immediate_test".to_string(),
+                detail: None,
+            }
+        }
+        fn prompt_confirmation(
+            &self,
+            _notice: &callyard_notify::ConfirmationNotice,
+        ) -> callyard_notify::ConfirmationOutcome {
+            callyard_notify::ConfirmationOutcome::Unavailable("test".to_string())
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db = tmp.path().join("h2-h4-h5.db");
+    let store = Arc::new(Store::open(&db).expect("open"));
+    let clock = Arc::new(TestClock::new(1_790_500_000));
+    let probe = Arc::new(M45aMockProbe::new(&[OP_PID], COMP_PID, "cdhash-h2"));
+    let broker = Broker::new(
+        Arc::clone(&store),
+        BrokerConfig {
+            dangerously_skip_guardrails: false,
+            operator_probe: probe,
+            clock: Arc::clone(&clock) as Arc<dyn Clock>,
+        },
+    )
+    .expect("broker")
+    .with_notifier(Arc::new(ImmediateAlertNotifier));
+
+    let (conv_a, _, _) = register_and_join(
+        &broker,
+        "claude",
+        "sid-a",
+        51001,
+        "alpha",
+        serde_json::json!({}),
+    );
+    let (_conv_b, _, _) = register_and_join(
+        &broker,
+        "codex",
+        "sid-b",
+        51002,
+        "beta",
+        serde_json::json!({}),
+    );
+
+    // 1. `H2`: Operator sends Type-2 request to `@alpha` and `@beta`.
+    //    `PreviewReply` on that outgoing operator message MUST resolve `["alpha", "beta"]`
+    //    (NEVER `"callyard operator"`!), and `ReplyValidated` must reject a stale digest!
+    let RpcResult::MessageSent {
+        short_id: op_req_sid,
+        ..
+    } = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        Some("op-h2-send"),
+        CallerClaim::default(),
+        RpcMethod::Send {
+            msg_type: MessageType::Request,
+            recipients: vec!["@alpha".to_string(), "@beta".to_string()],
+            body: "please confirm deploy".to_string(),
+        },
+    )
+    .expect("operator send")
+    else {
+        panic!("expected MessageSent");
+    };
+
+    let RpcResult::RecipientPreview(rep_prev) = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        None,
+        CallerClaim::default(),
+        RpcMethod::PreviewReply {
+            target_short_id: op_req_sid.clone(),
+            extra_recipients: Vec::new(),
+        },
+    )
+    .expect("preview operator reply") else {
+        panic!("expected RecipientPreview");
+    };
+    assert_eq!(
+        rep_prev.recipients,
+        vec!["alpha".to_string(), "beta".to_string()],
+        "H2: PreviewReply on operator-origin message must resolve original recipients"
+    );
+
+    // ReplyValidated with exact digest succeeds!
+    let RpcResult::Replied {
+        recipients: rep_recips,
+        ..
+    } = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        Some("op-h2-reply-1"),
+        CallerClaim::default(),
+        RpcMethod::ReplyValidated {
+            target_short_id: op_req_sid.clone(),
+            body: "follow-up to both".to_string(),
+            note: None,
+            extra_recipients: Vec::new(),
+            expected_recipient_digest: Some(rep_prev.recipient_digest.clone()),
+        },
+    )
+    .expect("ReplyValidated with matching digest")
+    else {
+        panic!("expected Replied");
+    };
+    assert_eq!(rep_recips, vec!["alpha".to_string(), "beta".to_string()]);
+
+    // Have beta leave -> stale digest on new ReplyValidated MUST fail!
+    let leave_beta = RpcMethod::Leave {
+        for_member: Some("beta".to_string()),
+        confirmation_id: None,
+    };
+    call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        None,
+        CallerClaim::default(),
+        leave_beta,
+    )
+    .expect("leave beta");
+    let stale_rep = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        Some("op-h2-reply-2"),
+        CallerClaim::default(),
+        RpcMethod::ReplyValidated {
+            target_short_id: op_req_sid.clone(),
+            body: "stale follow-up".to_string(),
+            note: None,
+            extra_recipients: Vec::new(),
+            expected_recipient_digest: Some(rep_prev.recipient_digest),
+        },
+    )
+    .expect_err("H2: stale reply recipient digest must fail");
+    assert_eq!(stale_rep.code, ErrorCode::BadRequest);
+
+    // 2. `M5`: Operator-origin Type 1, 2, and 3 mail renders IDENTICAL `callyard operator #id type N:`
+    //    headers in BOTH `worker::build_dispatch` and `Inbox`!
+    let RpcResult::MessageSent {
+        short_id: op_fyi_sid,
+        ..
+    } = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        Some("op-m5-fyi"),
+        CallerClaim::default(),
+        RpcMethod::Send {
+            msg_type: MessageType::Fyi,
+            recipients: vec!["@alpha".to_string()],
+            body: "fyi body".to_string(),
+        },
+    )
+    .expect("op fyi")
+    else {
+        panic!("expected MessageSent");
+    };
+    // Standalone Type-3 send (`M6` + `M5`)!
+    let RpcResult::MessageSent {
+        short_id: op_t3_sid,
+        ..
+    } = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        Some("op-m6-t3"),
+        CallerClaim::default(),
+        RpcMethod::Send {
+            msg_type: MessageType::Reply,
+            recipients: vec!["@alpha".to_string()],
+            body: "standalone type 3".to_string(),
+        },
+    )
+    .expect("standalone type 3")
+    else {
+        panic!("expected MessageSent");
+    };
+
+    // Fetch alpha's inbox and verify exact canonical operator header across Type 1, 2, 3!
+    let inbox_m = RpcMethod::Inbox { cursor: None };
+    let alpha_claim = mint_call_ticket(&broker, "claude", "sid-a", 51001, "tu-inbox-m5", &inbox_m);
+    let RpcResult::Inbox { items, .. } = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        51001,
+        None,
+        alpha_claim,
+        inbox_m,
+    )
+    .expect("alpha inbox") else {
+        panic!("expected InboxList");
+    };
+    let req_item = items
+        .iter()
+        .find(|i| i.short_id == op_req_sid)
+        .expect("req item");
+    assert!(
+        req_item
+            .rendered_preview
+            .starts_with(&format!("callyard operator #{op_req_sid} type 2:")),
+        "M5: inbox Type-2 operator mail must use canonical `callyard operator` header, got: {}",
+        req_item.rendered_preview
+    );
+    let fyi_item = items
+        .iter()
+        .find(|i| i.short_id == op_fyi_sid)
+        .expect("fyi item");
+    assert!(
+        fyi_item
+            .rendered_preview
+            .starts_with(&format!("callyard operator #{op_fyi_sid} type 1:")),
+        "M5: inbox Type-1 operator mail must use canonical header, got: {}",
+        fyi_item.rendered_preview
+    );
+    let t3_item = items
+        .iter()
+        .find(|i| i.short_id == op_t3_sid)
+        .expect("t3 item");
+    assert!(
+        t3_item
+            .rendered_preview
+            .starts_with(&format!("callyard operator #{op_t3_sid} type 3:")),
+        "M5: inbox Type-3 operator mail must use canonical header, got: {}",
+        t3_item.rendered_preview
+    );
+
+    // 3. `M6`: Verify standalone Type-3 send emitted `message_sent` in event_log AND retryable
+    //    delivery transition emits `delivery_retryable` in event_log!
+    let (ev_t3, _, _) = store.poll_event_log(0, 200).expect("poll events");
+    assert!(
+        ev_t3.iter().any(|e| {
+            e.event_kind == "message_sent"
+                && e.payload.get("short_id").and_then(|v| v.as_str()) == Some(op_t3_sid.as_str())
+        }),
+        "M6: standalone Type-3 send must emit committed message_sent event"
+    );
+    let _ = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        Some("op-m6-fresh-dlv"),
+        CallerClaim::default(),
+        RpcMethod::Send {
+            msg_type: MessageType::Fyi,
+            recipients: vec!["@alpha".to_string()],
+            body: "fresh delivery for retryable event test".to_string(),
+        },
+    )
+    .expect("fresh send for retryable delivery");
+    let claimed = store
+        .claim_next_delivery("test-worker", 1, clock.now_secs(), None)
+        .expect("claim")
+        .expect("claimed delivery");
+    let att_id = "att-retry-1";
+    assert!(
+        store
+            .commit_attempting(
+                &claimed.delivery_id,
+                "test-worker",
+                1,
+                claimed.expected_attachment_gen,
+                att_id,
+                "sha-retry",
+                clock.now_secs(),
+            )
+            .expect("commit attempting")
+    );
+    let _ = store
+        .record_attempt_retryable(
+            &claimed.delivery_id,
+            att_id,
+            "simulated transient error",
+            clock.now_secs() + 10,
+            clock.now_secs(),
+        )
+        .expect("record retryable");
+    let (ev_after_retry, _, _) = store.poll_event_log(0, 250).expect("poll after retry");
+    assert!(
+        ev_after_retry.iter().any(|e| {
+            e.event_kind == "delivery_retryable"
+                && e.payload.get("delivery_id").and_then(|v| v.as_str())
+                    == Some(claimed.delivery_id.as_str())
+        }),
+        "M6: record_attempt_retryable must commit delivery_retryable event"
+    );
+
+    // 4. `H5`: Alert `alert_sent` strictly precedes `alert_delivery_completed` even with an
+    //    immediate-completing notifier!
+    let RpcResult::AlertDispatched { alert_id, .. } = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        Some("op-h5-alert"),
+        CallerClaim::default(),
+        RpcMethod::SendAlert {
+            urgent: false,
+            message: "causal order test".to_string(),
+        },
+    )
+    .expect("send alert") else {
+        panic!("expected AlertDispatched");
+    };
+    let mut seq_sent = None;
+    let mut seq_done = None;
+    for _ in 0..40 {
+        let (evs, _, _) = store.poll_event_log(0, 300).expect("poll alert events");
+        for e in &evs {
+            if e.payload.get("alert_id").and_then(|v| v.as_str()) == Some(alert_id.as_str()) {
+                if e.event_kind == "alert_sent" {
+                    seq_sent = Some(e.seq);
+                } else if e.event_kind == "alert_delivery_completed" {
+                    seq_done = Some(e.seq);
+                }
+            }
+        }
+        if seq_sent.is_some() && seq_done.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let s1 = seq_sent.expect("H5: alert_sent must be committed");
+    let s2 = seq_done.expect("H5: alert_delivery_completed must be committed");
+    assert!(
+        s1 < s2,
+        "H5: alert_sent (seq={s1}) must strictly precede alert_delivery_completed (seq={s2})"
+    );
+
+    // 5. `H4` + `M1`: Durable `op_id` idempotency + `OpLookup` across `DismissAlert`,
+    //    `MarkOperatorReplyRead`, `ConfirmDecision`, `RevokeConfirmation`, and `Confirm`,
+    //    plus `confirmation_consumed` event on `EventCmdAdd`!
+    let dis_m = RpcMethod::DismissAlert {
+        alert_id: alert_id.clone(),
+    };
+    let dis1 = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        Some("op-h4-dismiss"),
+        CallerClaim::default(),
+        dis_m.clone(),
+    )
+    .expect("dismiss alert");
+    let dis2 = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        Some("op-h4-dismiss"),
+        CallerClaim::default(),
+        dis_m,
+    )
+    .expect("H4: idempotent replay of DismissAlert");
+    assert_eq!(dis1, dis2);
+    let RpcResult::OpResult { found, .. } = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        None,
+        CallerClaim::default(),
+        RpcMethod::OpLookup {
+            op_id: "op-h4-dismiss".to_string(),
+        },
+    )
+    .expect("op lookup dismiss") else {
+        panic!("expected OpResult");
+    };
+    assert!(found, "H4: OpLookup must find DismissAlert op_id");
+
+    // Alpha replies to operator -> MarkOperatorReplyRead idempotently!
+    let a_rep_m = RpcMethod::Reply {
+        target_short_id: op_req_sid,
+        body: "alpha mailbox reply for H4".to_string(),
+        note: None,
+        extra_recipients: Vec::new(),
+    };
+    let a_rep_claim = mint_call_ticket(&broker, "claude", "sid-a", 51001, "tu-a-rep-h4", &a_rep_m);
+    let RpcResult::Replied {
+        msg_id: mb_msg_id, ..
+    } = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        51001,
+        None,
+        a_rep_claim,
+        a_rep_m,
+    )
+    .expect("alpha reply")
+    else {
+        panic!("expected Replied");
+    };
+    let mr_m = RpcMethod::MarkOperatorReplyRead {
+        msg_id: mb_msg_id,
+        dismiss: false,
+    };
+    let mr1 = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        Some("op-h4-mark-read"),
+        CallerClaim::default(),
+        mr_m.clone(),
+    )
+    .expect("mark read");
+    let mr2 = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        Some("op-h4-mark-read"),
+        CallerClaim::default(),
+        mr_m,
+    )
+    .expect("H4: idempotent replay of MarkOperatorReplyRead");
+    assert_eq!(mr1, mr2);
+
+    // ConfirmDecision + RevokeConfirmation durable op_id replay even after status already changed!
+    let ev_add = RpcMethod::EventCmdAdd {
+        event_kind: "member_joined".to_string(),
+        executable: "/usr/bin/true".to_string(),
+        args: Vec::new(),
+        cwd: std::env::current_dir()
+            .expect("cwd")
+            .to_string_lossy()
+            .into_owned(),
+        timeout_ms: Some(1000),
+        max_output_bytes: Some(1024),
+        policy: callyard_protocol::EventCmdPolicy::Skip,
+        confirmation_id: None,
+    };
+    let ev_err = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        None,
+        CallerClaim::default(),
+        ev_add.clone(),
+    )
+    .expect_err("requires confirm");
+    let cfm = ev_err.confirmation.expect("prompt");
+    let dec_m = RpcMethod::ConfirmDecision {
+        confirmation_id: cfm.confirmation_id.clone(),
+        binding_sha256: cfm.binding_sha256.clone(),
+        decision: ConfirmationDecisionKind::Approve,
+    };
+    let dec1 = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        Some("op-h4-confirm-dec"),
+        CallerClaim::default(),
+        dec_m.clone(),
+    )
+    .expect("approve");
+    let dec2 = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        Some("op-h4-confirm-dec"),
+        CallerClaim::default(),
+        dec_m,
+    )
+    .expect("H4: idempotent replay of ConfirmDecision after status already became confirmed");
+    assert_eq!(dec1, dec2);
+
+    // Consume the confirmation in EventCmdAdd -> verify `confirmation_consumed` event is emitted (`M1`)!
+    let mut ev_add_confirmed = ev_add;
+    if let RpcMethod::EventCmdAdd {
+        ref mut confirmation_id,
+        ..
+    } = ev_add_confirmed
+    {
+        *confirmation_id = Some(cfm.confirmation_id.clone());
+    }
+    call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        Some("op-m1-ev-add"),
+        CallerClaim::default(),
+        ev_add_confirmed,
+    )
+    .expect("EventCmdAdd consumes confirmation");
+    let (ev_final, _, _) = store.poll_event_log(0, 400).expect("poll final events");
+    assert!(
+        ev_final.iter().any(|e| {
+            e.event_kind == "confirmation_consumed"
+                && e.payload.get("confirmation_id").and_then(|v| v.as_str())
+                    == Some(cfm.confirmation_id.as_str())
+        }),
+        "M1: consuming a confirmation must emit confirmation_consumed event"
+    );
+
+    // RevokeConfirmation idempotent replay!
+    let gr_err = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        None,
+        CallerClaim::default(),
+        RpcMethod::ConfigSetGuardrails {
+            mode: GuardrailMode::Relaxed,
+            confirmation_id: None,
+        },
+    )
+    .expect_err("requires confirm");
+    let cfm2 = gr_err.confirmation.expect("prompt 2");
+    let rev_m = RpcMethod::RevokeConfirmation {
+        confirmation_id: cfm2.confirmation_id,
+    };
+    let rev1 = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        Some("op-h4-revoke"),
+        CallerClaim::default(),
+        rev_m.clone(),
+    )
+    .expect("revoke");
+    let rev2 = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        Some("op-h4-revoke"),
+        CallerClaim::default(),
+        rev_m,
+    )
+    .expect("H4: idempotent replay of RevokeConfirmation");
+    assert_eq!(rev1, rev2);
+    let _ = conv_a;
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m45a_groups_h7_m2_m3_m8_m9_enrichment_budget_cross_group_cancel_and_offline_focus() {
+    use callyard_notify::{BasicAlert, ConfirmationNotice, ConfirmationOutcome, NotifierBackend};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CancellableBlockingNotifier {
+        started: AtomicUsize,
+        cancelled: AtomicUsize,
+        flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    }
+    impl CancellableBlockingNotifier {
+        fn new() -> Self {
+            Self {
+                started: AtomicUsize::new(0),
+                cancelled: AtomicUsize::new(0),
+                flags: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+    impl NotifierBackend for CancellableBlockingNotifier {
+        fn send_alert(&self, _alert: &BasicAlert) -> callyard_notify::NotifyDispatchOutcome {
+            callyard_notify::NotifyDispatchOutcome::Unavailable {
+                reason: "mock".to_string(),
+            }
+        }
+        fn supports_interactive_confirmation(&self) -> bool {
+            true
+        }
+        fn prompt_confirmation(&self, notice: &ConfirmationNotice) -> ConfirmationOutcome {
+            let flag = Arc::new(AtomicBool::new(false));
+            self.flags
+                .lock()
+                .unwrap()
+                .insert(notice.confirmation_id.clone(), Arc::clone(&flag));
+            self.started.fetch_add(1, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !flag.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if flag.load(Ordering::SeqCst) {
+                self.cancelled.fetch_add(1, Ordering::SeqCst);
+                ConfirmationOutcome::Cancelled
+            } else {
+                ConfirmationOutcome::TimedOut
+            }
+        }
+        fn cancel_confirmation(&self, confirmation_id: &str) {
+            if let Some(flag) = self.flags.lock().unwrap().get(confirmation_id) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db = tmp.path().join("h7-m2-m3-m8-m9.db");
+    let store = Arc::new(Store::open(&db).expect("open"));
+    let clock = Arc::new(TestClock::new(1_790_600_000));
+    let probe = Arc::new(M45aMockProbe::new(&[OP_PID], COMP_PID, "cdhash-h7"));
+    let notifier = Arc::new(CancellableBlockingNotifier::new());
+    let broker = Broker::new(
+        Arc::clone(&store),
+        BrokerConfig {
+            dangerously_skip_guardrails: false,
+            operator_probe: probe,
+            clock: Arc::clone(&clock) as Arc<dyn Clock>,
+        },
+    )
+    .expect("broker")
+    .with_notifier(Arc::clone(&notifier) as Arc<dyn NotifierBackend>);
+
+    // 1. `H7`: Same-root refresh bumps `location_rev`; stale enrichment carrying old `location_rev`
+    //    MUST NOT overwrite newer surface location!
+    let reg1 = store
+        .register_session(
+            &callyard_store::RegisterSessionParams {
+                harness: "claude".to_string(),
+                profile_ns: "default".to_string(),
+                native_session_id: "sid-h7".to_string(),
+                root_pid: 52001,
+                harness_version: "2.1".to_string(),
+                sandbox_mode: "sandboxed".to_string(),
+                permission_mode: "default".to_string(),
+                cwd: "/tmp/h7".to_string(),
+                git_branch: None,
+                model: None,
+                endpoint_meta: serde_json::json!({
+                    "host_kind": "tmux",
+                    "host_instance": "sockA:1",
+                    "host_surface": "%1"
+                }),
+                start_source: None,
+                derived_from_session_id: None,
+                now: clock.now_secs(),
+            },
+            false,
+        )
+        .expect("reg1");
+    let reg2 = store
+        .register_session(
+            &callyard_store::RegisterSessionParams {
+                harness: "claude".to_string(),
+                profile_ns: "default".to_string(),
+                native_session_id: "sid-h7".to_string(),
+                root_pid: 52001,
+                harness_version: "2.1".to_string(),
+                sandbox_mode: "sandboxed".to_string(),
+                permission_mode: "default".to_string(),
+                cwd: "/tmp/h7".to_string(),
+                git_branch: None,
+                model: None,
+                endpoint_meta: serde_json::json!({
+                    "host_kind": "tmux",
+                    "host_instance": "sockB:2",
+                    "host_surface": "%2"
+                }),
+                start_source: None,
+                derived_from_session_id: None,
+                now: clock.now_secs() + 1,
+            },
+            false,
+        )
+        .expect("reg2 same-root refresh");
+    assert_eq!(reg1.attachment_id, reg2.attachment_id);
+    assert_eq!(reg1.attachment_gen, reg2.attachment_gen);
+    assert!(
+        reg2.location_rev > reg1.location_rev,
+        "H7: same-root refresh must advance location_rev"
+    );
+    // Out-of-order enrichment from reg1 arrives late -> rejected!
+    let stale_applied = store
+        .update_attachment_host_surface(
+            &reg1.attachment_id,
+            "tmux",
+            "sockA:1",
+            "%1",
+            &serde_json::json!({}),
+            &serde_json::Map::new(),
+            Some(reg1.location_rev),
+            clock.now_secs() + 2,
+        )
+        .expect("stale enrichment call");
+    assert!(
+        !stale_applied,
+        "H7: stale enrichment carrying older location_rev must be rejected"
+    );
+    let (_, cur_inst, cur_surf, _) = store
+        .get_attachment_surface_and_rev(&reg1.attachment_id)
+        .expect("read surface")
+        .expect("active attachment");
+    assert_eq!(cur_inst.as_deref(), Some("sockB:2"));
+    assert_eq!(cur_surf.as_deref(), Some("%2"));
+
+    // 2. `M3`: Simultaneous cross-group moves (`A -> B` and `A -> C`) from same snapshot:
+    //    second move MUST be rejected transactionally!
+    let (conv_a, _, _) = register_and_join(
+        &broker,
+        "claude",
+        "sid-m3-a",
+        52010,
+        "alpha",
+        serde_json::json!({}),
+    );
+    let RpcResult::Group(ga) = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        None,
+        CallerClaim::default(),
+        RpcMethod::CreateGroup {
+            name: "ga".to_string(),
+            parent_group_id: None,
+            description: String::new(),
+        },
+    )
+    .expect("create ga") else {
+        panic!("expected Group");
+    };
+    let RpcResult::Group(gb) = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        None,
+        CallerClaim::default(),
+        RpcMethod::CreateGroup {
+            name: "gb".to_string(),
+            parent_group_id: None,
+            description: String::new(),
+        },
+    )
+    .expect("create gb") else {
+        panic!("expected Group");
+    };
+    let RpcResult::Group(gc) = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        None,
+        CallerClaim::default(),
+        RpcMethod::CreateGroup {
+            name: "gc".to_string(),
+            parent_group_id: None,
+            description: String::new(),
+        },
+    )
+    .expect("create gc") else {
+        panic!("expected Group");
+    };
+    let RpcResult::Group(ga_with_a) = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        None,
+        CallerClaim::default(),
+        RpcMethod::SetGroupMembers {
+            group_id: ga.group_id.clone(),
+            conversation_ids: vec![conv_a.clone()],
+            expected_revision: ga.revision,
+            expected_members: Vec::new(),
+            expected_source_group_revisions: Vec::new(),
+        },
+    )
+    .expect("put alpha in ga") else {
+        panic!("expected Group");
+    };
+    // Both Client 1 and Client 2 observed alpha in `ga` at `ga_with_a.revision` (epoch 1).
+    let expected_guard = vec![callyard_protocol::ExpectedMemberMove {
+        conversation_id: conv_a.clone(),
+        expected_epoch: 1,
+        expected_source_group_id: Some(ga.group_id.clone()),
+    }];
+    let expected_src_revs = vec![(ga.group_id.clone(), ga_with_a.revision)];
+    // Client 1 moves alpha -> gb: succeeds!
+    call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        None,
+        CallerClaim::default(),
+        RpcMethod::SetGroupMembers {
+            group_id: gb.group_id,
+            conversation_ids: vec![conv_a.clone()],
+            expected_revision: gb.revision,
+            expected_members: expected_guard.clone(),
+            expected_source_group_revisions: expected_src_revs.clone(),
+        },
+    )
+    .expect("first cross-group move succeeds");
+    // Client 2 attempts stale move alpha -> gc using same original snapshot: MUST fail!
+    let m3_err = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        None,
+        CallerClaim::default(),
+        RpcMethod::SetGroupMembers {
+            group_id: gc.group_id,
+            conversation_ids: vec![conv_a.clone()],
+            expected_revision: gc.revision,
+            expected_members: expected_guard,
+            expected_source_group_revisions: expected_src_revs,
+        },
+    )
+    .expect_err("M3: concurrent cross-group move from stale snapshot must be rejected");
+    assert_eq!(m3_err.code, ErrorCode::BadRequest);
+
+    // 3. `M9`: Offline member with `expected_attachment_gen: Some(0)` returns `session_offline`,
+    //    NEVER misclassified as `stale_member_identity`!
+    let _ = store
+        .record_session_end("claude", "sid-m3-a", "exit", 52010, clock.now_secs() + 5)
+        .expect("end alpha session -> offline");
+    let RpcResult::MemberFocused { outcome, .. } = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        None,
+        CallerClaim::default(),
+        RpcMethod::FocusMember {
+            member_name: "alpha".to_string(),
+            expected_conversation_id: Some(conv_a),
+            expected_membership_epoch: Some(1),
+            expected_attachment_gen: Some(0),
+        },
+    )
+    .expect("focus offline member") else {
+        panic!("expected MemberFocused");
+    };
+    assert_eq!(
+        outcome, "session_offline",
+        "M9: offline member with snapshot attachment_gen=0 must classify as session_offline"
+    );
+
+    // 4. `M2` / `Astra M2+M3`: Genuine `> 1 MiB` pre-prune fixture (25 alerts exceeding the 20-alert
+    //    cap + 50 large owed obligations + active_brb) MUST:
+    //    - Succeed on every insert RPC (never silently ignored),
+    //    - Exceed 1 MiB before pruning,
+    //    - Set `alerts_truncated == true` even for > 20 alerts, and
+    //    - Serialize complete `RpcResponse::WatchSnapshot` strictly `<= 768 KiB` with exact totals!
+    let (beta_conv, _, _) = register_and_join(
+        &broker,
+        "codex",
+        "sid-m2-b",
+        52020,
+        "beta",
+        serde_json::json!({}),
+    );
+    // Emit 22 distinct normal alerts from beta (advancing clock 12s each to avoid 10s coalescing)
+    // so total alerts > 20 cap -> `alerts_truncated` MUST be `true` (`Astra M2 / Opus Low-1`) AND
+    // `alert_sent` event carries `sender_conv_id` (`Astra M12`)!
+    for i in 0..22 {
+        clock.advance(12);
+        let alert_req = RpcMethod::SendAlert {
+            message: format!("alert-{i}: {}", "A".repeat(320)),
+            urgent: false,
+        };
+        let claim = mint_call_ticket(
+            &broker,
+            "codex",
+            "sid-m2-b",
+            52020,
+            &format!("tu-alrt-{i}"),
+            &alert_req,
+        );
+        call_broker(
+            &broker,
+            SocketChannel::Broker,
+            52020,
+            None,
+            claim,
+            alert_req,
+        )
+        .expect("send alert succeeds");
+    }
+    // Check `alert_sent` event carries real `sender_conv_id` (`Astra M12`).
+    let (alert_evs, _, _) = broker
+        .store()
+        .poll_event_log(0, 200)
+        .expect("poll alert evs");
+    assert!(
+        alert_evs.iter().any(|e| {
+            e.event_kind == "alert_sent"
+                && e.payload.get("sender_conv_id").and_then(|v| v.as_str())
+                    == Some(beta_conv.as_str())
+        }),
+        "Astra M12: alert_sent event must carry sender_conv_id"
+    );
+
+    // Seed 180 large (~7 KiB each => > 1.2 MiB raw, under the 200/recipient pending cap) Type-2
+    // owed obligations to beta so raw snapshot data genuinely exceeds 1 MiB before wire-budget
+    // pruning (`Astra M3`)!
+    let mut raw_owed_bytes = 0usize;
+    for i in 0..180 {
+        if i % 15 == 0 {
+            clock.advance(65);
+        }
+        let body = format!("req-{i}: {}", "B".repeat(7_000));
+        raw_owed_bytes += body.len();
+        call_broker(
+            &broker,
+            SocketChannel::Broker,
+            OP_PID,
+            None,
+            CallerClaim::default(),
+            RpcMethod::Send {
+                msg_type: MessageType::Request,
+                recipients: vec!["@beta".to_string()],
+                body,
+            },
+        )
+        .expect("operator send large owed");
+    }
+    assert!(
+        raw_owed_bytes > 1024 * 1024,
+        "M3 fixture precondition: seeded unpruned payloads must exceed 1 MiB (got {raw_owed_bytes})"
+    );
+    let RpcResult::BrbRun(brb) = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        None,
+        CallerClaim::default(),
+        RpcMethod::BrbStart {
+            reason: "X".repeat(4000),
+            wait_secs: Some(60),
+            then_cmd: None,
+            client_id: None,
+            confirmation_id: None,
+        },
+    )
+    .expect("start brb") else {
+        panic!("expected BrbRun");
+    };
+    let brb_rep = RpcMethod::Reply {
+        target_short_id: brb.short_id,
+        body: "wait_pls".to_string(),
+        note: Some("N".repeat(2000)),
+        extra_recipients: Vec::new(),
+    };
+    let b_claim = mint_call_ticket(&broker, "codex", "sid-m2-b", 52020, "tu-brb-big", &brb_rep);
+    call_broker(
+        &broker,
+        SocketChannel::Broker,
+        52020,
+        None,
+        b_claim,
+        brb_rep,
+    )
+    .expect("brb reply succeeds");
+
+    let snap_res = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        Some("op-snap-wire-budget-test"),
+        CallerClaim::default(),
+        RpcMethod::WatchSnapshot,
+    )
+    .expect("watch snapshot under >1 MiB fixture");
+    let RpcResult::WatchSnapshot(ref snap_view) = snap_res else {
+        panic!("expected WatchSnapshot");
+    };
+    assert!(
+        snap_view.alerts_truncated,
+        "Astra M2: >20 active alerts MUST set alerts_truncated=true"
+    );
+    assert!(
+        snap_view.total_open_owed >= 180,
+        "authoritative total_open_owed must remain exact after wire pruning"
+    );
+    let wire_resp = callyard_protocol::RpcResponse::success(
+        Some("op-snap-wire-budget-test".to_string()),
+        snap_res,
+    );
+    let wire_bytes = serde_json::to_vec(&wire_resp).expect("serialize response");
+    assert!(
+        wire_bytes.len() <= 768 * 1024,
+        "Astra M3: exact serialized WatchSnapshot RpcResponse must be <= 768 KiB (got {} bytes)",
+        wire_bytes.len()
+    );
+
+    // 5. `M8`: 5 sequential confirmations where first 4 are cancelled on external resolution MUST
+    //    immediately release worker slots so the 5th confirmation still triggers a notifier prompt!
+    for i in 0..5usize {
+        let mode = if i % 2 == 0 {
+            GuardrailMode::Relaxed
+        } else {
+            GuardrailMode::Yolo
+        };
+        let err = call_broker(
+            &broker,
+            SocketChannel::Broker,
+            OP_PID,
+            None,
+            CallerClaim::default(),
+            RpcMethod::ConfigSetGuardrails {
+                mode,
+                confirmation_id: None,
+            },
+        )
+        .expect_err("requires confirm");
+        let cfm = err.confirmation.expect("prompt");
+        // Wait for notifier thread to start prompt #i+1.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while notifier.started.load(Ordering::SeqCst) <= i && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            notifier.started.load(Ordering::SeqCst) > i,
+            "M8: confirmation #{i} did not receive notifier prompt (slots leaked!)"
+        );
+        // Externally revoke the confirmation -> MUST cancel waiting notifier worker and free slot!
+        call_broker(
+            &broker,
+            SocketChannel::Broker,
+            OP_PID,
+            None,
+            CallerClaim::default(),
+            RpcMethod::RevokeConfirmation {
+                confirmation_id: cfm.confirmation_id,
+            },
+        )
+        .expect("revoke confirmation");
+        let cancel_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while notifier.cancelled.load(Ordering::SeqCst) <= i
+            && std::time::Instant::now() < cancel_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            notifier.cancelled.load(Ordering::SeqCst) > i,
+            "M8: confirmation #{i} worker was not cancelled promptly on external resolution"
+        );
+    }
+
+    // 6. `Astra M5`: Startup recovery (`dispatching -> dispatch_uncertain`) and late-mute
+    //    suppression MUST append committed alert events into `event_log`!
+    let store_m5 = broker.store();
+    let t_m5 = clock.now_secs() + 50;
+    let alrt_rec_id = store_m5
+        .execute_idempotent("op-m5-plan", None, "d", t_m5, 60, |tx| {
+            Ok(Store::plan_and_record_alert_tx(
+                tx,
+                &callyard_store::PlanAlertParams {
+                    sender_conv_id: Some(beta_conv.clone()),
+                    sender_epoch: Some(1),
+                    sender_name: "beta".to_string(),
+                    is_operator: false,
+                    urgent: false,
+                    message: "in-flight crash recovery test".to_string(),
+                    quiet_hours_active: false,
+                    now: t_m5,
+                },
+            )?
+            .alert_id)
+        })
+        .expect("plan alert")
+        .into_inner();
+    let claimed = store_m5
+        .claim_next_queued_alert(t_m5 + 1)
+        .expect("claim dispatching");
+    assert!(claimed.is_some());
+    let rec_rep = store_m5
+        .recover_alerts_on_startup(t_m5 + 2)
+        .expect("recover startup");
+    assert_eq!(rec_rep.marked_uncertain, 1);
+    // Plan another queued alert, mute yard, then claim -> late-mute suppression MUST emit `alert_suppressed`!
+    let alrt_late_id = store_m5
+        .execute_idempotent("op-m5-plan2", None, "d2", t_m5 + 20, 60, |tx| {
+            Ok(Store::plan_and_record_alert_tx(
+                tx,
+                &callyard_store::PlanAlertParams {
+                    sender_conv_id: Some(beta_conv.clone()),
+                    sender_epoch: Some(1),
+                    sender_name: "beta".to_string(),
+                    is_operator: false,
+                    urgent: false,
+                    message: "late mute suppression test".to_string(),
+                    quiet_hours_active: false,
+                    now: t_m5 + 20,
+                },
+            )?
+            .alert_id)
+        })
+        .expect("plan late")
+        .into_inner();
+    store_m5
+        .set_alerts_muted(true, None, t_m5 + 21)
+        .expect("mute yard");
+    assert!(
+        store_m5
+            .claim_next_queued_alert(t_m5 + 22)
+            .expect("claim under mute")
+            .is_none()
+    );
+    let (all_m5_evs, _, _) = store_m5.poll_event_log(0, 500).expect("poll m5 evs");
+    assert!(
+        all_m5_evs.iter().any(|e| {
+            e.event_kind == "alert_delivery_completed"
+                && e.payload.get("alert_id").and_then(|v| v.as_str()) == Some(alrt_rec_id.as_str())
+                && e.payload.get("route").and_then(|v| v.as_str()) == Some("dispatch_uncertain")
+        }),
+        "Astra M5: startup recovery must commit alert_delivery_completed with route=dispatch_uncertain"
+    );
+    assert!(
+        all_m5_evs.iter().any(|e| {
+            e.event_kind == "alert_suppressed"
+                && e.payload.get("alert_id").and_then(|v| v.as_str()) == Some(alrt_late_id.as_str())
+                && e.payload.get("suppressed_reason").and_then(|v| v.as_str()) == Some("muted")
+        }),
+        "Astra M5: late mute recheck suppression must commit alert_suppressed"
     );
 }

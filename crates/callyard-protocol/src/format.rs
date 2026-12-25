@@ -320,6 +320,50 @@ pub fn format_operator_incoming_message(
     format!("{header}: {preview}")
 }
 
+/// Centralized envelope renderer shared by live worker dispatch and inbox previews (`M5`),
+/// guaranteeing identical headers for operator-originated Type 1–3 mail (`callyard operator #id type N:`),
+/// ordinary peer mail (`callyard @sender #id type N:`), operator notices, agent BRB notices, and join events.
+#[allow(clippy::too_many_arguments)]
+pub fn format_message_envelope(
+    sender_is_operator: bool,
+    sender_name: &str,
+    short_id: &str,
+    msg_type: MessageType,
+    parent_short_id: Option<&str>,
+    other_recipients: &[String],
+    body: &str,
+    max_bytes: usize,
+) -> String {
+    if msg_type == MessageType::Operator {
+        if sender_is_operator {
+            format_operator_notice(short_id, body)
+        } else {
+            format_agent_brb_notice(sender_name, short_id, body)
+        }
+    } else if msg_type == MessageType::Event {
+        format_join_event(sender_name, short_id, body)
+    } else if sender_is_operator {
+        format_operator_incoming_message(
+            short_id,
+            msg_type,
+            parent_short_id,
+            other_recipients,
+            body,
+            max_bytes,
+        )
+    } else {
+        format_incoming_message(
+            sender_name,
+            short_id,
+            msg_type,
+            parent_short_id,
+            other_recipients,
+            body,
+            max_bytes,
+        )
+    }
+}
+
 /// Renders a registry `join` event per `docs/SPEC.md`:
 /// `callyard event join @spelunker #e4f: here to spelunk`
 ///

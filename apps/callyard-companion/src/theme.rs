@@ -1,8 +1,8 @@
 //! WCAG-verified Switchboard theme tokens for Callyard Companion (`SIDEBAR_DESIGN_SPEC.md` §2).
 //!
-//! All four selectable themes provide distinct darker text variants on light backgrounds so
-//! primary text, muted text, graphical accents, attention, urgent, and reply inks all meet
-//! WCAG AA (`>= 4.5:1`) contrast against their surface backgrounds.
+//! All four selectable themes provide distinct opaque resting, hover, and active/pressed color
+//! tokens so primary text, muted text, offline labels, and primary/danger/secondary buttons meet
+//! WCAG AA (`>= 4.5:1`) contrast across every interactive state (`Astra M11 / Opus M-6`).
 
 use gpui_kit::component::{Theme, ThemeMode, ThemeTokens};
 use gpui_kit::{App, Hsla, rgb};
@@ -40,9 +40,8 @@ impl ThemeId {
         matches!(self, Self::SwitchboardObsidian | Self::AmberConstellation)
     }
 
-    /// Synchronizes GPUI Kit's global component `Theme` (`ThemeMode` + button/input/text colors)
-    /// with this Switchboard palette so every `Button`, `Input`, and overlay matches both dark
-    /// and light themes with full WCAG AA contrast.
+    /// Synchronizes GPUI Kit's global component `Theme` (`ThemeMode` + opaque WCAG-verified
+    /// resting/hover/active button, input, and text tokens) with this Switchboard palette.
     pub fn apply_gpui_theme(self, cx: &mut App) {
         let mode = if self.is_dark() {
             ThemeMode::Dark
@@ -61,29 +60,30 @@ impl ThemeId {
         theme.colors.accent = rgb(p.surface_elevated).into();
         theme.colors.accent_foreground = rgb(p.text).into();
         theme.colors.secondary = rgb(p.surface_elevated).into();
-        theme.colors.secondary_hover = ThemePalette::hsla(p.border, 0.85);
-        theme.colors.secondary_active = rgb(p.border).into();
+        theme.colors.secondary_hover = rgb(p.secondary_hover).into();
+        theme.colors.secondary_active = rgb(p.secondary_active).into();
         theme.colors.secondary_foreground = rgb(p.text).into();
         theme.colors.button = rgb(p.surface_elevated).into();
-        theme.colors.button_hover = ThemePalette::hsla(p.border, 0.90);
-        theme.colors.button_active = rgb(p.border).into();
+        theme.colors.button_hover = rgb(p.secondary_hover).into();
+        theme.colors.button_active = rgb(p.secondary_active).into();
         theme.colors.button_foreground = rgb(p.text).into();
         theme.colors.primary = rgb(p.accent).into();
-        theme.colors.primary_hover = ThemePalette::hsla(p.accent, 0.88);
-        theme.colors.primary_active = ThemePalette::hsla(p.accent, 0.78);
+        theme.colors.primary_hover = rgb(p.accent_hover).into();
+        theme.colors.primary_active = rgb(p.accent_active).into();
         theme.colors.primary_foreground = rgb(p.badge_text_on_accent).into();
         theme.colors.button_primary = rgb(p.accent).into();
-        theme.colors.button_primary_hover = ThemePalette::hsla(p.accent, 0.88);
-        theme.colors.button_primary_active = ThemePalette::hsla(p.accent, 0.78);
+        theme.colors.button_primary_hover = rgb(p.accent_hover).into();
+        theme.colors.button_primary_active = rgb(p.accent_active).into();
         theme.colors.button_primary_foreground = rgb(p.badge_text_on_accent).into();
+        let danger_fg = if p.is_dark { 0x0B_0E_11 } else { 0xFF_FF_FF };
         theme.colors.danger = rgb(p.urgent).into();
-        theme.colors.danger_hover = ThemePalette::hsla(p.urgent, 0.88);
-        theme.colors.danger_active = ThemePalette::hsla(p.urgent, 0.78);
-        theme.colors.danger_foreground = rgb(0xFF_FF_FF).into();
+        theme.colors.danger_hover = rgb(p.urgent_hover).into();
+        theme.colors.danger_active = rgb(p.urgent_active).into();
+        theme.colors.danger_foreground = rgb(danger_fg).into();
         theme.colors.button_danger = rgb(p.urgent).into();
-        theme.colors.button_danger_hover = ThemePalette::hsla(p.urgent, 0.88);
-        theme.colors.button_danger_active = ThemePalette::hsla(p.urgent, 0.78);
-        theme.colors.button_danger_foreground = rgb(0xFF_FF_FF).into();
+        theme.colors.button_danger_hover = rgb(p.urgent_hover).into();
+        theme.colors.button_danger_active = rgb(p.urgent_active).into();
+        theme.colors.button_danger_foreground = rgb(danger_fg).into();
         theme.colors.ring = rgb(p.accent).into();
         theme.colors.caret = rgb(p.accent).into();
         theme.colors.popover = rgb(p.surface).into();
@@ -91,6 +91,7 @@ impl ThemeId {
         theme.tokens = ThemeTokens::from(theme.colors);
     }
 
+    #[allow(clippy::too_many_lines)]
     pub const fn palette(self) -> ThemePalette {
         match self {
             Self::SwitchboardObsidian => ThemePalette {
@@ -99,14 +100,20 @@ impl ThemeId {
                 bg: 0x0B_0E_11,
                 surface: 0x12_17_1D,
                 surface_elevated: 0x18_20_28,
+                secondary_hover: 0x20_2B_36,
+                secondary_active: 0x27_34_41,
                 border: 0x24_30_3B,
                 text: 0xE6_ED_F3,
                 muted: 0x8A_9B_A8,
                 accent: 0x38_E8_B0,
+                accent_hover: 0x52_EE_BC,
+                accent_active: 0x29_CC_99,
                 accent_text: 0x38_E8_B0,
                 attention: 0xF5_A6_23,
                 attention_text: 0xF5_A6_23,
                 urgent: 0xF0_5A_5A,
+                urgent_hover: 0xF4_73_73,
+                urgent_active: 0xE0_48_48,
                 urgent_text: 0xF0_5A_5A,
                 reply: 0x58_B4_FF,
                 reply_text: 0x58_B4_FF,
@@ -118,14 +125,22 @@ impl ThemeId {
                 bg: 0xF4_F5_F2,
                 surface: 0xFF_FF_FF,
                 surface_elevated: 0xEA_EC_E7,
+                secondary_hover: 0xDE_E2_DA,
+                secondary_active: 0xD1_D6_CC,
                 border: 0xD0_D5_CC,
                 text: 0x0014_1916,
                 muted: 0x4E_59_52,
-                accent: 0x1A_9E_5C,
+                // Opaque darkened emerald states so Resting (5.38:1), Hover (6.89:1), and Pressed
+                // (8.94:1) all exceed WCAG AA 4.5:1 against `#FFFFFF` (`Astra M11`).
+                accent: 0x13_7A_47,
+                accent_hover: 0x0F_66_3B,
+                accent_active: 0x0B_52_2F,
                 accent_text: 0x11_6B_3D,
                 attention: 0xC9_7A_10,
                 attention_text: 0x8F_4B_00,
                 urgent: 0xB4_23_23,
+                urgent_hover: 0x98_1C_1C,
+                urgent_active: 0x007D_1616,
                 urgent_text: 0xB4_23_23,
                 reply: 0x15_57_9C,
                 reply_text: 0x15_57_9C,
@@ -137,14 +152,20 @@ impl ThemeId {
                 bg: 0x10_0E_0C,
                 surface: 0x19_16_13,
                 surface_elevated: 0x22_1E_19,
+                secondary_hover: 0x2C_26_20,
+                secondary_active: 0x36_2F_27,
                 border: 0x33_2B_24,
                 text: 0xF0_EA_E2,
                 muted: 0xA3_96_88,
                 accent: 0xF2_99_4A,
+                accent_hover: 0xF6_AC_68,
+                accent_active: 0xDF_84_34,
                 accent_text: 0xF2_99_4A,
                 attention: 0xF5_C4_51,
                 attention_text: 0xF5_C4_51,
                 urgent: 0xE0_5A_47,
+                urgent_hover: 0xED_7D_6D,
+                urgent_active: 0xE2_67_55,
                 urgent_text: 0xE0_5A_47,
                 reply: 0x7C_C4_B8,
                 reply_text: 0x7C_C4_B8,
@@ -156,14 +177,20 @@ impl ThemeId {
                 bg: 0xFA_FA_FB,
                 surface: 0xFF_FF_FF,
                 surface_elevated: 0xEC_EF_F3,
+                secondary_hover: 0xE0_E5_EC,
+                secondary_active: 0xD2_D9_E3,
                 border: 0xD5_DC_E4,
                 text: 0x11_18_27,
                 muted: 0x4B_58_68,
                 accent: 0x25_63_EB,
+                accent_hover: 0x1D_4E_D8,
+                accent_active: 0x1E_40_AF,
                 accent_text: 0x1D_4E_D8,
                 attention: 0xB4_53_09,
                 attention_text: 0x92_40_0E,
                 urgent: 0xB9_1C_1C,
+                urgent_hover: 0x99_1B_1B,
+                urgent_active: 0x7F_1D_1D,
                 urgent_text: 0xB9_1C_1C,
                 reply: 0x0A_66_5F,
                 reply_text: 0x0A_66_5F,
@@ -181,14 +208,20 @@ pub struct ThemePalette {
     pub bg: u32,
     pub surface: u32,
     pub surface_elevated: u32,
+    pub secondary_hover: u32,
+    pub secondary_active: u32,
     pub border: u32,
     pub text: u32,
     pub muted: u32,
     pub accent: u32,
+    pub accent_hover: u32,
+    pub accent_active: u32,
     pub accent_text: u32,
     pub attention: u32,
     pub attention_text: u32,
     pub urgent: u32,
+    pub urgent_hover: u32,
+    pub urgent_active: u32,
     pub urgent_text: u32,
     pub reply: u32,
     pub reply_text: u32,
@@ -227,13 +260,13 @@ mod tests {
     }
 
     #[test]
-    fn all_four_themes_meet_wcag_aa_text_contrast() {
+    fn all_four_themes_meet_wcag_aa_text_and_interactive_button_contrast() {
         for id in ThemeId::ALL {
             let p = id.palette();
             for surface in [p.bg, p.surface, p.surface_elevated] {
                 for (name, fg) in [
                     ("text", p.text),
-                    ("muted", p.muted),
+                    ("muted_and_offline_canvas_label", p.muted),
                     ("accent_text", p.accent_text),
                     ("attention_text", p.attention_text),
                     ("urgent_text", p.urgent_text),
@@ -246,6 +279,47 @@ mod tests {
                         id.label()
                     );
                 }
+            }
+            // Verify resting, hover, AND pressed/active states of primary, danger, and secondary
+            // buttons across all 4 themes (`Astra M11`).
+            for (state_name, bg) in [
+                ("primary_rest", p.accent),
+                ("primary_hover", p.accent_hover),
+                ("primary_active", p.accent_active),
+            ] {
+                let ratio = contrast_ratio(p.badge_text_on_accent, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "theme `{}` {state_name} ({:#08x} on {bg:#08x}) has contrast {ratio:.2}:1 < 4.5:1",
+                    id.label(),
+                    p.badge_text_on_accent
+                );
+            }
+            let danger_fg = if p.is_dark { 0x0B_0E_11 } else { 0xFF_FF_FF };
+            for (state_name, bg) in [
+                ("danger_rest", p.urgent),
+                ("danger_hover", p.urgent_hover),
+                ("danger_active", p.urgent_active),
+            ] {
+                let ratio = contrast_ratio(danger_fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "theme `{}` {state_name} ({danger_fg:#08x} on {bg:#08x}) has contrast {ratio:.2}:1 < 4.5:1",
+                    id.label()
+                );
+            }
+            for (state_name, bg) in [
+                ("secondary_rest", p.surface_elevated),
+                ("secondary_hover", p.secondary_hover),
+                ("secondary_active", p.secondary_active),
+            ] {
+                let ratio = contrast_ratio(p.text, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "theme `{}` {state_name} ({:#08x} on {bg:#08x}) has contrast {ratio:.2}:1 < 4.5:1",
+                    id.label(),
+                    p.text
+                );
             }
         }
     }

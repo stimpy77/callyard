@@ -402,6 +402,7 @@ fn register_and_join(
                 hs,
                 &serde_json::json!({}),
                 &serde_json::Map::new(),
+                None,
                 broker.now_secs(),
             )
             .expect("set host surface");

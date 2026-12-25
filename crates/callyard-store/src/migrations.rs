@@ -28,8 +28,10 @@ use crate::error::StoreError;
 
 /// Current Callyard SQLite schema version (`M4.5a`: v5 adds hierarchical `groups` &
 /// composite-FK `group_members`, `memberships.display_order`, durable `operator_mailbox`,
-/// `alerts.dismissed_at`, and structured confirmation display/surface metadata per `ADR-0012`).
-pub const SCHEMA_VERSION: i64 = 5;
+/// `alerts.dismissed_at`, and structured confirmation display/surface metadata per `ADR-0012`;
+/// v6 idempotently adds `attachments.location_rev` and migrates legacy `"operator"` idempotency
+/// records to `"operator:terminal"` so existing tagged v5 databases upgrade cleanly).
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// Default plaintext history retention window in days (`ADR-0004`).
 pub const DEFAULT_RETENTION_DAYS: u32 = 30;
@@ -159,6 +161,9 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     }
     if current < 5 {
         apply_v5(&tx)?;
+    }
+    if current < 6 {
+        apply_v6(&tx)?;
     }
 
     tx.commit()?;
@@ -756,6 +761,61 @@ fn apply_v5(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
         "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '5')",
         [],
     )?;
+    Ok(())
+}
+
+/// Forward migration from original tagged V5 (`edf12de`), revised V5, or V4 -> V5 -> V6 (`H1`).
+/// Idempotently adds `attachments.location_rev` if absent and migrates legacy `"operator"`
+/// `idempotency_ops` rows to `"operator:terminal"` without colliding with newer records.
+fn apply_v6(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    let has_location_rev: bool = {
+        let mut stmt = tx.prepare("PRAGMA table_info(attachments)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols.iter().any(|c| c == "location_rev")
+    };
+    if !has_location_rev {
+        tx.execute(
+            "ALTER TABLE attachments ADD COLUMN location_rev INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+
+    tx.execute(
+        "UPDATE idempotency_ops
+         SET caller_principal = 'operator:terminal'
+         WHERE caller_principal = 'operator'
+           AND NOT EXISTS (
+               SELECT 1 FROM idempotency_ops o2
+               WHERE o2.caller_principal = 'operator:terminal'
+                 AND o2.op_id = idempotency_ops.op_id
+           )",
+        [],
+    )?;
+
+    tx.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '6')",
+        [],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn init_tagged_v5_schema_for_test(conn: &mut Connection) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );",
+    )?;
+    apply_v1(&tx)?;
+    apply_v2(&tx)?;
+    apply_v3(&tx)?;
+    apply_v4(&tx)?;
+    apply_v5(&tx)?;
+    tx.commit()?;
     Ok(())
 }
 

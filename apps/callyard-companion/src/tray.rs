@@ -32,6 +32,7 @@ pub struct TrayAttentionEntry {
 pub enum TrayAction {
     ToggleSidebar,
     ToggleSliver,
+    OpenPreferences,
     OpenAttentionItem { id: String, is_confirmation: bool },
     TogglePause,
     ToggleMute,
@@ -82,6 +83,7 @@ pub trait SystemTrayBackend {
 
 const MENU_ID_TOGGLE_SIDEBAR: &str = "callyard.tray.toggle_sidebar";
 const MENU_ID_TOGGLE_SLIVER: &str = "callyard.tray.toggle_sliver";
+const MENU_ID_PREFERENCES: &str = "callyard.tray.preferences";
 const MENU_ID_TOGGLE_PAUSE: &str = "callyard.tray.toggle_pause";
 const MENU_ID_TOGGLE_MUTE: &str = "callyard.tray.toggle_mute";
 const MENU_ID_RECONNECT: &str = "callyard.tray.reconnect";
@@ -200,13 +202,18 @@ fn build_menu(vm: &TrayViewModel) -> Menu {
     let _ = menu.append(&PredefinedMenuItem::separator());
 
     // `Attention (N)` submenu: clicking any confirmation ALWAYS opens full detail in Sidebar
-    // rather than performing a blind 1-click approval (`ADR-0012` §5).
-    let attn_title = if vm.attention_count > 0 {
+    // rather than performing a blind 1-click approval (`ADR-0012` §5). When disconnected or
+    // untrusted, NEVER claim "All Clear" or show stale entries (`Astra M2`)!
+    let attn_title = if vm.untrusted {
+        "Attention (Unavailable — Untrusted)".to_string()
+    } else if !vm.daemon_connected {
+        "Attention (Unavailable — Offline)".to_string()
+    } else if vm.attention_count > 0 {
         format!("Attention ({})", vm.attention_count)
     } else {
         "Attention (0 — All Clear)".to_string()
     };
-    if vm.top_attention.is_empty() {
+    if !vm.daemon_connected || vm.top_attention.is_empty() {
         let item = MenuItem::new(attn_title, false, None);
         let _ = menu.append(&item);
     } else {
@@ -283,6 +290,13 @@ fn build_menu(vm: &TrayViewModel) -> Menu {
         let _ = theme_sub.append(&item);
     }
     let _ = menu.append(&theme_sub);
+    let item_prefs = MenuItem::with_id(
+        MenuId::new(MENU_ID_PREFERENCES),
+        "Preferences… (⌘,)",
+        true,
+        None,
+    );
+    let _ = menu.append(&item_prefs);
     let _ = menu.append(&PredefinedMenuItem::separator());
 
     let status_label = if vm.untrusted {
@@ -330,6 +344,8 @@ impl NativeSystemTray {
                 Some(TrayAction::ToggleSidebar)
             } else if id_str == MENU_ID_TOGGLE_SLIVER {
                 Some(TrayAction::ToggleSliver)
+            } else if id_str == MENU_ID_PREFERENCES {
+                Some(TrayAction::OpenPreferences)
             } else if id_str == MENU_ID_TOGGLE_PAUSE {
                 Some(TrayAction::TogglePause)
             } else if id_str == MENU_ID_TOGGLE_MUTE {

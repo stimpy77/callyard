@@ -1845,6 +1845,7 @@ printf '0.1.0\n' > "$M45A_FIX/apps/callyard-companion/VERSION"
 printf 'fn main() {}\n' > "$M45A_FIX/apps/callyard-companion/src/main.rs"
 printf '<plist/>\n' > "$M45A_FIX/apps/callyard-companion/Resources/Info.plist.template"
 printf '#!/usr/bin/env bash\n' > "$M45A_FIX/apps/callyard-companion/scripts/bundle-app.sh"
+printf '#!/usr/bin/env bash\n' > "$M45A_FIX/apps/callyard-companion/scripts/build-driver.sh"
 
 M45A_BIN_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$M45A_FIX/target/debug/callyard")"
 M45A_RAW_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$M45A_FIX/apps/callyard-companion/target/release/callyard-companion")"
@@ -1858,7 +1859,7 @@ comp_dir = Path(sys.argv[1]).resolve()
 repo_root = comp_dir.parent.parent
 h = hashlib.sha256()
 entries = []
-for rel in ("Cargo.toml", "Cargo.lock", "VERSION", "scripts/bundle-app.sh"):
+for rel in ("Cargo.toml", "Cargo.lock", "VERSION", "scripts/bundle-app.sh", "scripts/build-driver.sh"):
     p = comp_dir / rel
     if p.is_file():
         entries.append((f"companion/{rel}", p))
@@ -1884,6 +1885,14 @@ for rel, p in entries:
 print(h.hexdigest())
 PY
 )"
+
+cat > "$M45A_FIX/apps/callyard-companion/target/debug/callyard-companion.driver-manifest.json" <<JSON
+{
+  "built_by": "build-driver.sh",
+  "companion_sources_sha256": "$M45A_SOURCES_SHA",
+  "driver_bin_sha256": "$M45A_DRIVER_SHA"
+}
+JSON
 
 cat > "$M45A_FIX/fake-companion/CallyardCompanion.app.manifest.json" <<JSON
 {
@@ -1968,6 +1977,10 @@ results = [
             "disconnected_streams_on_revoke": 1,
             "copied_tmp_bundle_refused": True,
             "daemon_restart_trust_persisted": True,
+            "release_live_accessory_policy_verified": True,
+            "release_sliver_panel_configured_verified": True,
+            "release_native_should_close_verified": True,
+            "release_close_reopen_tray_preserved_verified": True,
             **prov,
         },
     },
@@ -1981,8 +1994,11 @@ results = [
             "driver_wide_vellum_screenshot_verified": True,
             "driver_compact_amber_screenshot_verified": True,
             "driver_live_untrusted_recovery_verified": True,
+            "untrusted_no_false_all_clear_verified": True,
             "composer_in_viewport_verified": True,
             "review_armed_in_screenshot_verified": True,
+            "disarm_transition_before_and_after_verified": True,
+            "modal_approve_deny_disarm_verified": True,
             "accesskit_narrow_button_count": 53,
             "accesskit_wide_button_count": 60,
             "accesskit_compact_button_count": 51,
@@ -2011,11 +2027,37 @@ report = {
         "disconnected_streams_on_revoke": 1,
         "unenrolled_reject_count": 1,
         "post_revoke_reject_count": 1,
+        "sidebar_open_count": 2,
+        "sidebar_close_count": 1,
+        "app_reopen_count": 1,
+        "sliver_panel_configured": "class=GPUIPanel nonactivating=true level=3",
+        "accessory_policy_observed": "accessory",
+        "tray_alive_after_close_and_reopen": True,
+        "lifecycle_sequence": [
+            "sidebar_opened",
+            "sliver_opened",
+            "sidebar_closed:native_should_close",
+            "app_reopen",
+            "sidebar_opened",
+        ],
     },
     "case3_trace": {
         "narrow_button_count": 53,
         "wide_button_count": 60,
         "compact_button_count": 51,
+        "disarm_transition": {
+            "before_disabled": True,
+            "mid_200ms_still_disabled": True,
+            "after_enabled": True,
+        },
+        "modal_disarm_transition": {
+            "approve_before_disabled": True,
+            "deny_before_disabled": True,
+            "approve_mid_200ms_still_disabled": True,
+            "deny_mid_200ms_still_disabled": True,
+            "approve_after_enabled": True,
+            "deny_after_enabled": True,
+        },
         "screenshot_sha256": {
             "shot-narrow-obsidian.png": png_sha,
             "shot-wide-vellum.png": png_sha,
@@ -2111,6 +2153,30 @@ assert_m45a_mutation_fails "invalid-png-header-screenshot" 0 \
   'open("docs/evidence/M4.5a/shot-narrow-obsidian.png","wb").write(b"NOT_A_PNG"*2000)'
 assert_m45a_mutation_fails "missing-driver-case" 0 \
   'import json; p="docs/evidence/M4.5a/live-results.json"; d=json.load(open(p))[:-1]; json.dump(d,open(p,"w"))'
+assert_m45a_mutation_fails "stale-driver-manifest-sources" 1 \
+  'import json; p="apps/callyard-companion/target/debug/callyard-companion.driver-manifest.json"; d=json.load(open(p)); d["companion_sources_sha256"]="0"*64; json.dump(d,open(p,"w"))'
+assert_m45a_mutation_fails "release-accessory-policy-false" 0 \
+  'import json; p="docs/evidence/M4.5a/live-results.json"; d=json.load(open(p)); d[1]["observations"]["release_live_accessory_policy_verified"]=False; json.dump(d,open(p,"w"))'
+assert_m45a_mutation_fails "sliver-panel-unconfigured" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5a/live-companion-phase-a.md"); p.write_text(p.read_text().replace("class=GPUIPanel nonactivating=true level=3", "unconfigured"))'
+assert_m45a_mutation_fails "close-reopen-missing" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5a/live-companion-phase-a.md"); p.write_text(p.read_text().replace("\"sidebar_close_count\": 1", "\"sidebar_close_count\": 0"))'
+assert_m45a_mutation_fails "disarm-transition-before-false" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5a/live-companion-phase-a.md"); p.write_text(p.read_text().replace("\"before_disabled\": true", "\"before_disabled\": false"))'
+assert_m45a_mutation_fails "disarm-mid-200ms-false" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5a/live-companion-phase-a.md"); p.write_text(p.read_text().replace("\"mid_200ms_still_disabled\": true", "\"mid_200ms_still_disabled\": false"))'
+assert_m45a_mutation_fails "driver-manifest-wrong-builder" 1 \
+  'import json; p="apps/callyard-companion/target/debug/callyard-companion.driver-manifest.json"; d=json.load(open(p)); d["built_by"]="live-probe"; json.dump(d,open(p,"w"))'
+assert_m45a_mutation_fails "lifecycle-programmatic-close-only" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5a/live-companion-phase-a.md"); p.write_text(p.read_text().replace("sidebar_closed:native_should_close", "sidebar_closed:programmatic_toggle"))'
+assert_m45a_mutation_fails "lifecycle-out-of-order" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5a/live-companion-phase-a.md"); p.write_text(p.read_text().replace("\"sidebar_closed:native_should_close\",\n      \"app_reopen\"", "\"app_reopen\",\n      \"sidebar_closed:native_should_close\""))'
+assert_m45a_mutation_fails "modal-disarm-approve-not-disabled" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5a/live-companion-phase-a.md"); p.write_text(p.read_text().replace("\"approve_before_disabled\": true", "\"approve_before_disabled\": false"))'
+assert_m45a_mutation_fails "modal-disarm-mid-200ms-false" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5a/live-companion-phase-a.md"); p.write_text(p.read_text().replace("\"approve_mid_200ms_still_disabled\": true", "\"approve_mid_200ms_still_disabled\": false"))'
+assert_m45a_mutation_fails "modal-disarm-deny-not-enabled" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5a/live-companion-phase-a.md"); p.write_text(p.read_text().replace("\"deny_after_enabled\": true", "\"deny_after_enabled\": false"))'
 
 M45A_LEAK="$TMP_WORK/m45a-redaction-leak"
 rm -rf "$M45A_LEAK"

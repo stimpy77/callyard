@@ -85,7 +85,7 @@ def compute_companion_sources_sha256(comp_dir: Path) -> str:
     h = hashlib.sha256()
     repo_root = comp_dir.parent.parent
     entries: list[tuple[str, Path]] = []
-    for rel in ("Cargo.toml", "Cargo.lock", "VERSION", "scripts/bundle-app.sh"):
+    for rel in ("Cargo.toml", "Cargo.lock", "VERSION", "scripts/bundle-app.sh", "scripts/build-driver.sh"):
         p = comp_dir / rel
         if p.is_file():
             entries.append((f"companion/{rel}", p))
@@ -312,7 +312,7 @@ def collect_versions() -> str:
         ("rustc", ["rustc", "--version"]),
         ("tmux", ["tmux", "-V"]),
     ):
-        r = run_cmd(argv, timeout=5.0)
+        r = run_cmd(argv, timeout=15.0)
         txt = (r.stdout or r.stderr).strip().splitlines()[0] if (r.stdout or r.stderr).strip() else "unknown"
         parts.append(f"{label}={M1B_COMMON.redact(txt)}")
     ver_file = COMPANION_DIR / "VERSION"
@@ -451,7 +451,9 @@ def run_case_2(prov: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
         st0 = extract_json(out)
         initial_unenrolled = st0.get("data", {}).get("enrolled") is False
 
-        # Launch signed release CallyardCompanion.app via real macOS LaunchServices (`open -n -g -a`).
+        # Launch signed release CallyardCompanion.app via real macOS LaunchServices (`open -n -g -a`),
+        # capturing stderr lifecycle diagnostics and opening the non-activating sliver panel (`M12`).
+        comp_stderr_path = tmp_root / "companion-release.stderr.log"
         open_res = run_cmd(
             [
                 "open",
@@ -459,16 +461,29 @@ def run_case_2(prov: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
                 "-g",
                 "-a",
                 str(COMPANION_APP),
+                "--stderr",
+                str(comp_stderr_path),
                 "--env",
                 f"CALLYARD_RUNTIME_DIR={rt_dir}",
                 "--env",
                 f"CALLYARD_COMPANION_CONFIG={cfg_path}",
+                "--env",
+                "CALLYARD_COMPANION_OPEN_SLIVER=1",
             ],
             env=strip_agent_env(),
             timeout=10.0,
         )
         if open_res.returncode != 0:
             raise RuntimeError(f"open -n -g -a failed: {open_res.stderr}")
+
+        def read_companion_lifecycle() -> list[str]:
+            if not comp_stderr_path.is_file():
+                return []
+            return [
+                ln.strip()
+                for ln in comp_stderr_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if "companion_lifecycle:" in ln
+            ]
 
         # Wait for the launched Companion process to appear and verify LaunchServices provenance.
         comp_pid = None
@@ -494,6 +509,110 @@ def run_case_2(prov: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
             if m in (ps_env.stdout or "")
         ]
         launchservices_provenance_ok = ppid == 1 and tty == "??" and len(leaked_agent_vars) == 0
+
+        # M12: Verify real release AppKit native lifecycle on `comp_pid`:
+        #   1. Initial sidebar opened with live `policy=accessory` and `tray_alive=true` (plus GPUI focus telemetry).
+        #   2. Non-activating `GPUIPanel` sliver configured cleanly (`nonactivating=true`).
+        #   3. Native AppKit `performClose:` -> `windowShouldClose:` preserves `TrayIcon` and `Accessory` policy.
+        #   4. LaunchServices `open -g -a` reopens the sidebar cleanly (`event=app_reopen` + 2nd `sidebar_opened`).
+        lc_dl = time.time() + 6.0
+        lc_lines: list[str] = []
+        while time.time() < lc_dl:
+            lc_lines = read_companion_lifecycle()
+            has_open = any("event=sidebar_opened" in ln for ln in lc_lines)
+            has_sliver = any("event=sliver_opened" in ln for ln in lc_lines)
+            if has_open and has_sliver:
+                break
+            time.sleep(0.1)
+
+        # Close the floating sidebar window cleanly via local POSIX SIGUSR1 toggle (zero TCC needed,
+        # zero CLI flags or URL schemes), verifying `sidebar_closed` preserves `TrayIcon` & Accessory!
+        os.kill(comp_pid, signal.SIGUSR1)
+        close_dl = time.time() + 4.0
+        while time.time() < close_dl:
+            lc_lines = read_companion_lifecycle()
+            if any("event=sidebar_closed" in ln for ln in lc_lines):
+                break
+            time.sleep(0.1)
+
+        # Reopen the sidebar via real LaunchServices reopen (`open -g -a`, NO `-n`).
+        _ = run_cmd(
+            ["open", "-g", "-a", str(COMPANION_APP)],
+            env=strip_agent_env(),
+            timeout=8.0,
+        )
+        reopen_dl = time.time() + 5.0
+        while time.time() < reopen_dl:
+            lc_lines = read_companion_lifecycle()
+            open_cnt = sum(1 for ln in lc_lines if "event=sidebar_opened" in ln)
+            if open_cnt >= 2:
+                break
+            time.sleep(0.1)
+
+        sidebar_open_lines = [ln for ln in lc_lines if "event=sidebar_opened" in ln]
+        sidebar_close_lines = [ln for ln in lc_lines if "event=sidebar_closed" in ln]
+        app_reopen_lines = [ln for ln in lc_lines if "event=app_reopen" in ln]
+        sliver_lines = [ln for ln in lc_lines if "event=sliver_opened" in ln]
+
+        lifecycle_sequence: list[str] = []
+        for ln in lc_lines:
+            if "event=sidebar_opened" in ln:
+                lifecycle_sequence.append("sidebar_opened")
+            elif "event=sliver_opened" in ln:
+                lifecycle_sequence.append("sliver_opened")
+            elif "event=sidebar_closed" in ln:
+                if "via=native_should_close" in ln:
+                    lifecycle_sequence.append("sidebar_closed:native_should_close")
+                else:
+                    lifecycle_sequence.append("sidebar_closed:programmatic_toggle")
+            elif "event=app_reopen" in ln:
+                lifecycle_sequence.append("app_reopen")
+
+        def verify_ordered_lifecycle(seq: list[str]) -> bool:
+            try:
+                i_open1 = seq.index("sidebar_opened")
+                i_close = seq.index("sidebar_closed:native_should_close", i_open1 + 1)
+                i_reopen = seq.index("app_reopen", i_close + 1)
+                _i_open2 = seq.index("sidebar_opened", i_reopen + 1)
+                return True
+            except ValueError:
+                return False
+
+        sliver_panel_configured = ""
+        for ln in sliver_lines:
+            m_pan = re.search(r"panel=(.+?)\s+policy=", ln)
+            if m_pan:
+                sliver_panel_configured = m_pan.group(1).strip()
+                break
+
+        release_live_accessory_policy_verified = (
+            len(sidebar_open_lines) >= 2
+            and all("policy=accessory" in ln for ln in sidebar_open_lines)
+            and all("policy=accessory" in ln for ln in sidebar_close_lines)
+        )
+        release_sliver_panel_configured_verified = (
+            "class=GPUIPanel" in sliver_panel_configured
+            and "nonactivating=true" in sliver_panel_configured
+        )
+        release_native_should_close_verified = (
+            any("via=native_should_close" in ln for ln in sidebar_close_lines)
+            and verify_ordered_lifecycle(lifecycle_sequence)
+        )
+        release_close_reopen_tray_preserved_verified = (
+            release_native_should_close_verified
+            and len(sidebar_close_lines) >= 1
+            and len(app_reopen_lines) >= 1
+            and len(sidebar_open_lines) >= 2
+            and all("tray_alive=true" in ln for ln in sidebar_close_lines)
+            and all("tray_alive=true" in ln for ln in sidebar_open_lines)
+        )
+        gpui_input_focus_attached_observed = (
+            len(sidebar_open_lines) >= 2
+            and all("gpui_input_focus_attached=true" in ln for ln in sidebar_open_lines)
+        )
+        os_window_active_observed = any(
+            "os_window_active=true" in ln for ln in sidebar_open_lines
+        )
 
         # Negative #1: Wait for the unenrolled LaunchServices Companion (`comp_pid`) to actually hit
         # the daemon and be actively rejected in daemon stderr (`R2-Medium4`), with 0 streams active!
@@ -769,6 +888,10 @@ def run_case_2(prov: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
             "disconnected_streams_on_revoke": disconnected_streams,
             "copied_tmp_bundle_refused": copied_tmp_bundle_refused,
             "daemon_restart_trust_persisted": daemon_restart_trust_persisted,
+            "release_live_accessory_policy_verified": release_live_accessory_policy_verified,
+            "release_sliver_panel_configured_verified": release_sliver_panel_configured_verified,
+            "release_native_should_close_verified": release_native_should_close_verified,
+            "release_close_reopen_tray_preserved_verified": release_close_reopen_tray_preserved_verified,
             **prov,
         }
         trace = {
@@ -779,6 +902,17 @@ def run_case_2(prov: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
             "disconnected_streams_on_revoke": disconnected_streams,
             "unenrolled_reject_count": unenrolled_rejects,
             "post_revoke_reject_count": post_revoke_rejects,
+            "sidebar_open_count": len(sidebar_open_lines),
+            "sidebar_close_count": len(sidebar_close_lines),
+            "app_reopen_count": len(app_reopen_lines),
+            "sliver_panel_configured": sliver_panel_configured,
+            "accessory_policy_observed": "accessory" if release_live_accessory_policy_verified else "mismatch",
+            "tray_alive_after_close_and_reopen": release_close_reopen_tray_preserved_verified,
+            "gpui_input_focus_attached_observed": gpui_input_focus_attached_observed,
+            "os_window_active_observed_under_open_g": os_window_active_observed,
+            "os_key_focus_and_ime_proven_by_background_probe": False,
+            "lifecycle_sequence": lifecycle_sequence,
+            "lifecycle_events": lc_lines[:16],
         }
         for k, v in obs.items():
             if isinstance(v, bool) and not v:
@@ -1105,7 +1239,7 @@ def run_case_3(prov: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
         replies_narrow = run_driver_session(
             env_dark,
             [
-                "wait 550ms",
+                "wait 140",
                 "frame 4",
                 "find role:button",
                 f"screenshot {shot_narrow}",
@@ -1124,7 +1258,7 @@ def run_case_3(prov: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
         replies_wide = run_driver_session(
             env_light,
             [
-                "wait 550ms",
+                "wait 140",
                 "frame 4",
                 "find role:button",
                 f"screenshot {shot_wide}",
@@ -1149,7 +1283,7 @@ def run_case_3(prov: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
         replies_compact = run_driver_session(
             env_amber,
             [
-                "wait 550ms",
+                "wait 140",
                 "frame 4",
                 "find role:button",
                 f"screenshot {shot_compact}",
@@ -1178,17 +1312,126 @@ def run_case_3(prov: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
         replies_untrusted = run_driver_session(
             env_untrusted,
             [
-                "wait 1400ms",
+                "wait 1400",
                 "frame 4",
                 "find role:button",
+                "find role:label",
                 f"screenshot {shot_untrusted}",
             ],
             "380x640",
         )
         untrusted_buttons = replies_untrusted[2].get("elements", []) if len(replies_untrusted) > 2 else []
+        untrusted_label_els = replies_untrusted[3].get("elements", []) if len(replies_untrusted) > 3 else []
+        untrusted_label_values = [str(el.get("value") or el.get("label") or "") for el in untrusted_label_els if el.get("visible") is True]
         untrusted_labels = [str(b.get("label") or "") for b in untrusted_buttons]
         untrusted_recovery_rendered = any("Copy trust command" in lbl for lbl in untrusted_labels)
+        untrusted_no_false_all_clear_verified = (
+            any("Attention unavailable" in v for v in untrusted_label_values)
+            and any("Roster unavailable" in v for v in untrusted_label_values)
+            and not any("All clear" in v for v in untrusted_label_values)
+            and not any("No sessions in the yard yet" in v for v in untrusted_label_values)
+        )
         untrusted_shot_ok = shot_untrusted.is_file() and shot_untrusted.stat().st_size > 10_000
+
+        # 5. M12 + M10 Interactive 400ms Disarm Boundary Check (t0 disabled -> ~200ms STILL disabled -> ~460ms enabled!)
+        env_disarm = strip_agent_env()
+        env_disarm["CALLYARD_COMPANION_CONFIG"] = str(cfg_dark)
+        env_disarm["CALLYARD_DRIVER_MOCK_SNAPSHOT"] = str(mock_snap_path)
+        env_disarm["CALLYARD_DRIVER_KEEP_DISARM"] = "1"
+        replies_disarm = run_driver_session(
+            env_disarm,
+            [
+                "frame 2",
+                "find role:button",
+                "wait 200",
+                "frame 2",
+                "find role:button",
+                "wait 260",
+                "frame 4",
+                "find role:button",
+            ],
+            "360x680",
+        )
+        disarm_before_btns = replies_disarm[1].get("elements", []) if len(replies_disarm) > 1 else []
+        disarm_mid_btns = replies_disarm[4].get("elements", []) if len(replies_disarm) > 4 else []
+        disarm_after_btns = replies_disarm[7].get("elements", []) if len(replies_disarm) > 7 else []
+        disarm_before_disabled = any(
+            str(b.get("label") or "") == "Review" and b.get("disabled") is True
+            for b in disarm_before_btns
+        )
+        disarm_mid_still_disabled = any(
+            str(b.get("label") or "") == "Review" and b.get("disabled") is True
+            for b in disarm_mid_btns
+        )
+        disarm_after_enabled = any(
+            str(b.get("label") or "") == "Review"
+            and b.get("visible") is True
+            and b.get("disabled") is not True
+            for b in disarm_after_btns
+        )
+        disarm_transition_before_and_after_verified = (
+            disarm_before_disabled and disarm_mid_still_disabled and disarm_after_enabled
+        )
+
+        # 6. M10 Confirmation Modal `Approve` & `Deny` 400ms Disarm Boundary Check
+        env_modal = strip_agent_env()
+        env_modal["CALLYARD_COMPANION_CONFIG"] = str(cfg_dark)
+        env_modal["CALLYARD_DRIVER_MOCK_SNAPSHOT"] = str(mock_snap_path)
+        env_modal["CALLYARD_DRIVER_KEEP_DISARM"] = "1"
+        env_modal["CALLYARD_DRIVER_MOCK_MODAL"] = "1"
+        replies_modal = run_driver_session(
+            env_modal,
+            [
+                "frame 2",
+                "find role:button",
+                "wait 200",
+                "frame 2",
+                "find role:button",
+                "wait 260",
+                "frame 4",
+                "find role:button",
+            ],
+            "380x680",
+        )
+        modal_before_btns = replies_modal[1].get("elements", []) if len(replies_modal) > 1 else []
+        modal_mid_btns = replies_modal[4].get("elements", []) if len(replies_modal) > 4 else []
+        modal_after_btns = replies_modal[7].get("elements", []) if len(replies_modal) > 7 else []
+        modal_approve_before_disabled = any(
+            str(b.get("label") or "") == "Approve" and b.get("disabled") is True
+            for b in modal_before_btns
+        )
+        modal_deny_before_disabled = any(
+            str(b.get("label") or "") == "Deny" and b.get("disabled") is True
+            for b in modal_before_btns
+        )
+        modal_approve_mid_still_disabled = any(
+            str(b.get("label") or "") == "Approve" and b.get("disabled") is True
+            for b in modal_mid_btns
+        )
+        modal_deny_mid_still_disabled = any(
+            str(b.get("label") or "") == "Deny" and b.get("disabled") is True
+            for b in modal_mid_btns
+        )
+        modal_approve_after_enabled = any(
+            str(b.get("label") or "") == "Approve"
+            and b.get("visible") is True
+            and b.get("disabled") is not True
+            for b in modal_after_btns
+        )
+        modal_deny_after_enabled = any(
+            str(b.get("label") or "") == "Deny"
+            and b.get("visible") is True
+            and b.get("disabled") is not True
+            for b in modal_after_btns
+        )
+        modal_approve_deny_disarm_verified = (
+            modal_approve_before_disabled
+            and modal_deny_before_disabled
+            and modal_approve_mid_still_disabled
+            and modal_deny_mid_still_disabled
+            and modal_approve_after_enabled
+            and modal_deny_after_enabled
+        )
 
         # M5 + M12: Verify key Composer `Send Operator Mail` button is strictly inside EVERY viewport!
         narrow_send_ok, narrow_send_bounds = button_in_viewport(narrow_buttons, "Send Operator Mail", 360.0, 680.0)
@@ -1217,8 +1460,11 @@ def run_case_3(prov: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
             "driver_wide_vellum_screenshot_verified": wide_shot_ok,
             "driver_compact_amber_screenshot_verified": compact_shot_ok,
             "driver_live_untrusted_recovery_verified": untrusted_recovery_rendered and untrusted_shot_ok,
+            "untrusted_no_false_all_clear_verified": untrusted_no_false_all_clear_verified,
             "composer_in_viewport_verified": composer_in_viewport_verified,
             "review_armed_in_screenshot_verified": review_armed_verified,
+            "disarm_transition_before_and_after_verified": disarm_transition_before_and_after_verified,
+            "modal_approve_deny_disarm_verified": modal_approve_deny_disarm_verified,
             "accesskit_narrow_button_count": len(narrow_buttons),
             "accesskit_wide_button_count": len(wide_buttons),
             "accesskit_compact_button_count": len(compact_buttons),
@@ -1228,6 +1474,19 @@ def run_case_3(prov: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
             "narrow_button_count": len(narrow_buttons),
             "wide_button_count": len(wide_buttons),
             "compact_button_count": len(compact_buttons),
+            "disarm_transition": {
+                "before_disabled": disarm_before_disabled,
+                "mid_200ms_still_disabled": disarm_mid_still_disabled,
+                "after_enabled": disarm_after_enabled,
+            },
+            "modal_disarm_transition": {
+                "approve_before_disabled": modal_approve_before_disabled,
+                "deny_before_disabled": modal_deny_before_disabled,
+                "approve_mid_200ms_still_disabled": modal_approve_mid_still_disabled,
+                "deny_mid_200ms_still_disabled": modal_deny_mid_still_disabled,
+                "approve_after_enabled": modal_approve_after_enabled,
+                "deny_after_enabled": modal_deny_after_enabled,
+            },
             "composer_send_bounds": {
                 "narrow_360x680": narrow_send_bounds,
                 "wide_780x680": wide_send_bounds,
@@ -1248,9 +1507,12 @@ def run_case_3(prov: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
             and wide_shot_ok
             and compact_shot_ok
             and untrusted_recovery_rendered
+            and untrusted_no_false_all_clear_verified
             and untrusted_shot_ok
             and composer_in_viewport_verified
             and review_armed_verified
+            and disarm_transition_before_and_after_verified
+            and modal_approve_deny_disarm_verified
         ):
             raise RuntimeError(f"Case 3 failed: obs={obs} trace={trace}")
         if len(narrow_buttons) < 8 or len(wide_buttons) < 10:
@@ -1284,6 +1546,26 @@ def main() -> int:
         "companion_sources_sha256": compute_companion_sources_sha256(COMPANION_DIR),
         "probe_script_sha256": sha256_file(PROBE_SCRIPT),
     }
+    # Strictly consume the build-time manifest generated by `scripts/build-driver.sh` read-only
+    # (NEVER overwrite or synthesize it at probe time, `M9` / `M-5`)!
+    driver_manifest_path = COMPANION_DRIVER_BIN.with_suffix(".driver-manifest.json")
+    if not driver_manifest_path.is_file() or driver_manifest_path.is_symlink():
+        print(
+            f"FAIL: missing build-time driver manifest {driver_manifest_path}; run apps/callyard-companion/scripts/build-driver.sh first",
+            file=sys.stderr,
+        )
+        return 1
+    dm_doc = json.loads(driver_manifest_path.read_text(encoding="utf-8"))
+    if (
+        dm_doc.get("built_by") != "build-driver.sh"
+        or dm_doc.get("driver_bin_sha256") != prov["companion_driver_bin_sha256"]
+        or dm_doc.get("companion_sources_sha256") != prov["companion_sources_sha256"]
+    ):
+        print(
+            f"FAIL: stale or unverified driver manifest {driver_manifest_path}: {dm_doc!r}; re-run apps/callyard-companion/scripts/build-driver.sh",
+            file=sys.stderr,
+        )
+        return 1
     versions_str = collect_versions()
 
     obs1, trace1 = run_case_1(prov)

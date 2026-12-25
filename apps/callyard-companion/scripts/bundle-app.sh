@@ -171,7 +171,7 @@ def compute_companion_sources_sha256(comp_dir: Path) -> str:
     h = hashlib.sha256()
     repo_root = comp_dir.parent.parent
     entries: list[tuple[str, Path]] = []
-    for rel in ("Cargo.toml", "Cargo.lock", "VERSION", "scripts/bundle-app.sh"):
+    for rel in ("Cargo.toml", "Cargo.lock", "VERSION", "scripts/bundle-app.sh", "scripts/build-driver.sh"):
         p = comp_dir / rel
         if p.is_file():
             entries.append((f"companion/{rel}", p))

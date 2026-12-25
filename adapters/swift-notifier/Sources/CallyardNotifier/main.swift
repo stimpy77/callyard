@@ -535,7 +535,7 @@ private func applyLevel(_ levelSpec: String, to content: UNMutableNotificationCo
 private let notifierVersion: String =
     (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
         .trimmingCharacters(in: .whitespacesAndNewlines)
-        .nilIfEmpty ?? "0.2.0"
+        .nilIfEmpty ?? "0.2.1"
 
 private extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }

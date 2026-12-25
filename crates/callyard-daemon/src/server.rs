@@ -194,6 +194,8 @@ impl DaemonServer {
         let plugin_listener = bind_restricted_listener(&plugin_sock)?;
 
         let _ = broker.restart_engine().on_daemon_start_fast(&broker);
+        // Drain any crash-recovery alert/delivery events committed during `Store::open` / startup (`M5`).
+        broker.drain_committed_events();
 
         let mut threads = Vec::new();
 

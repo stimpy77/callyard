@@ -2771,14 +2771,21 @@ required_bool_obs = {
         "post_revoke_denial_verified",
         "copied_tmp_bundle_refused",
         "daemon_restart_trust_persisted",
+        "release_live_accessory_policy_verified",
+        "release_sliver_panel_configured_verified",
+        "release_native_should_close_verified",
+        "release_close_reopen_tray_preserved_verified",
     ),
     "m45a-live-driver-accesskit-and-rendered-screenshots": (
         "driver_narrow_obsidian_screenshot_verified",
         "driver_wide_vellum_screenshot_verified",
         "driver_compact_amber_screenshot_verified",
         "driver_live_untrusted_recovery_verified",
+        "untrusted_no_false_all_clear_verified",
         "composer_in_viewport_verified",
         "review_armed_in_screenshot_verified",
+        "disarm_transition_before_and_after_verified",
+        "modal_approve_deny_disarm_verified",
     ),
 }
 
@@ -2886,9 +2893,55 @@ for rkey in ("unenrolled_reject_count", "post_revoke_reject_count"):
     rv = c2_trace.get(rkey)
     if type(rv) is not int or rv < 1:
         die(f"case2_trace.{rkey} must be strict integer >= 1 proving real daemon rejection (got {rv!r})")
+if (
+    type(c2_trace.get("sidebar_open_count")) is not int
+    or c2_trace.get("sidebar_open_count", 0) < 2
+    or type(c2_trace.get("sidebar_close_count")) is not int
+    or c2_trace.get("sidebar_close_count", 0) < 1
+    or type(c2_trace.get("app_reopen_count")) is not int
+    or c2_trace.get("app_reopen_count", 0) < 1
+):
+    die(f"case2_trace failed release close/reopen lifecycle counts (M12): {c2_trace!r}")
+if c2_trace.get("accessory_policy_observed") != "accessory" or c2_trace.get("tray_alive_after_close_and_reopen") is not True:
+    die(f"case2_trace failed live accessory policy / tray survival invariants (M12): {c2_trace!r}")
+sliver_cfg = str(c2_trace.get("sliver_panel_configured") or "")
+if "class=GPUIPanel" not in sliver_cfg or "nonactivating=true" not in sliver_cfg:
+    die(f"case2_trace.sliver_panel_configured missing GPUIPanel nonactivating proof (M12): {sliver_cfg!r}")
+lc_seq = c2_trace.get("lifecycle_sequence")
+if not isinstance(lc_seq, list):
+    die(f"case2_trace.lifecycle_sequence must be an ordered list of lifecycle transitions (M10): {lc_seq!r}")
+try:
+    i_open1 = lc_seq.index("sidebar_opened")
+    i_close = lc_seq.index("sidebar_closed:native_should_close", i_open1 + 1)
+    i_reopen = lc_seq.index("app_reopen", i_close + 1)
+    _i_open2 = lc_seq.index("sidebar_opened", i_reopen + 1)
+except ValueError:
+    die(
+        "case2_trace.lifecycle_sequence must prove ordered transition "
+        f"sidebar_opened -> sidebar_closed:native_should_close -> app_reopen -> sidebar_opened (M10), got: {lc_seq!r}"
+    )
 
 # Verify all 4 rendered PNG screenshots exist inside ev_dir with valid PNG header, size, AND exact SHA-256!
 c3_trace = md_doc.get("case3_trace") or {}
+disarm_t = c3_trace.get("disarm_transition")
+if (
+    not isinstance(disarm_t, dict)
+    or disarm_t.get("before_disabled") is not True
+    or disarm_t.get("mid_200ms_still_disabled") is not True
+    or disarm_t.get("after_enabled") is not True
+):
+    die(f"case3_trace.disarm_transition must prove before, mid-200ms, and after 400ms disarm (M10/M12): {disarm_t!r}")
+modal_disarm_t = c3_trace.get("modal_disarm_transition")
+if (
+    not isinstance(modal_disarm_t, dict)
+    or modal_disarm_t.get("approve_before_disabled") is not True
+    or modal_disarm_t.get("deny_before_disabled") is not True
+    or modal_disarm_t.get("approve_mid_200ms_still_disabled") is not True
+    or modal_disarm_t.get("deny_mid_200ms_still_disabled") is not True
+    or modal_disarm_t.get("approve_after_enabled") is not True
+    or modal_disarm_t.get("deny_after_enabled") is not True
+):
+    die(f"case3_trace.modal_disarm_transition must prove before, mid-200ms, and after 400ms disarm on Approve & Deny (M10): {modal_disarm_t!r}")
 shot_shas = c3_trace.get("screenshot_sha256")
 if not isinstance(shot_shas, dict):
     die("case3_trace.screenshot_sha256 missing or non-object")
@@ -2914,7 +2967,7 @@ if enforce_bin_sha == "1":
         h = hashlib.sha256()
         repo_root = comp_dir.resolve().parent.parent
         entries = []
-        for rel in ("Cargo.toml", "Cargo.lock", "VERSION", "scripts/bundle-app.sh"):
+        for rel in ("Cargo.toml", "Cargo.lock", "VERSION", "scripts/bundle-app.sh", "scripts/build-driver.sh"):
             p = comp_dir / rel
             if p.is_file():
                 entries.append((f"companion/{rel}", p))
@@ -2963,6 +3016,16 @@ if enforce_bin_sha == "1":
     cur_driver_sha = hashlib.sha256(driver_bin.read_bytes()).hexdigest()
     if ref_prov["companion_driver_bin_sha256"] != cur_driver_sha:
         die(f"observations.companion_driver_bin_sha256 ({ref_prov['companion_driver_bin_sha256']}) disagrees with built {driver_bin} ({cur_driver_sha})")
+    driver_manifest = driver_bin.with_suffix(".driver-manifest.json")
+    if not driver_manifest.is_file() or driver_manifest.is_symlink():
+        die(f"missing debug driver build manifest tying driver binary to sources (R3-Low6): {driver_manifest}")
+    dm_doc = json.loads(driver_manifest.read_text(encoding="utf-8"))
+    if (
+        dm_doc.get("built_by") != "build-driver.sh"
+        or dm_doc.get("driver_bin_sha256") != cur_driver_sha
+        or dm_doc.get("companion_sources_sha256") != cur_sources_sha
+    ):
+        die(f"driver build manifest disagrees with build-driver.sh / current driver binary / sources (M9): {dm_doc!r}")
 
     if platform.system() == "Darwin":
         comp_path = Path(companion_bin_str)
@@ -3025,6 +3088,7 @@ check_m45a() {
   require_nonempty_file "apps/callyard-companion/Cargo.toml"
   require_nonempty_file "apps/callyard-companion/Cargo.lock"
   require_nonempty_file "apps/callyard-companion/scripts/bundle-app.sh"
+  require_nonempty_file "apps/callyard-companion/scripts/build-driver.sh"
   require_executable_probes "probes/m45a" live-companion-phase-a.py
 
   echo "==> [M4.5a] Root workspace zero-GUI isolation check (cargo tree)"
@@ -3035,8 +3099,9 @@ check_m45a() {
   fi
 
   require_executed_tests callyard-protocol "" 23 "callyard-protocol"
-  require_executed_tests callyard-store "" 7 "callyard-store"
-  require_executed_tests callyard-daemon "m45a_groups_" 8 "callyard-daemon::m45a_groups_"
+  require_executed_tests callyard-store "" 8 "callyard-store"
+  require_executed_tests callyard-hosts "" 9 "callyard-hosts"
+  require_executed_tests callyard-daemon "m45a_groups_" 10 "callyard-daemon::m45a_groups_"
   require_executed_tests callyard-cli "" 13 "callyard-cli"
 
   echo "==> [M4.5a] Excluded child workspace apps/callyard-companion fmt, clippy & gpui_kit tests"
@@ -3045,11 +3110,16 @@ check_m45a() {
   (cd apps/callyard-companion && cargo clippy --all-targets --features test-support -- -D warnings)
   (cd apps/callyard-companion && cargo clippy --all-targets --features driver -- -D warnings)
 
+  local comp_test_cfg
+  comp_test_cfg="$(mktemp "${TMPDIR:-/tmp}/callyard-companion-test-cfg.XXXXXX.json")"
+  rm -f "$comp_test_cfg"
   local comp_out
-  comp_out="$(cd apps/callyard-companion && cargo test -q --features test-support 2>&1)" || {
+  comp_out="$(cd apps/callyard-companion && CALLYARD_COMPANION_CONFIG="$comp_test_cfg" cargo test -q --features test-support 2>&1)" || {
+    rm -f "$comp_test_cfg"
     echo "$comp_out" >&2
     fail "apps/callyard-companion cargo test --features test-support failed"
   }
+  rm -f "$comp_test_cfg"
   TEST_OUT="$comp_out" python3 - <<'PY' || fail "apps/callyard-companion executed test check failed"
 import os, re, sys
 text = os.environ["TEST_OUT"]
@@ -3060,8 +3130,8 @@ if not matches:
 passed = sum(int(p) for p, _, _ in matches)
 failed = sum(int(f) for _, f, _ in matches)
 ignored = sum(int(i) for _, _, i in matches)
-if failed > 0 or ignored > 0 or passed < 12:
-    print(f"FAIL: apps/callyard-companion tests had passed={passed}, failed={failed}, ignored={ignored} (expected >=12 passed, 0 failed, 0 ignored)", file=sys.stderr)
+if failed > 0 or ignored > 0 or passed < 20:
+    print(f"FAIL: apps/callyard-companion tests had passed={passed}, failed={failed}, ignored={ignored} (expected >=20 passed, 0 failed, 0 ignored)", file=sys.stderr)
     sys.exit(1)
 PY
 

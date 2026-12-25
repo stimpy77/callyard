@@ -1368,7 +1368,7 @@ pub(crate) fn format_rpc_result(res: &RpcResult) -> String {
             g.member_conv_ids.len(),
             g.parent_group_id.as_deref().unwrap_or("root")
         ),
-        RpcResult::GroupsList { groups } => {
+        RpcResult::GroupsList { groups, .. } => {
             if groups.is_empty() {
                 "No groups defined.".to_string()
             } else {
@@ -2168,7 +2168,7 @@ fn run_group_cmd(action: &GroupAction, stdout: &mut impl Write) -> ExitCode {
             BrokerClient::caller_claim_from_env(),
             RpcMethod::ListGroups,
         ) {
-            Ok(RpcResult::GroupsList { groups }) => Ok(groups),
+            Ok(RpcResult::GroupsList { groups, .. }) => Ok(groups),
             Ok(_) => Err("unexpected response from ListGroups".to_string()),
             Err(e) => Err(e.to_string()),
         }
@@ -2295,7 +2295,14 @@ fn run_group_cmd(action: &GroupAction, stdout: &mut impl Write) -> ExitCode {
             json,
         } => {
             let is_add = matches!(action, GroupAction::Add { .. });
-            let grp = match fetch_groups().and_then(|gs| find_group(&gs, group)) {
+            let existing_groups = match fetch_groups() {
+                Ok(gs) => gs,
+                Err(e) => {
+                    let _ = writeln!(io::stderr(), "callyard: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let grp = match find_group(&existing_groups, group) {
                 Ok(g) => g,
                 Err(e) => {
                     let _ = writeln!(io::stderr(), "callyard: {e}");
@@ -2335,12 +2342,33 @@ fn run_group_cmd(action: &GroupAction, stdout: &mut impl Write) -> ExitCode {
                     next_ids.retain(|c| c != &m.conversation_id);
                 }
             }
+            let mut expected_members = Vec::new();
+            let mut src_rev_seen = std::collections::BTreeSet::new();
+            let mut expected_source_group_revisions = Vec::new();
+            for cid in &next_ids {
+                if let Some(m) = all_members.iter().find(|m| &m.conversation_id == cid) {
+                    expected_members.push(callyard_protocol::ExpectedMemberMove {
+                        conversation_id: m.conversation_id.clone(),
+                        expected_epoch: m.membership_epoch,
+                        expected_source_group_id: m.group_id.clone(),
+                    });
+                    if let Some(ref src_gid) = m.group_id
+                        && src_gid != &grp.group_id
+                        && src_rev_seen.insert(src_gid.clone())
+                        && let Some(sg) = existing_groups.iter().find(|g| &g.group_id == src_gid)
+                    {
+                        expected_source_group_revisions.push((sg.group_id.clone(), sg.revision));
+                    }
+                }
+            }
             execute_rpc_jsonable(
                 true,
                 RpcMethod::SetGroupMembers {
                     group_id: grp.group_id,
                     conversation_ids: next_ids,
                     expected_revision: grp.revision,
+                    expected_members,
+                    expected_source_group_revisions,
                 },
                 *json,
                 stdout,

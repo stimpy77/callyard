@@ -14,30 +14,30 @@
 | **Primary User** | Operator running 2–10 concurrent coding-agent sessions across multiple terminal hosts (`cmux 2`, `rex`, Ghostty, `Terminal.app`, `tmux`) and multiple harnesses (`claude`, `codex`, and in `M5` `agy`, `pi`, `omp`, `opencode`). |
 | **First Useful Result (< 2s)** | Glance at the menu bar badge, collapsed sliver, or expanded top strip to answer **"Does anything need my `Attention` right now?"** (driven by broker-authoritative `attention_total_count`) — then inspect full untruncated details and act safely in one flow. |
 | **Costliest Mistakes to Prevent** | 1. **Misclicking an OOB approval** when live events reorder `Attention`, or approving a truncated/blind `--then` or `event-command`.<br>2. Sending to a **stale recipient target** after a group change or member rename.<br>3. Focusing a **reused/stale terminal surface** or assuming a background window rose when only a `tmux` pane switched.<br>4. Acting on **stale/truncated/disconnected state** or double-submitting after a timeout.<br>5. Losing a typed draft on error. |
-| **Observable Proof of Success** | Split verification gate: (1) Automated `#[gpui_kit::test]` assertions + `GPUI_KIT_DRIVER` AccessKit & PNG checks in **non-enrolled debug/test builds**; (2) Signed release `CallyardCompanion.app` (verified via Cargo artifact JSON to contain **zero** `driver`/`test-support` features) enrolled via `callyard companion trust`, launched from Finder/LaunchServices, verified for real focus/IME/tray/auth + negative security tests (unenrolled hash, copied bundle, revocation cutting active stream, wrong binding, daemon restart). |
+| **Observable Proof of Success** | Split verification gate: (1) Automated `#[gpui_kit::test]` assertions + `GPUI_KIT_DRIVER` AccessKit & PNG checks in **non-enrolled debug/test builds** (built via `scripts/build-driver.sh` build-time manifest); (2) Signed release `CallyardCompanion.app` (verified via Cargo artifact JSON to contain **zero** `driver`/`test-support` features) enrolled via `callyard companion trust`, launched from LaunchServices (`open -n -g -a`), verified for real accessory policy, `TrayIcon` persistence across native AppKit `performClose:` -> `windowShouldClose:` & reopen, `GPUIPanel` non-activating sliver, UDS auth, and negative security tests (unenrolled hash, copied `/tmp` bundle, revocation cutting active stream, wrong binding, daemon restart); foreground OS key-window focus & live IME typing are tracked as manual interactive operator checks. |
 
 ---
 
 ## 2. Visual Direction Card (Authentic Switchboard Identity)
 
 - **Subject Materials:** *Anodized rail aluminum, machined carbon switchboard panels, oscilloscope phosphor glass, architectural drafting vellum.*
-- **Typography (2 families max, `tabular-nums`, crisp `I l 1 O 0` distinction):**
-  - **UI Sans:** macOS System SF Pro / Inter (`400`/`500`/`600`; sentence-case labels; `13px` body, `14px` section headers, `15px` wordmark; no primary text below `13px`).
-  - **Monospace:** SF Mono / JetBrains Mono (`12px`–`13px` `tabular-nums` for `@names`, `#short_id`, timestamps, latencies, and copyable CLI commands using **bare short IDs** per `ADR-0003` while displaying `#short_id`).
+- **Typography & Configurable Precision HUD Scale (2 families max, `tabular-nums`, crisp `I l 1 O 0` distinction):**
+  - **UI Sans:** macOS System SF Pro / Inter (`400`/`500`/`600`; sentence-case labels). Defaults to **`0.78×` Precision HUD scale** (`window.set_rem_size(16px * ui_scale)`, operator-requested tight high-DPI Retina density) and is live-configurable from **`65%` to `130%`** via the **Preferences modal (`⌘,`)** or `⌘−` / `⌘=` / `⌘0` zoom shortcuts (persisted atomically to `companion.json` with inline error surfacing on write failure). Standard `100%` scale renders `13px–14px` primary body text; at compact HUD scales, **consequential security confirmation dialogs (`confirmation-detail-modal`) enforce fixed readable floors (`14px` title, `13px` summary, `12px` structured payload & metadata)** independent of HUD scaling.
+  - **Monospace:** SF Mono / JetBrains Mono (`tabular-nums` for `@names`, `#short_id`, timestamps, latencies, and copyable CLI commands using **bare short IDs** per `ADR-0003` while displaying `#short_id`).
 - **Opening Screen:** **Content-first workspace (no hero, no marketing chrome, no decorative stat cards, no fake "LIVE" dots).**
-- **One Signature Move:** **Live Metal Switchboard Canvas + Magnetic Collapsible Telemetry Sliver.**
-- **Themes (4 selectable `.theme-schema.json` themes — light themes specify distinct darker text variants meeting WCAG ≥ 4.5:1 alongside brighter graphical accents!):**
+- **One Signature Move:** **Live 120Hz Metal Switchboard Canvas + Magnetic Collapsible Telemetry Sliver.**
+- **Themes (4 selectable `.theme-schema.json` themes — light themes specify distinct darker text variants AND opaque WCAG-AA-verified resting/hover/active interactive button fills ≥ 4.5:1, plus opaque `1.0` alpha offline canvas labels!):**
 
-| Theme | Mode | Background | Surfaces | Border | Text / Muted | Graphical Accent (Text Variant ≥ 4.5:1) | Attention / Urgent / Reply Text (≥ 4.5:1) |
+| Theme | Mode | Background | Surfaces | Border | Text / Muted | Graphical Accent (Hover / Active / Text ≥ 4.5:1) | Attention / Urgent / Reply Text (≥ 4.5:1) |
 |---|---|---|---|---|---|---|---|
-| **Switchboard Obsidian** *(Default Dark)* | Dark | `#0B0E11` | `#12171D` / `#182028` | `#24303B` | `#E6EDF3` / `#8A9BA8` | `#38E8B0` (`#38E8B0`) | `#F5A623` / `#F05A5A` / `#58B4FF` |
-| **Drafting Vellum** *(Default Light)* | Light | `#F4F5F2` | `#FFFFFF` / `#EAECE7` | `#D0D5CC` | `#141916` / `#4E5952` | `#1A9E5C` (**text `#116B3D`**) | **text `#8F4B00`** / `#B42323` / `#15579C` |
-| **Amber Constellation** | Dark | `#100E0C` | `#191613` / `#221E19` | `#332B24` | `#F0EAE2` / `#A39688` | `#F2994A` (`#F2994A`) | `#F5C451` / `#E05A47` / `#7CC4B8` |
-| **Daylight Telemetry** | Light | `#FAFAFB` | `#FFFFFF` / `#ECEFF3` | `#D5DCE4` | `#111827` / `#4B5868` | `#2563EB` (**text `#1D4ED8`**) | **text `#92400E`** / `#B91C1C` / **text `#0A665F`** |
+| **Switchboard Obsidian** *(Default Dark)* | Dark | `#0B0E11` | `#12171D` / `#182028` | `#24303B` | `#E6EDF3` / `#8A9BA8` | `#38E8B0` (`#52EEBC` / `#29CC99` / `#38E8B0`) | `#F5A623` / `#F05A5A` / `#58B4FF` |
+| **Drafting Vellum** *(Default Light)* | Light | `#F4F5F2` | `#FFFFFF` / `#EAECE7` | `#D0D5CC` | `#141916` / `#4E5952` | `#137A47` (`#0F663B` / `#0B522F` / **text `#116B3D`**) | **text `#8F4B00`** / `#B42323` / `#15579C` |
+| **Amber Constellation** | Dark | `#100E0C` | `#191613` / `#221E19` | `#332B24` | `#F0EAE2` / `#A39688` | `#F2994A` (`#F6AC68` / `#DF8434` / `#F2994A`) | `#F5C451` / `#E05A47` / `#7CC4B8` |
+| **Daylight Telemetry** | Light | `#FAFAFB` | `#FFFFFF` / `#ECEFF3` | `#D5DCE4` | `#111827` / `#4B5868` | `#2563EB` (`#1D4ED8` / `#1E40AF` / **text `#1D4ED8`**) | **text `#92400E`** / `#B91C1C` / **text `#0A665F`** |
 
 *Motion & Rendering Honesty:*
 - Dark elevation uses lighter surfaces + 1px rules; color NEVER carries status alone (`IDLE`, `BUSY`, `APPROVAL`, `PAUSED`, `DND`, `OWED`, `UNKNOWN`).
-- Active frames run only during real traffic bursts (`gpui` throttles idle/inactive windows to ~30fps); macOS `NSWorkspace.accessibilityDisplayShouldReduceMotion` switches animations to crisp static 1.5s highlights and instant toggles.
+- Active animation frames wake with **0ms latency** via `ensure_burst_ticker()` strictly during real traffic bursts or `400ms` confirmation disarm windows at the configured cadence (**`120 fps` ProMotion default**, configurable `120 / 60 / 30 fps` in Preferences) and stop completely when quiet (zero idle animation timer; lightweight `35ms`/`40ms` non-rendering main-loop queue drainers remain for incoming UDS/tray messages); macOS `NSWorkspace.accessibilityDisplayShouldReduceMotion` (or explicit `System / Off / On` override in Preferences) switches animations to crisp static 1.5s highlights and instant toggles.
 
 ---
 
@@ -50,7 +50,7 @@
 | **Docked Narrow Rail (`320px–440px`, primary daily driver)** | Single column: `36px` header (with graceful overflow pill when `YOLO` + `PAUSED` + `MUTED` all appear together), pinned `Attention` strip (max `190px`), collapsible `130–180px` Switchboard Canvas, `Roster` \| `Stream` tabs, anchored composer. |
 | **Medium Single-Column (`441px–679px`, wide dock / mid float)** | Same vertical structure as `320–440px` with expanded inline metadata columns (full harness version/host badge, wider preview text, roomier `200px` canvas, full header badges without overflow). |
 | **Wide Floating / Split (`≥ 680px`)** | Two-column workspace: Left (`310–340px`) = `Attention` + Hierarchical Groups & Roster + Composer; Right (flex) = Top half Live Switchboard Canvas + Bottom half Live Stream & Inline Detail Inspector. |
-| **OS Menu Bar Icon (`LSUIElement`, always resident)** | App-owned `TrayIcon` (`18x18@2x` monochrome template glyph + numeric `attention_total_count` ONLY when `> 0`). Never rebuilt while open. Submenu: `Show / Hide Sidebar` *(hotkey label added in `M4.5b`, default `⌃⌥Space`)*, `Attention (N)` *(clicking any confirmation opens full details in sidebar — NEVER 1-click blind approve!)*, `Docking` (`M4.5b`), `Yard Controls` (`Pause/Resume`, `Mute`, read-only `Guardrails`), `Theme`, `Daemon Status / Reconnect`, `Quit Companion (Daemon keeps running)`. |
+| **OS Menu Bar Icon (`LSUIElement`, always resident)** | App-owned `TrayIcon` (`18x18@2x` monochrome template glyph + numeric `attention_total_count` ONLY when connected and `> 0`; shows `Unavailable — Untrusted/Offline` with zero stale items when disconnected). Never rebuilt while open. Submenu: `Show / Hide Sidebar` *(hotkey label added in `M4.5b`, default `⌃⌥Space`)*, `Preferences…`, `Attention (N)` *(clicking any confirmation opens full details in sidebar — NEVER 1-click blind approve!)*, `Docking` (`M4.5b`), `Yard Controls` (`Pause/Resume`, `Mute`, read-only `Guardrails`), `Theme`, `Daemon Status / Reconnect`, `Quit Companion (Daemon keeps running)`. |
 
 ---
 
@@ -60,7 +60,8 @@
 Backed by durable broker state (`pending_confirmations`, `alerts.dismissed_at IS NULL`, `operator_mailbox.read_at IS NULL`, active `waiting_approval` members, active `brb` operator decisions, open `owed` requests) and authoritative `attention_total_count`:
 
 - **Hover & Keyboard-Focus Freeze:** While pointer hovers OR keyboard focus rests inside `Attention`, row visual ordering freezes so rows cannot slide underneath the cursor — while any item that becomes expired/consumed/obsolete disables its action buttons **immediately**.
-- **Brief New-Row Disarm (`400ms`):** Newly inserted `Approve`/`Deny` buttons remain non-clickable for `400ms`.
+- **Brief New-Row & Modal Disarm (`400ms`):** Newly inserted confirmation `Review` rows and freshly presented `confirmation-detail-modal` `Approve`/`Deny`/`Revoke` buttons remain non-clickable for `400ms`. Opening a confirmation modal automatically dismisses any covering Preferences/Palette overlay and renders at the highest z-order so the disarm timer runs strictly while visible.
+- **Overflow & Availability Honesty:** Narrow `Attention` strips display an explicit `scroll ↕` overflow cue whenever items exceed the visible window height; disconnected/untrusted states show `Attention (Unavailable)` and `Roster unavailable` (never misleading `All clear` or `No sessions in the yard yet`).
 - **Full Structural Confirmation Inspection:** Clicking a pending confirmation opens `GetConfirmationDetail` showing the complete untruncated command/argv/cwd/timeout/policy (with visible escaping of control/whitespace chars). `Approve`/`Deny` binds `(confirmation_id, binding_sha256)`, refuses truncated payloads or companion-initiated requests, transitions approved grants to **`Approved — waiting for initiator`** with `Revoke` until consumed, and requests best-effort Notifier banner withdrawal.
 - **Deterministic Focus Movement:** When acting clears a row, focus moves to the next `Attention` row or the `Attention` header.
 
@@ -80,7 +81,8 @@ Backed by durable broker state (`pending_confirmations`, `alerts.dismissed_at IS
 
 ### 4.4 Animated 2D Metal Switchboard Traffic Canvas
 - Consumes ordered events from the committed-`event_log` publisher (`message_sent`, `delivery_attempting`, `delivery_accepted`, `delivery_unknown`, `message_replied`, `operator_reply_received`, `alert_sent`, `alert_delivery_completed`, `obligation_owed`, `group_changed`), strictly keyed by `conversation_id` (immune to renames!).
-- Direct 1:1 arcs animate as `350ms` quadratic Bézier packets (from sender node or `Operator` hub); `@group` / `@all` targets animate as synchronized 1→cluster bus waves; clicking a node selects/targets it (double-click focuses); clicking an edge inspects the message; macOS `Reduce Motion` renders crisp 1.5s static edge highlights.
+- Renders a high-DPI schematic calibration grid (`16px` minor / `48px` major + `+` crosshairs + corner reticles), machined concentric session nodes with inline opaque `@name` labels (with optional toggleable chip bar in Preferences), dashed group cluster frames with opaque pill-backed `@group` labels painted above arcs, and 8-bar per-agent roster activity sparklines.
+- Direct 1:1 arcs animate as `350ms` 3-layer fiber-optic quadratic Bézier splines with 6-stage tapered photon comet tails and arrival ripple rings (from sender node or `OP` hub, lingering `600ms` for click hit-testing); `@group` / `@all` sends and multi-recipient group replies animate as synchronized 1→cluster bus waves; clicking the nearest node selects/targets it; clicking a message edge opens Message Inspector (`CanvasHit::PulseMessage`) and clicking an alert edge opens Alert Inspector (`CanvasHit::PulseAlert`); macOS `Reduce Motion` renders crisp `1.5s` static edge highlights.
 
 ### 4.5 Click-Through Stream & Inspector Drawer
 - Virtualized stream with filters (`All`, `Messages`, `Alerts`, `Owed`, `Operator Replies`, `System`) and search.
@@ -111,5 +113,5 @@ Backed by durable broker state (`pending_confirmations`, `alerts.dismissed_at IS
 ## 6. Keyboard Shortcuts & Security Invariants
 
 - **Global Hotkey (`M4.5b`, default `⌃⌥Space`, configurable):** Toggle sidebar/sliver without clashing with macOS Stickies (`⌘⇧Y`).
-- **In-App Shortcuts:** `⌘1`/`⌘2` (`Roster`/`Stream`), `⌘K` (command palette), `⌘L` (composer), `⌘⏎` (send), `⌘↑`/`⌘↓` (reorder), `Esc` (close drawer/popover restoring focus).
+- **In-App Shortcuts:** `⌘1`/`⌘2`/`⌘3` (`Roster`/`Stream`/`Graph`), `⌘,` (Preferences modal — pinned header/footer with scrollable body verified up to `130%` scale at `310×640`), `⌘−`/`⌘=`/`⌘0` (live UI zoom), `⌘K` (command palette), `⌘L` (composer, blocked while modals/overlays are open), `⌘⏎` (send, blocked while modals/overlays are open), `⌘↑`/`⌘↓` (reorder), `Esc` (dismiss topmost overlay/drawer restoring focus).
 - **Security Invariants:** Zero listening ports; kernel-verified `OperatorSurface::Companion` (`audit_token` + `SecCodeCheckValidity` + enrolled `cdhash` + immediate stream revocation); zero `driver`/`test-support` in release bundles (verified via Cargo artifact JSON); zero silent `send-keys`; sanitized untrusted text; zero external network assets.

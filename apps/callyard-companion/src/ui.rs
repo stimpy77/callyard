@@ -26,9 +26,9 @@ use gpui_kit::{
 };
 use uuid::Uuid;
 
-use crate::canvas::render_switchboard_canvas;
+use crate::canvas::{CanvasHit, render_switchboard_canvas};
 use crate::client::{ClientError, CompanionClient, StreamHandle, now_ms};
-use crate::config::CompanionConfig;
+use crate::config::{CompanionConfig, DEFAULT_UI_SCALE, normalize_canvas_fps};
 use crate::state::{
     ActionNotice, ActiveTab, AttentionKind, CompanionState, ComposerMode, ConnectionState,
     GroupDialogMode, InspectedDetail, LoadedMessageDetail, NoticeLevel, RosterTreeNode,
@@ -43,6 +43,10 @@ actions!(
         TabStream,
         TabGraph,
         TogglePalette,
+        ToggleSettings,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
         FocusComposer,
         SubmitComposer,
         DismissOverlay,
@@ -58,6 +62,10 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-2", TabStream, None),
         KeyBinding::new("cmd-3", TabGraph, None),
         KeyBinding::new("cmd-k", TogglePalette, None),
+        KeyBinding::new("cmd-,", ToggleSettings, None),
+        KeyBinding::new("cmd-=", ZoomIn, None),
+        KeyBinding::new("cmd--", ZoomOut, None),
+        KeyBinding::new("cmd-0", ZoomReset, None),
         KeyBinding::new("cmd-l", FocusComposer, None),
         KeyBinding::new("cmd-enter", SubmitComposer, None),
         KeyBinding::new("cmd-up", ReorderMemberUp, None),
@@ -99,6 +107,7 @@ const fn is_bidi_or_invisible_format(ch: char) -> bool {
         ch,
         '\u{0085}'
             | '\u{00AD}'
+            | '\u{034F}'
             | '\u{061C}'
             | '\u{115F}'..='\u{1160}'
             | '\u{180B}'..='\u{180E}'
@@ -174,6 +183,7 @@ pub struct CompanionView {
     pub search_input: Entity<InputState>,
     pub group_name_input: Entity<InputState>,
     pub on_tray_sync: Option<TraySyncCallback>,
+    pub burst_ticker_running: bool,
 }
 
 impl Focusable for CompanionView {
@@ -183,6 +193,7 @@ impl Focusable for CompanionView {
 }
 
 impl CompanionView {
+    #[allow(clippy::too_many_lines)]
     pub fn new(
         state: CompanionState,
         client: CompanionClient,
@@ -192,8 +203,8 @@ impl CompanionView {
         cx: &mut Context<Self>,
     ) -> Self {
         state.theme.apply_gpui_theme(cx);
-        let composer_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("Write Operator Mail… (⌘⏎ to send)"));
+        window.set_rem_size(px(16.0 * state.ui_scale));
+        let composer_input = cx.new(|cx| InputState::new(window, cx).placeholder("Mail… (⌘⏎)"));
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter stream…"));
         let group_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Group name (e.g. backend)"));
@@ -214,7 +225,15 @@ impl CompanionView {
                 let next_val = entity.read(cx).value().to_string();
                 if next_val != this.state.draft_text {
                     this.state.draft_text = next_val;
-                    this.state.pending_send_op_id = None;
+                    // Never clear `pending_send_op_id`, `pending_send_draft`, or `submitted_op`
+                    // while a send is in flight or awaiting uncertain-op resolution (`H3`, `M7`).
+                    if !this.state.composer_sending
+                        && this.state.uncertain_op_id.is_none()
+                        && this.state.submitted_op.is_none()
+                    {
+                        this.state.pending_send_op_id = None;
+                        this.state.pending_send_draft = None;
+                    }
                     this.state.composer_error = None;
                     cx.notify();
                 }
@@ -243,35 +262,30 @@ impl CompanionView {
         })
         .detach();
 
-        // Active-burst animation ticker: only repaints while live Switchboard Canvas pulses or
-        // 400ms confirmation disarm windows (strip or open modal) are active (plus one final
-        // transition frame when disarm lifts!).
+        // Lightweight 1000ms OS `Reduce Motion` observer (zero repaints when unchanged).
+        // Active Switchboard Canvas pulses & 400ms confirmation disarm windows are driven with
+        // 0ms wake latency by `ensure_burst_ticker()` (`M12`)!
         cx.spawn(async move |weak, cx| {
-            let mut prev_had_disarmed = false;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(33))
+                    .timer(Duration::from_millis(1000))
                     .await;
-                let ok = weak.update(cx, |this, cx| {
-                    let now = now_ms();
-                    let had_pulses = !this.state.traffic_pulses.is_empty();
-                    let has_disarmed = this.state.attention_rows.iter().any(|r| r.is_disarmed(now))
-                        || this.state.is_modal_disarmed(now);
-                    let disarm_just_lifted = prev_had_disarmed && !has_disarmed;
-                    prev_had_disarmed = has_disarmed;
-                    this.state.prune_expired_pulses(now);
-                    if had_pulses || has_disarmed || disarm_just_lifted {
-                        cx.notify();
-                    }
-                });
-                if ok.is_err() {
+                let alive = weak
+                    .update(cx, |this, cx| {
+                        let os_rm = crate::panel_macos::os_reduce_motion_enabled();
+                        if this.state.set_os_reduce_motion(os_rm, now_ms()) {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
                     break;
                 }
             }
         })
         .detach();
 
-        Self {
+        let mut view = Self {
             state,
             client,
             stream_handle,
@@ -281,7 +295,62 @@ impl CompanionView {
             search_input,
             group_name_input,
             on_tray_sync,
+            burst_ticker_running: false,
+        };
+        view.ensure_burst_ticker(cx);
+        view
+    }
+
+    /// Wakes the 120fps/60fps/30fps active-burst animation ticker IMMEDIATELY (`0ms` wake latency)
+    /// whenever new traffic pulses or 400ms anti-misclick confirmation disarm windows are active,
+    /// and stops completely with zero idle polling once all bursts & disarms finish (`M12`).
+    pub fn ensure_burst_ticker(&mut self, cx: &mut Context<Self>) {
+        let now = now_ms();
+        let active = !self.state.traffic_pulses.is_empty()
+            || self.state.attention_rows.iter().any(|r| r.is_disarmed(now))
+            || self.state.is_modal_disarmed(now);
+        if !active || self.burst_ticker_running {
+            return;
         }
+        self.burst_ticker_running = true;
+        cx.spawn(async move |weak, cx| {
+            let mut prev_had_disarmed = false;
+            loop {
+                let sleep_ms = weak
+                    .update(cx, |this, cx| {
+                        let now = now_ms();
+                        let had_pulses = !this.state.traffic_pulses.is_empty();
+                        let has_disarmed =
+                            this.state.attention_rows.iter().any(|r| r.is_disarmed(now))
+                                || this.state.is_modal_disarmed(now);
+                        let disarm_just_lifted = prev_had_disarmed && !has_disarmed;
+                        prev_had_disarmed = has_disarmed;
+                        this.state.prune_expired_pulses(now);
+                        let still_active = !this.state.traffic_pulses.is_empty() || has_disarmed;
+                        if had_pulses || has_disarmed || disarm_just_lifted {
+                            cx.notify();
+                        }
+                        if still_active {
+                            match normalize_canvas_fps(this.state.canvas_fps) {
+                                120 => 8u64,
+                                60 => 16u64,
+                                _ => 33u64,
+                            }
+                        } else {
+                            this.burst_ticker_running = false;
+                            0u64
+                        }
+                    })
+                    .unwrap_or(0);
+                if sleep_ms == 0 {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(sleep_ms))
+                    .await;
+            }
+        })
+        .detach();
     }
 
     pub fn sync_tray(&self, cx: &mut Context<Self>) {
@@ -291,12 +360,66 @@ impl CompanionView {
         }
     }
 
+    fn persist_config(&mut self) {
+        let mut cfg = CompanionConfig::load();
+        cfg.theme = self.state.theme;
+        cfg.ui_scale = self.state.ui_scale;
+        cfg.canvas_fps = self.state.canvas_fps;
+        cfg.compact_canvas_legend = self.state.compact_canvas_legend;
+        cfg.reduce_motion_override = self.state.reduce_motion_override;
+        cfg.canvas_collapsed = self.state.canvas_collapsed;
+        cfg.attention_collapsed = self.state.attention_collapsed;
+        match cfg.save() {
+            Ok(()) => self.state.config_save_error = None,
+            Err(err) => self.state.config_save_error = Some(err),
+        }
+    }
+
     pub fn set_theme(&mut self, theme: ThemeId, cx: &mut Context<Self>) {
         self.state.theme = theme;
         theme.apply_gpui_theme(cx);
-        let mut cfg = CompanionConfig::load();
-        cfg.theme = theme;
-        let _ = cfg.save();
+        self.persist_config();
+        self.sync_tray(cx);
+        cx.notify();
+    }
+
+    pub fn set_ui_scale(&mut self, scale: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let clamped = if scale.is_finite() {
+            (scale * 100.0).round() / 100.0
+        } else {
+            DEFAULT_UI_SCALE
+        }
+        .clamp(0.65, 1.30);
+        self.state.ui_scale = clamped;
+        window.set_rem_size(px(16.0 * clamped));
+        self.persist_config();
+        cx.notify();
+    }
+
+    pub fn set_canvas_fps(&mut self, fps: u32, cx: &mut Context<Self>) {
+        self.state.canvas_fps = normalize_canvas_fps(fps);
+        self.persist_config();
+        cx.notify();
+    }
+
+    pub fn set_compact_canvas_legend(&mut self, compact: bool, cx: &mut Context<Self>) {
+        self.state.compact_canvas_legend = compact;
+        self.persist_config();
+        cx.notify();
+    }
+
+    pub fn set_reduce_motion_override(&mut self, ov: Option<bool>, cx: &mut Context<Self>) {
+        self.state.set_reduce_motion_override(ov, now_ms());
+        self.persist_config();
+        cx.notify();
+    }
+
+    pub fn reset_visual_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let def = CompanionConfig::default();
+        self.state.apply_config(&def, now_ms());
+        self.state.theme.apply_gpui_theme(cx);
+        window.set_rem_size(px(16.0 * self.state.ui_scale));
+        self.persist_config();
         self.sync_tray(cx);
         cx.notify();
     }
@@ -311,9 +434,9 @@ impl CompanionView {
         self.set_theme(next, cx);
     }
 
-    pub fn request_resync(&self) {
+    pub fn request_gap_resync(&self) {
         if let Some(ref h) = self.stream_handle {
-            h.request_resync();
+            h.request_gap_resync();
         }
     }
 
@@ -323,17 +446,23 @@ impl CompanionView {
         }
     }
 
-    /// Refreshes authoritative `PreviewRecipients` asynchronously from the daemon (`I6`/`I7`/`L8`).
+    /// Refreshes authoritative `PreviewRecipients` asynchronously from the daemon (`I6`/`I7`/`L8`),
+    /// validating direct roster member selection against `(conversation_id, membership_epoch)` (`H4`)!
     pub fn refresh_recipient_preview(&mut self, cx: &mut Context<Self>) {
         let targets = self.state.target_tokens.clone();
-        self.state.pending_send_op_id = None;
+        let expected_binding = self.state.selected_member_binding.clone();
+        if !self.state.composer_sending
+            && self.state.uncertain_op_id.is_none()
+            && self.state.submitted_op.is_none()
+        {
+            self.state.pending_send_op_id = None;
+        }
+        self.state.recipient_preview = None;
+        self.state.preview_failed = false;
+        cx.notify();
         if targets.is_empty() {
-            self.state.recipient_preview = None;
-            self.state.preview_failed = false;
-            cx.notify();
             return;
         }
-        self.state.preview_failed = false;
         let expected_targets = targets.clone();
         let client = self.client.clone();
         cx.spawn(async move |weak, cx| {
@@ -342,11 +471,84 @@ impl CompanionView {
                 .spawn(async move { client.preview_recipients(targets) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if this.state.target_tokens != expected_targets {
+                if !matches!(this.state.composer_mode, ComposerMode::NewMessage { .. })
+                    || this.state.target_tokens != expected_targets
+                    || this.state.selected_member_binding != expected_binding
+                {
+                    return;
+                }
+                match res {
+                    Ok(preview) => match this.state.validate_recipient_preview(&preview) {
+                        Ok(()) => {
+                            this.state.recipient_preview = Some(preview);
+                            this.state.preview_failed = false;
+                            this.state.composer_error = None;
+                        }
+                        Err(mismatch_msg) => {
+                            this.state.recipient_preview = None;
+                            this.state.preview_failed = true;
+                            this.state.composer_error = Some(mismatch_msg);
+                        }
+                    },
+                    Err(err) => {
+                        this.state.recipient_preview = None;
+                        this.state.preview_failed = true;
+                        this.state.composer_error = Some(err.display_message());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Enters `ComposerMode::ReplyTo` and fetches broker-authoritative `PreviewReply` recipients
+    /// and canonical `(conv_id, epoch)` digest before enabling Reply submit (`H2`).
+    pub fn prime_reply_with_preview(
+        &mut self,
+        short_id: String,
+        parent_sender: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .prime_reply_mode(short_id.clone(), parent_sender, Vec::new());
+        self.composer_input
+            .update(cx, |inp, cx| inp.focus(window, cx));
+        cx.notify();
+        self.refresh_reply_preview(short_id, cx);
+    }
+
+    /// Refreshes authoritative `PreviewReply` for the active `ComposerMode::ReplyTo` target (`H2`).
+    pub fn refresh_reply_preview(&mut self, target_short_id: String, cx: &mut Context<Self>) {
+        self.state.recipient_preview = None;
+        self.state.preview_failed = false;
+        cx.notify();
+        let expected_sid = target_short_id.clone();
+        let client = self.client.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { client.preview_reply(target_short_id, Vec::new()) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let matches_reply = matches!(
+                    this.state.composer_mode,
+                    ComposerMode::ReplyTo { ref short_id, .. } if short_id == &expected_sid
+                );
+                if !matches_reply {
                     return;
                 }
                 match res {
                     Ok(preview) => {
+                        if let ComposerMode::ReplyTo {
+                            ref mut effective_recipients,
+                            ..
+                        } = this.state.composer_mode
+                        {
+                            *effective_recipients =
+                                preview.recipients.iter().map(|r| format!("@{r}")).collect();
+                        }
                         this.state.recipient_preview = Some(preview);
                         this.state.preview_failed = false;
                         this.state.composer_error = None;
@@ -376,14 +578,13 @@ impl CompanionView {
         }
         let op_id = self
             .state
-            .pending_send_op_id
-            .clone()
+            .submitted_op
+            .as_ref()
+            .map(|op| op.op_id.clone())
+            .or_else(|| self.state.pending_send_op_id.clone())
             .unwrap_or_else(|| format!("cmp-{}", Uuid::now_v7().simple()));
-        self.state.pending_send_op_id = Some(op_id.clone());
-        self.state.pending_send_draft = Some(draft.clone());
-        self.state.composer_sending = true;
-        self.state.composer_error = None;
-        self.state.preview_stale_notice = None;
+        self.state
+            .begin_composer_submit(op_id.clone(), draft.clone());
         cx.notify();
 
         let client = self.client.clone();
@@ -397,6 +598,11 @@ impl CompanionView {
         let stream_h = self.stream_handle.clone();
         let composer_input = self.composer_input.clone();
 
+        let submitted_draft = draft.clone();
+        let mode_for_err = mode.clone();
+        let expected_targets_for_err = targets.clone();
+        let expected_binding_for_err = self.state.selected_member_binding.clone();
+        let expected_mode_for_err = mode.clone();
         cx.spawn_in(window, async move |weak, cx| {
             let send_res = cx
                 .background_executor()
@@ -414,7 +620,7 @@ impl CompanionView {
                                 expected_digest,
                             ),
                             ComposerMode::ReplyTo { short_id, .. } => {
-                                client.reply(op_id, short_id, draft)
+                                client.reply(op_id, short_id, draft, expected_digest)
                             }
                         }
                     }
@@ -428,11 +634,12 @@ impl CompanionView {
                     ..
                 }) => {
                     let _ = weak.update_in(cx, |this, window, cx| {
-                        this.state.composer_sending = false;
-                        this.state.pending_send_op_id = None;
-                        this.state.uncertain_op_id = None;
-                        this.state.draft_text.clear();
-                        composer_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+                        this.state.clear_composer_op_tracking();
+                        // Clear draft ONLY if the user did not edit it while the send was in flight (`M7`, `R4-Low1`).
+                        if this.state.draft_text.trim() == submitted_draft.trim() {
+                            this.state.draft_text.clear();
+                            composer_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+                        }
                         this.state.notice = Some(ActionNotice {
                             level: NoticeLevel::Info,
                             message: format!(
@@ -446,7 +653,7 @@ impl CompanionView {
                             copyable_cmd: Some(CompanionState::copyable_show_command(&short_id)),
                         });
                         if let Some(ref h) = stream_h {
-                            h.request_resync();
+                            h.request_refresh();
                         }
                         cx.notify();
                     });
@@ -457,27 +664,32 @@ impl CompanionView {
                     ..
                 }) => {
                     let _ = weak.update_in(cx, |this, window, cx| {
-                        this.state.composer_sending = false;
-                        this.state.pending_send_op_id = None;
-                        this.state.uncertain_op_id = None;
-                        this.state.draft_text.clear();
+                        this.state.clear_composer_op_tracking();
+                        if this.state.draft_text.trim() == submitted_draft.trim() {
+                            this.state.draft_text.clear();
+                            composer_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+                        }
                         this.state.composer_mode = ComposerMode::default();
-                        composer_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+                        this.state.recipient_preview = None;
                         this.state.notice = Some(ActionNotice {
                             level: NoticeLevel::Info,
                             message: format!("Replied #{short_id} to #{reply_to_short_id}"),
                             copyable_cmd: Some(CompanionState::copyable_show_command(&short_id)),
                         });
+                        // Re-resolve any previously chosen NewMessage targets so Composer never
+                        // stalls at "(resolving…)" after replying (`Opus Low-4`)!
+                        if !this.state.target_tokens.is_empty() {
+                            this.refresh_recipient_preview(cx);
+                        }
                         if let Some(ref h) = stream_h {
-                            h.request_resync();
+                            h.request_refresh();
                         }
                         cx.notify();
                     });
                 }
                 Ok(_) => {
                     let _ = weak.update(cx, |this, cx| {
-                        this.state.composer_sending = false;
-                        this.state.pending_send_op_id = None;
+                        this.state.clear_composer_op_tracking();
                         cx.notify();
                     });
                 }
@@ -489,13 +701,55 @@ impl CompanionView {
                     // Refresh preview automatically while preserving the user's draft verbatim!
                     let refreshed = cx
                         .background_executor()
-                        .spawn(async move { client.preview_recipients(targets).ok() })
+                        .spawn(async move {
+                            match mode_for_err {
+                                ComposerMode::NewMessage { .. } => {
+                                    client.preview_recipients(targets).ok()
+                                }
+                                ComposerMode::ReplyTo { short_id, .. } => {
+                                    client.preview_reply(short_id, Vec::new()).ok()
+                                }
+                            }
+                        })
                         .await;
                     let _ = weak.update(cx, |this, cx| {
-                        this.state.pending_send_op_id = None;
-                        this.state.preview_failed = refreshed.is_none();
+                        this.state.clear_composer_op_tracking();
+                        // Guard against target/mode changes while the send & refresh were in flight (`Opus Low-5`).
+                        if this.state.composer_mode != expected_mode_for_err
+                            || this.state.target_tokens != expected_targets_for_err
+                            || this.state.selected_member_binding != expected_binding_for_err
+                        {
+                            this.state.composer_error = Some(
+                                "Prior target preview changed before send completed; current selection preserved."
+                                    .to_string(),
+                            );
+                            cx.notify();
+                            return;
+                        }
+                        let validated = match refreshed {
+                            Some(p) => match this.state.validate_recipient_preview(&p) {
+                                Ok(()) => Some(p),
+                                Err(msg) => {
+                                    this.state.composer_error = Some(msg);
+                                    None
+                                }
+                            },
+                            None => None,
+                        };
+                        this.state.preview_failed = validated.is_none();
+                        if let (
+                            Some(prev),
+                            ComposerMode::ReplyTo {
+                                effective_recipients,
+                                ..
+                            },
+                        ) = (&validated, &mut this.state.composer_mode)
+                        {
+                            *effective_recipients =
+                                prev.recipients.iter().map(|r| format!("@{r}")).collect();
+                        }
                         this.state
-                            .mark_preview_changed_and_preserve_draft(refreshed);
+                            .mark_preview_changed_and_preserve_draft(validated);
                         cx.notify();
                     });
                 }
@@ -507,8 +761,23 @@ impl CompanionView {
                 }
                 Err(err) => {
                     let _ = weak.update(cx, |this, cx| {
-                        this.state.composer_sending = false;
-                        this.state.pending_send_op_id = None;
+                        // Preserve `submitted_op` & retry `op_id` on offline/conflict errors so a
+                        // late-committing prior send can never be duplicated silently (`R7 Low 3`).
+                        let keep_retry_id = matches!(
+                            err,
+                            ClientError::Offline(_)
+                                | ClientError::UntrustedOrRevoked(_)
+                                | ClientError::Rpc(callyard_protocol::RpcError {
+                                    code: ErrorCode::IdempotencyConflict,
+                                    ..
+                                })
+                        );
+                        if keep_retry_id {
+                            this.state.composer_sending = false;
+                            this.state.pending_send_op_id = Some(op_id);
+                        } else {
+                            this.state.clear_composer_op_tracking();
+                        }
                         this.state.composer_error = Some(err.display_message());
                         cx.notify();
                     });
@@ -518,11 +787,20 @@ impl CompanionView {
         .detach();
     }
 
-    /// Checks the durable outcome of an uncertain `op_id` via `OpLookup` without double-sending (`M4`).
+    /// Checks the durable outcome of an uncertain `op_id` via `OpLookup` without double-sending,
+    /// serialized by generation token so overlapping lookups can never race or wipe a newer draft (`M4`, `M7`).
     pub fn check_uncertain_op(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.op_check_in_flight {
+            return;
+        }
         let Some(op_id) = self.state.uncertain_op_id.clone() else {
             return;
         };
+        self.state.op_check_in_flight = true;
+        self.state.op_check_gen = self.state.op_check_gen.wrapping_add(1);
+        let req_gen = self.state.op_check_gen;
+        cx.notify();
+
         let lookup_op_id = op_id.clone();
         let client = self.client.clone();
         let composer_input = self.composer_input.clone();
@@ -532,16 +810,24 @@ impl CompanionView {
                 .spawn(async move { client.op_lookup(lookup_op_id) })
                 .await;
             let _ = weak.update_in(cx, |this, window, cx| {
+                if this.state.op_check_gen != req_gen {
+                    return;
+                }
+                this.state.op_check_in_flight = false;
                 match res {
                     Ok(RpcResult::OpResult { found: true, .. }) => {
-                        this.state.uncertain_op_id = None;
-                        this.state.pending_send_op_id = None;
-                        let sent_draft = this.state.pending_send_draft.take();
+                        let sent_draft = this
+                            .state
+                            .submitted_op
+                            .take()
+                            .map(|op| op.draft)
+                            .or_else(|| this.state.pending_send_draft.take());
+                        this.state.clear_composer_op_tracking();
                         this.state.composer_error = None;
-                        // Only clear `draft_text` if the operator hasn't typed a new draft since (`R3-Low4`)!
+                        // Strictly compare against recorded `submitted_draft` (NEVER `is_none_or`, `M7`)!
                         let unchanged = sent_draft
                             .as_deref()
-                            .is_none_or(|s| this.state.draft_text.trim() == s.trim());
+                            .is_some_and(|s| this.state.draft_text.trim() == s.trim());
                         if unchanged {
                             this.state.draft_text.clear();
                             composer_input.update(cx, |inp, cx| inp.set_value("", window, cx));
@@ -557,9 +843,11 @@ impl CompanionView {
                         });
                     }
                     Ok(RpcResult::OpResult { found: false, .. }) => {
+                        // Clear only `uncertain_op_id` so Send re-enables with the EXACT SAME
+                        // `op_id`, while keeping `submitted_op` & `pending_send_op_id` protected
+                        // against preview refreshes, hide/reopen, or accidental type clicks until
+                        // the retry settles or the operator explicitly clears it (`Astra R4`).
                         this.state.uncertain_op_id = None;
-                        // Retain `pending_send_op_id` so retrying reuses the exact same idempotent
-                        // `op_id` in case the prior in-flight send commits late (`M4`)!
                         this.state.pending_send_op_id = Some(op_id);
                         this.state.composer_error = Some(
                             "No committed record yet; draft preserved — retrying will reuse the same idempotent op_id."
@@ -589,10 +877,15 @@ impl CompanionView {
             let _ = weak.update(cx, |this, cx| {
                 match res {
                     Ok(detail) => {
+                        // Dismiss any covering Preferences or Command Palette overlay BEFORE
+                        // starting the 400ms disarm clock so the timer runs strictly while visible (`M8`).
+                        this.state.settings_open = false;
+                        this.state.palette_open = false;
                         this.state.active_confirmation_detail = Some(detail);
                         this.state.modal_opened_at_ms = now_ms();
                         this.state.modal_obsolete = false;
                         this.state.confirmation_detail_error = None;
+                        this.ensure_burst_ticker(cx);
                     }
                     Err(err) => {
                         let msg = err.display_message();
@@ -656,7 +949,7 @@ impl CompanionView {
                             copyable_cmd: None,
                         });
                         if let Some(ref h) = stream_h {
-                            h.request_resync();
+                            h.request_refresh();
                         }
                     }
                     Ok(_) => {}
@@ -697,7 +990,7 @@ impl CompanionView {
                             copyable_cmd: None,
                         });
                         if let Some(ref h) = stream_h {
-                            h.request_resync();
+                            h.request_refresh();
                         }
                     }
                     Err(err) => {
@@ -776,6 +1069,8 @@ impl CompanionView {
     pub fn inspect_message(&mut self, short_id: &str, cx: &mut Context<Self>) {
         let bare = short_id.trim().trim_start_matches('#').to_string();
         let expected_sid = bare.clone();
+        // Reveal the Stream/Inspector pane in narrow/compact single-column widths (`M11`).
+        self.state.active_tab = ActiveTab::Stream;
         self.state.inspected = Some(InspectedDetail::Message {
             short_id: bare.clone(),
             loaded: None,
@@ -837,7 +1132,7 @@ impl CompanionView {
                 match res {
                     Ok(_) => {
                         if let Some(ref h) = stream_h {
-                            h.request_resync();
+                            h.request_refresh();
                         }
                     }
                     Err(err) => {
@@ -867,7 +1162,7 @@ impl CompanionView {
                 match res {
                     Ok(_) => {
                         if let Some(ref h) = stream_h {
-                            h.request_resync();
+                            h.request_refresh();
                         }
                     }
                     Err(err) => {
@@ -896,7 +1191,7 @@ impl CompanionView {
                 match res {
                     Ok(_) => {
                         if let Some(ref h) = stream_h {
-                            h.request_resync();
+                            h.request_refresh();
                         }
                     }
                     Err(err) => {
@@ -976,7 +1271,7 @@ impl CompanionView {
                         copyable_cmd: None,
                     });
                 } else if let Some(ref h) = stream_h {
-                    h.request_resync();
+                    h.request_refresh();
                 }
                 cx.notify();
             });
@@ -1009,7 +1304,7 @@ impl CompanionView {
                         copyable_cmd: None,
                     });
                 } else if let Some(ref h) = stream_h {
-                    h.request_resync();
+                    h.request_refresh();
                 }
                 cx.notify();
             });
@@ -1034,7 +1329,7 @@ impl CompanionView {
                             copyable_cmd: None,
                         });
                         if let Some(ref h) = stream_h {
-                            h.request_resync();
+                            h.request_refresh();
                         }
                     }
                     Err(err) => {
@@ -1089,7 +1384,7 @@ impl CompanionView {
                         this.state.group_dialog = None;
                         group_input.update(cx, |inp, cx| inp.set_value("", window, cx));
                         if let Some(ref h) = stream_h {
-                            h.request_resync();
+                            h.request_refresh();
                         }
                     }
                     Err(err) => {
@@ -1118,11 +1413,36 @@ impl CompanionView {
         let client = self.client.clone();
         let stream_h = self.stream_handle.clone();
         let groups_copy = snap.groups.clone();
+        let members_copy = snap.members.clone();
         self.state.group_dialog = None;
         cx.spawn(async move |weak, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
+                    let build_guards = |target_gid: &str, next_ids: &[String]| {
+                        let mut expected_members = Vec::new();
+                        let mut seen_src = std::collections::BTreeSet::new();
+                        let mut expected_src_revs = Vec::new();
+                        for cid in next_ids {
+                            if let Some(m) = members_copy.iter().find(|m| &m.conversation_id == cid)
+                            {
+                                expected_members.push(callyard_protocol::ExpectedMemberMove {
+                                    conversation_id: m.conversation_id.clone(),
+                                    expected_epoch: m.membership_epoch,
+                                    expected_source_group_id: m.group_id.clone(),
+                                });
+                                if let Some(ref src_gid) = m.group_id
+                                    && src_gid != target_gid
+                                    && seen_src.insert(src_gid.clone())
+                                    && let Some(sg) =
+                                        groups_copy.iter().find(|g| &g.group_id == src_gid)
+                                {
+                                    expected_src_revs.push((sg.group_id.clone(), sg.revision));
+                                }
+                            }
+                        }
+                        (expected_members, expected_src_revs)
+                    };
                     if let Some(gid) = target_group_id {
                         let Some(g) = groups_copy.iter().find(|g| g.group_id == gid) else {
                             return Err(ClientError::Offline("group not found".to_string()));
@@ -1131,7 +1451,14 @@ impl CompanionView {
                         if !next_ids.iter().any(|c| c == &conversation_id) {
                             next_ids.push(conversation_id);
                         }
-                        client.set_group_members(g.group_id.clone(), next_ids, g.revision)
+                        let (exp_members, exp_src_revs) = build_guards(&g.group_id, &next_ids);
+                        client.set_group_members(
+                            g.group_id.clone(),
+                            next_ids,
+                            g.revision,
+                            exp_members,
+                            exp_src_revs,
+                        )
                     } else {
                         // Ungroup by removing from current group.
                         if let Some(cur_g) = groups_copy
@@ -1144,10 +1471,14 @@ impl CompanionView {
                                 .filter(|c| *c != &conversation_id)
                                 .cloned()
                                 .collect();
+                            let (exp_members, exp_src_revs) =
+                                build_guards(&cur_g.group_id, &next_ids);
                             client.set_group_members(
                                 cur_g.group_id.clone(),
                                 next_ids,
                                 cur_g.revision,
+                                exp_members,
+                                exp_src_revs,
                             )
                         } else {
                             Ok(RpcResult::GroupsReordered {
@@ -1166,7 +1497,7 @@ impl CompanionView {
                         copyable_cmd: None,
                     });
                 } else if let Some(ref h) = stream_h {
-                    h.request_resync();
+                    h.request_refresh();
                 }
                 cx.notify();
             });
@@ -1190,7 +1521,7 @@ impl CompanionView {
                         copyable_cmd: None,
                     });
                 } else if let Some(ref h) = stream_h {
-                    h.request_resync();
+                    h.request_refresh();
                 }
                 cx.notify();
             });
@@ -1229,28 +1560,29 @@ impl CompanionView {
             || (tier == WidthTier::DockedRail && active_badges >= 2);
 
         let compact = tier == WidthTier::CompactNarrow;
+        let hdr_h = (30.0 * self.state.ui_scale).clamp(24.0, 38.0);
         let mut bar = div()
             .id("companion-header")
-            .h(px(38.0))
+            .h(px(hdr_h))
             .w_full()
-            .px(if compact { px(8.0) } else { px(12.0) })
+            .px(if compact { px(6.0) } else { px(8.0) })
             .bg(rgb(p.surface))
             .border_b_1()
             .border_color(rgb(p.border))
             .flex()
             .items_center()
             .justify_between()
-            .gap(if compact { px(4.0) } else { px(8.0) })
+            .gap(if compact { px(3.0) } else { px(6.0) })
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(if compact { px(4.0) } else { px(8.0) })
+                    .gap(if compact { px(4.0) } else { px(6.0) })
                     .min_w_0()
                     .child(
                         div()
-                            .w(px(8.0))
-                            .h(px(8.0))
+                            .w(px(6.0))
+                            .h(px(6.0))
                             .flex_shrink_0()
                             .rounded_full()
                             .bg(rgb(conn_label.1)),
@@ -1264,8 +1596,7 @@ impl CompanionView {
                     )
                     .child(
                         div()
-                            .px_1p5()
-                            .py_0p5()
+                            .px_1()
                             .rounded_sm()
                             .bg(rgb(p.surface_elevated))
                             .border_1()
@@ -1278,8 +1609,7 @@ impl CompanionView {
                         el.child(
                             div()
                                 .id("header-attention-pill")
-                                .px_1p5()
-                                .py_0p5()
+                                .px_1()
                                 .rounded_sm()
                                 .bg(ThemePalette::hsla(p.attention, 0.18))
                                 .border_1()
@@ -1296,13 +1626,14 @@ impl CompanionView {
                     }),
             );
 
-        let mut right = div().flex().items_center().flex_shrink_0().gap_1();
+        let mut right = div().flex().items_center().flex_shrink_0().gap_0p5();
         if collapse_badges && active_badges > 0 {
             right = right.child(
                 Button::new("btn-header-overflow")
                     .accessibility_id("btn-header-overflow")
                     .accessibility_label("Show status badges")
                     .outline()
+                    .xsmall()
                     .compact()
                     .label(format!("+{active_badges}"))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1314,8 +1645,7 @@ impl CompanionView {
             if non_std_guardrails {
                 right = right.child(
                     div()
-                        .px_1p5()
-                        .py_0p5()
+                        .px_1()
                         .rounded_sm()
                         .bg(ThemePalette::hsla(p.urgent, 0.18))
                         .border_1()
@@ -1329,8 +1659,7 @@ impl CompanionView {
             if paused {
                 right = right.child(
                     div()
-                        .px_1p5()
-                        .py_0p5()
+                        .px_1()
                         .rounded_sm()
                         .bg(ThemePalette::hsla(p.attention, 0.18))
                         .border_1()
@@ -1343,8 +1672,7 @@ impl CompanionView {
             if muted {
                 right = right.child(
                     div()
-                        .px_1p5()
-                        .py_0p5()
+                        .px_1()
                         .rounded_sm()
                         .bg(rgb(p.surface_elevated))
                         .border_1()
@@ -1364,10 +1692,26 @@ impl CompanionView {
         };
         right = right
             .child(
+                Button::new("btn-open-settings")
+                    .accessibility_id("btn-open-settings")
+                    .accessibility_label("Companion Preferences")
+                    .ghost()
+                    .xsmall()
+                    .compact()
+                    .tooltip("Preferences (⌘,)")
+                    .label("⚙")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.settings_open = !this.state.settings_open;
+                        this.state.palette_open = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
                 Button::new("btn-cycle-theme")
                     .accessibility_id("btn-cycle-theme")
                     .accessibility_label("Switch visual theme")
                     .ghost()
+                    .xsmall()
                     .compact()
                     .label(theme_btn_label)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1379,10 +1723,12 @@ impl CompanionView {
                     .accessibility_id("btn-open-palette")
                     .accessibility_label("Open command palette")
                     .ghost()
+                    .xsmall()
                     .compact()
                     .label("⌘K")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.palette_open = !this.state.palette_open;
+                        this.state.settings_open = false;
                         cx.notify();
                     })),
             );
@@ -1468,6 +1814,7 @@ impl CompanionView {
                                     Button::new("btn-copy-trust")
                                         .accessibility_id("btn-copy-trust")
                                         .primary()
+                                        .small()
                                         .compact()
                                         .label("Copy trust command")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1485,6 +1832,7 @@ impl CompanionView {
                                     Button::new("btn-retry-trust")
                                         .accessibility_id("btn-retry-trust")
                                         .outline()
+                                        .small()
                                         .compact()
                                         .label("Retry Connection")
                                         .on_click(cx.listener(|this, _, _, _| {
@@ -1500,7 +1848,12 @@ impl CompanionView {
             } => {
                 let stale_note = last_snapshot_at.map_or_else(
                     || "No snapshot loaded yet.".to_string(),
-                    |ts| format!("Showing last snapshot from epoch {ts}."),
+                    |ts| {
+                        let secs_in_day = ts.rem_euclid(86_400);
+                        let hh = secs_in_day / 3600;
+                        let mm = (secs_in_day % 3600) / 60;
+                        format!("Last connected snapshot at {hh:02}:{mm:02} UTC.")
+                    },
                 );
                 stack = stack.child(
                     div()
@@ -1536,6 +1889,7 @@ impl CompanionView {
                                     Button::new("btn-reconnect")
                                         .accessibility_id("btn-reconnect")
                                         .primary()
+                                        .small()
                                         .compact()
                                         .label("Reconnect")
                                         .on_click(cx.listener(|this, _, _, _| {
@@ -1545,6 +1899,7 @@ impl CompanionView {
                                 .child(
                                     Button::new("btn-copy-daemon-cmd")
                                         .outline()
+                                        .small()
                                         .compact()
                                         .label("Copy daemon start")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1595,15 +1950,58 @@ impl CompanionView {
                             .compact()
                             .label("Resync Now")
                             .on_click(cx.listener(|this, _, _, _| {
-                                this.request_resync();
+                                this.request_gap_resync();
                             })),
                     ),
             );
         }
 
         if let Some(ref snap) = self.state.snapshot
-            && (snap.members_truncated || snap.open_owed_truncated || snap.groups_truncated)
+            && (snap.members_truncated
+                || snap.open_owed_truncated
+                || snap.groups_truncated
+                || snap.pending_confirmations_truncated
+                || snap.operator_mailbox_truncated
+                || snap.alerts_truncated)
         {
+            let mut parts: Vec<String> = Vec::new();
+            if snap.members_truncated {
+                parts.push(format!(
+                    "members {}/{}",
+                    snap.members.len(),
+                    snap.total_members
+                ));
+            }
+            if snap.groups_truncated {
+                parts.push(format!(
+                    "groups {}/{}",
+                    snap.groups.len(),
+                    snap.total_groups
+                ));
+            }
+            if snap.open_owed_truncated {
+                parts.push(format!(
+                    "owed {}/{}",
+                    snap.open_owed.len(),
+                    snap.total_open_owed
+                ));
+            }
+            if snap.pending_confirmations_truncated {
+                parts.push(format!(
+                    "confirmations {}/{}",
+                    snap.pending_confirmations.len(),
+                    snap.total_pending_confirmations
+                ));
+            }
+            if snap.operator_mailbox_truncated {
+                parts.push(format!(
+                    "operator mailbox ({} unread)",
+                    snap.unread_operator_replies
+                ));
+            }
+            if snap.alerts_truncated {
+                parts.push(format!("alerts ({} shown)", snap.recent_alerts.len()));
+            }
             stack = stack.child(
                 div()
                     .mx_2()
@@ -1616,9 +2014,8 @@ impl CompanionView {
                     .text_xs()
                     .text_color(rgb(p.muted))
                     .child(format!(
-                        "Showing {} of {} members (attention_total_count={} remains exact)",
-                        snap.members.len(),
-                        snap.total_members,
+                        "Partial snapshot: {} (attention_total_count={} exact; use CLI for full pages)",
+                        parts.join(", "),
                         snap.attention_total_count
                     )),
             );
@@ -1694,17 +2091,22 @@ impl CompanionView {
         p: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let connected = matches!(self.state.connection, ConnectionState::Connected)
+            && self.state.snapshot.is_some();
         let total = self.state.attention_total_count();
         let now = now_ms();
         let frozen = self.state.attention_frozen;
+        let row_count = self.state.attention_rows.len();
+        let has_scroll_overflow = connected
+            && (total > row_count || (row_count > 3 && max_list_h <= 130.0) || row_count > 4);
 
         let mut container = div()
             .id("attention-strip")
             .track_focus(&self.attention_focus_handle)
             .flex_shrink_0()
-            .mx_2()
-            .mt_1p5()
-            .rounded_md()
+            .mx_1p5()
+            .mt_1()
+            .rounded_sm()
             .bg(rgb(p.surface))
             .border_1()
             .border_color(rgb(if total > 0 { p.attention } else { p.border }))
@@ -1716,8 +2118,8 @@ impl CompanionView {
             }))
             .child(
                 div()
-                    .px_2p5()
-                    .py_1()
+                    .px_2()
+                    .py_0p5()
                     .border_b_1()
                     .border_color(rgb(p.border))
                     .flex()
@@ -1727,7 +2129,7 @@ impl CompanionView {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_1p5()
                             .child(
                                 div()
                                     .text_xs()
@@ -1737,14 +2139,34 @@ impl CompanionView {
                                     } else {
                                         p.muted
                                     }))
-                                    .child(format!("Attention ({total})")),
+                                    .child(if connected {
+                                        format!("Attention ({total})")
+                                    } else {
+                                        "Attention (Unavailable)".to_string()
+                                    }),
+                            )
+                            .when(
+                                has_scroll_overflow && !self.state.attention_collapsed,
+                                |el| {
+                                    el.child(
+                                        div()
+                                            .id("attention-overflow-cue")
+                                            .text_xs()
+                                            .text_color(rgb(p.attention_text))
+                                            .child(if total > row_count {
+                                                format!("{row_count}/{total} · scroll ↕")
+                                            } else {
+                                                format!("scroll ↕ ({row_count})")
+                                            }),
+                                    )
+                                },
                             )
                             .when(frozen, |el| {
                                 el.child(
                                     div()
                                         .text_xs()
                                         .text_color(rgb(p.muted))
-                                        .child("Order frozen while hovering/focused"),
+                                        .child("Order frozen"),
                                 )
                             }),
                     )
@@ -1752,6 +2174,7 @@ impl CompanionView {
                         Button::new("btn-toggle-attention")
                             .accessibility_id("btn-toggle-attention")
                             .ghost()
+                            .xsmall()
                             .compact()
                             .label(if self.state.attention_collapsed {
                                 "Expand"
@@ -1760,6 +2183,7 @@ impl CompanionView {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.attention_collapsed = !this.state.attention_collapsed;
+                                this.persist_config();
                                 cx.notify();
                             })),
                     ),
@@ -1769,16 +2193,37 @@ impl CompanionView {
             return container;
         }
 
-        if self.state.attention_rows.is_empty() {
+        if !connected {
             return container.child(
                 div()
-                    .px_2p5()
-                    .py_1p5()
-                    .text_xs()
-                    .text_color(rgb(p.muted))
+                    .id("attention-unavailable-notice")
+                    .px_2()
+                    .py_1()
                     .child(
-                        "All clear — no pending confirmations, unread replies, or urgent alerts.",
+                        Label::new(
+                            "Attention unavailable while Companion is disconnected or untrusted.",
+                        )
+                        .text_xs()
+                        .text_color(rgb(p.muted)),
                     ),
+            );
+        }
+
+        if self.state.attention_rows.is_empty() {
+            let empty_msg = if total > 0 {
+                format!(
+                    "Attention items truncated in snapshot ({total} pending) — inspect via CLI or resync."
+                )
+            } else {
+                "All clear — no pending confirmations, unread replies, or urgent alerts."
+                    .to_string()
+            };
+            return container.child(
+                div().id("attention-all-clear-notice").px_2().py_1().child(
+                    Label::new(empty_msg)
+                        .text_xs()
+                        .text_color(rgb(if total > 0 { p.attention_text } else { p.muted })),
+                ),
             );
         }
 
@@ -1800,7 +2245,7 @@ impl CompanionView {
                 p.attention_text
             };
 
-            let mut actions = div().flex().items_center().flex_shrink_0().gap_1();
+            let mut actions = div().flex().items_center().flex_shrink_0().gap_0p5();
             match &row.kind {
                 AttentionKind::Confirmation(cfm) => {
                     let cid = cfm.confirmation_id.clone();
@@ -1812,6 +2257,7 @@ impl CompanionView {
                                 cfm.confirmation_id
                             )))
                             .primary()
+                            .xsmall()
                             .compact()
                             .disabled(disabled_row || disarmed)
                             .label(if status == "confirmed" {
@@ -1828,8 +2274,9 @@ impl CompanionView {
                         actions = actions.child(
                             Button::new(SharedString::from(format!("btn-attn-revoke-{idx}")))
                                 .danger()
+                                .xsmall()
                                 .compact()
-                                .disabled(disabled_row)
+                                .disabled(disabled_row || disarmed)
                                 .label("Revoke")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.revoke_confirmation(cid_rev.clone(), cx);
@@ -1845,23 +2292,23 @@ impl CompanionView {
                         .child(
                             Button::new(SharedString::from(format!("btn-attn-reply-{idx}")))
                                 .primary()
+                                .xsmall()
                                 .compact()
                                 .disabled(disabled_row)
                                 .label("Reply")
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.state.prime_reply_mode(
+                                    this.prime_reply_with_preview(
                                         short_id.clone(),
                                         sender.clone(),
-                                        vec![format!("@{sender}")],
+                                        window,
+                                        cx,
                                     );
-                                    this.composer_input
-                                        .update(cx, |inp, cx| inp.focus(window, cx));
-                                    cx.notify();
                                 })),
                         )
                         .child(
                             Button::new(SharedString::from(format!("btn-attn-read-{idx}")))
                                 .ghost()
+                                .xsmall()
                                 .compact()
                                 .disabled(disabled_row)
                                 .label("Read")
@@ -1878,7 +2325,7 @@ impl CompanionView {
                                             .await;
                                         let _ = weak.update(cx, |_, _| {
                                             if let Some(ref h) = stream_h {
-                                                h.request_resync();
+                                                h.request_refresh();
                                             }
                                         });
                                     })
@@ -1893,6 +2340,7 @@ impl CompanionView {
                         .child(
                             Button::new(SharedString::from(format!("btn-attn-focus-al-{idx}")))
                                 .outline()
+                                .xsmall()
                                 .compact()
                                 .disabled(disabled_row)
                                 .label("Focus")
@@ -1934,6 +2382,7 @@ impl CompanionView {
                         .child(
                             Button::new(SharedString::from(format!("btn-attn-dismiss-al-{idx}")))
                                 .ghost()
+                                .xsmall()
                                 .compact()
                                 .disabled(disabled_row)
                                 .label("Dismiss")
@@ -1948,7 +2397,7 @@ impl CompanionView {
                                             .await;
                                         let _ = weak.update(cx, |_, _| {
                                             if let Some(ref h) = stream_h {
-                                                h.request_resync();
+                                                h.request_refresh();
                                             }
                                         });
                                     })
@@ -1961,6 +2410,7 @@ impl CompanionView {
                     actions = actions.child(
                         Button::new(SharedString::from(format!("btn-attn-focus-m-{idx}")))
                             .primary()
+                            .xsmall()
                             .compact()
                             .disabled(disabled_row)
                             .label("Focus")
@@ -1974,6 +2424,7 @@ impl CompanionView {
                     actions = actions.child(
                         Button::new(SharedString::from(format!("btn-attn-inspect-owed-{idx}")))
                             .outline()
+                            .xsmall()
                             .compact()
                             .disabled(disabled_row)
                             .label("Inspect")
@@ -1987,6 +2438,7 @@ impl CompanionView {
                     actions = actions.child(
                         Button::new(SharedString::from(format!("btn-attn-cancel-brb-{idx}")))
                             .danger()
+                            .xsmall()
                             .compact()
                             .disabled(disabled_row)
                             .label("Cancel BRB")
@@ -1999,26 +2451,25 @@ impl CompanionView {
 
             list = list.child(
                 div()
-                    .px_2()
-                    .py_1()
+                    .px_1p5()
+                    .py_0p5()
                     .border_b_1()
                     .border_color(rgb(p.border))
                     .flex()
                     .flex_col()
-                    .gap_0p5()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_1p5()
+                            .gap_1()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .min_w_0()
                                     .flex_1()
-                                    .gap_1p5()
+                                    .gap_1()
                                     .overflow_hidden()
                                     .child(
                                         div()
@@ -2036,6 +2487,7 @@ impl CompanionView {
                                         div()
                                             .min_w_0()
                                             .overflow_hidden()
+                                            .whitespace_nowrap()
                                             .text_xs()
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(rgb(p.text))
@@ -2046,6 +2498,8 @@ impl CompanionView {
                     )
                     .child(
                         div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_xs()
                             .text_color(rgb(p.muted))
                             .child(sanitize_inline_text(&row.subtitle)),
@@ -2079,9 +2533,9 @@ impl CompanionView {
         let mut sec = div()
             .id("switchboard-canvas-section")
             .flex_shrink_0()
-            .mx_2()
-            .mt_1p5()
-            .rounded_md()
+            .mx_1p5()
+            .mt_1()
+            .rounded_sm()
             .bg(rgb(p.surface))
             .border_1()
             .border_color(rgb(p.border))
@@ -2089,8 +2543,8 @@ impl CompanionView {
             .flex_col()
             .child(
                 div()
-                    .px_2p5()
-                    .py_1()
+                    .px_2()
+                    .py_0p5()
                     .border_b_1()
                     .border_color(rgb(p.border))
                     .flex()
@@ -2100,21 +2554,29 @@ impl CompanionView {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_1p5()
                             .child(
                                 div()
                                     .text_xs()
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(rgb(p.text))
-                                    .child("Switchboard Graph"),
+                                    .child("Switchboard"),
                             )
                             .child(div().text_xs().text_color(rgb(p.muted)).child(
                                 if self.state.reduce_motion {
                                     format!("{} nodes · Reduce Motion", members.len())
                                 } else if pulse_count > 0 {
-                                    format!("{} nodes · {pulse_count} active", members.len())
+                                    format!(
+                                        "{} nodes · {}Hz · {pulse_count} active",
+                                        members.len(),
+                                        self.state.canvas_fps
+                                    )
                                 } else {
-                                    format!("{} nodes · idle", members.len())
+                                    format!(
+                                        "{} nodes · {}Hz · idle",
+                                        members.len(),
+                                        self.state.canvas_fps
+                                    )
                                 },
                             )),
                     )
@@ -2122,6 +2584,7 @@ impl CompanionView {
                         Button::new("btn-toggle-canvas")
                             .accessibility_id("btn-toggle-canvas")
                             .ghost()
+                            .xsmall()
                             .compact()
                             .label(if self.state.canvas_collapsed {
                                 "Show"
@@ -2130,6 +2593,7 @@ impl CompanionView {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.canvas_collapsed = !this.state.canvas_collapsed;
+                                this.persist_config();
                                 cx.notify();
                             })),
                     ),
@@ -2139,7 +2603,8 @@ impl CompanionView {
             return sec;
         }
 
-        sec = sec.child(div().p_1p5().child(render_switchboard_canvas(
+        let view_weak = cx.weak_entity();
+        sec = sec.child(div().p_1().child(render_switchboard_canvas(
             p,
             members.clone(),
             groups,
@@ -2147,13 +2612,60 @@ impl CompanionView {
             self.state.selected_member_conv_id.clone(),
             self.state.selected_group_id.clone(),
             self.state.reduce_motion,
+            self.state.ui_scale,
             now_ms(),
             height_px,
+            move |hit, _window, cx| {
+                let _ = view_weak.update(cx, |this, cx| {
+                    match hit {
+                        CanvasHit::Member(cid) => {
+                            if let Some(m) = this
+                                .state
+                                .snapshot
+                                .as_ref()
+                                .and_then(|s| s.members.iter().find(|m| m.conversation_id == cid))
+                                .cloned()
+                            {
+                                this.state.select_member_target(&m);
+                                this.refresh_recipient_preview(cx);
+                            }
+                        }
+                        CanvasHit::Group(gid) => {
+                            if let Some(g) = this
+                                .state
+                                .snapshot
+                                .as_ref()
+                                .and_then(|s| s.groups.iter().find(|g| g.group_id == gid))
+                                .cloned()
+                            {
+                                this.state.select_group_target(&g);
+                                this.refresh_recipient_preview(cx);
+                            }
+                        }
+                        CanvasHit::PulseMessage(sid) => {
+                            this.inspect_message(&sid, cx);
+                        }
+                        CanvasHit::PulseAlert(aid) => {
+                            if let Some(alert) = this
+                                .state
+                                .snapshot
+                                .as_ref()
+                                .and_then(|s| s.recent_alerts.iter().find(|a| a.alert_id == aid))
+                                .cloned()
+                            {
+                                this.state.active_tab = ActiveTab::Stream;
+                                this.state.inspected = Some(InspectedDetail::Alert(alert));
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            },
         )));
 
-        // Accessible interactive legend chips beneath canvas keyed by conversation_id!
-        if !members.is_empty() {
-            let mut chips = div().px_2().pb_1p5().flex().flex_wrap().gap_1();
+        // Optional external chip bar (hidden by default when inline Retina canvas labels are enabled).
+        if !self.state.compact_canvas_legend && !members.is_empty() {
+            let mut chips = div().px_1p5().pb_1().flex().flex_wrap().gap_1();
             for m in members.iter().take(10) {
                 let m_sel = m.clone();
                 let is_sel = self.state.selected_member_conv_id.as_deref()
@@ -2163,6 +2675,7 @@ impl CompanionView {
                     m.conversation_id
                 )))
                 .accessibility_id(SharedString::from(format!("canvas-node-{}", m.name)))
+                .xsmall()
                 .compact()
                 .label(format!("@{}", m.name))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2197,8 +2710,8 @@ impl CompanionView {
             .overflow_hidden()
             .child(
                 div()
-                    .px_2p5()
-                    .py_1p5()
+                    .px_2()
+                    .py_0p5()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2212,16 +2725,37 @@ impl CompanionView {
                     .child(
                         div()
                             .flex()
-                            .gap_1()
+                            .gap_0p5()
                             .child(
                                 Button::new("btn-target-all")
                                     .accessibility_id("btn-target-all")
                                     .ghost()
+                                    .xsmall()
                                     .compact()
+                                    .disabled(
+                                        self.state.composer_sending
+                                            || self.state.uncertain_op_id.is_some()
+                                            || self.state.submitted_op.is_some(),
+                                    )
                                     .label("@all")
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.state.composer_sending
+                                            || this.state.uncertain_op_id.is_some()
+                                            || this.state.submitted_op.is_some()
+                                        {
+                                            return;
+                                        }
                                         this.state.selected_member_conv_id = None;
+                                        this.state.selected_member_binding = None;
                                         this.state.selected_group_id = None;
+                                        this.state.composer_mode = ComposerMode::NewMessage {
+                                            msg_type: match this.state.composer_mode {
+                                                ComposerMode::NewMessage { msg_type } => msg_type,
+                                                ComposerMode::ReplyTo { .. } => {
+                                                    MessageType::Request
+                                                }
+                                            },
+                                        };
                                         this.state.target_tokens = vec!["@all".to_string()];
                                         this.refresh_recipient_preview(cx);
                                         cx.notify();
@@ -2231,6 +2765,7 @@ impl CompanionView {
                                 Button::new("btn-new-group")
                                     .accessibility_id("btn-new-group")
                                     .outline()
+                                    .xsmall()
                                     .compact()
                                     .label("+ Group")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -2253,7 +2788,33 @@ impl CompanionView {
             pane = pane.child(self.render_group_dialog(dialog, p, cx));
         }
 
-        // Distinct "No Records" empty state (`SIDEBAR_DESIGN_SPEC.md` §5).
+        // Distinguish unavailable roster (disconnected/untrusted) from true empty yard (`L2` / `Low-6`).
+        let connected = matches!(self.state.connection, ConnectionState::Connected)
+            && self.state.snapshot.is_some();
+        if !connected {
+            return pane.child(
+                div()
+                    .id("roster-unavailable-state")
+                    .m_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(p.surface))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        Label::new(
+                            "Roster unavailable while Companion is disconnected or untrusted.",
+                        )
+                        .text_xs()
+                        .text_color(rgb(p.muted)),
+                    ),
+            );
+        }
+
+        // Distinct "No Records" empty state when connected with 0 active sessions (`SIDEBAR_DESIGN_SPEC.md` §5).
         if member_count == 0 && tree.is_empty() {
             return pane.child(
                 div()
@@ -2284,6 +2845,7 @@ impl CompanionView {
                         Button::new("btn-copy-join")
                             .accessibility_id("btn-copy-join")
                             .outline()
+                            .small()
                             .compact()
                             .label("Copy join command")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2304,11 +2866,11 @@ impl CompanionView {
             .id("roster-tree-scroll")
             .flex_1()
             .overflow_y_scroll()
-            .px_2()
-            .pb_2()
+            .px_1p5()
+            .pb_1p5()
             .flex()
             .flex_col()
-            .gap_1();
+            .gap_0p5();
 
         for node in tree {
             match node {
@@ -2320,7 +2882,7 @@ impl CompanionView {
                     collapsed,
                 } => {
                     #[allow(clippy::cast_precision_loss)]
-                    let indent = px((depth.min(4) as f32) * 10.0);
+                    let indent = px((depth.min(4) as f32) * 8.0);
                     let is_sel =
                         self.state.selected_group_id.as_deref() == Some(group.group_id.as_str());
                     let gid_toggle = group.group_id.clone();
@@ -2341,9 +2903,9 @@ impl CompanionView {
                             div()
                                 .id(SharedString::from(format!("group-row-{}", group.group_id)))
                                 .ml(indent)
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
                                 .bg(rgb(if is_sel {
                                     p.surface_elevated
                                 } else {
@@ -2352,186 +2914,168 @@ impl CompanionView {
                                 .border_1()
                                 .border_color(rgb(if is_sel { p.accent } else { p.border }))
                                 .flex()
-                                .flex_col()
-                                .gap_0p5()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .justify_between()
-                                        .gap_1()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .gap_0p5()
+                                        .overflow_hidden()
                                         .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .gap_1()
-                                                .overflow_hidden()
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "btn-grp-fold-{}",
-                                                        group.group_id
-                                                    )))
-                                                    .ghost()
-                                                    .compact()
-                                                    .label(if collapsed { "▸" } else { "▾" })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if !this
-                                                            .state
-                                                            .collapsed_groups
-                                                            .remove(&gid_toggle)
-                                                        {
-                                                            this.state
-                                                                .collapsed_groups
-                                                                .insert(gid_toggle.clone());
-                                                        }
-                                                        cx.notify();
-                                                    })),
-                                                )
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "btn-grp-select-{}",
-                                                        group.group_id
-                                                    )))
-                                                    .accessibility_id(SharedString::from(format!(
-                                                        "group-target-{}",
-                                                        group.name
-                                                    )))
-                                                    .ghost()
-                                                    .compact()
-                                                    .label(format!("@{}", group.name))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.state.select_group_target(&grp_sel);
-                                                        this.refresh_recipient_preview(cx);
-                                                        cx.notify();
-                                                    })),
-                                                ),
+                                            Button::new(SharedString::from(format!(
+                                                "btn-grp-fold-{}",
+                                                group.group_id
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .compact()
+                                            .label(if collapsed { "▸" } else { "▾" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !this.state.collapsed_groups.remove(&gid_toggle)
+                                                {
+                                                    this.state
+                                                        .collapsed_groups
+                                                        .insert(gid_toggle.clone());
+                                                }
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "btn-grp-select-{}",
+                                                group.group_id
+                                            )))
+                                            .accessibility_id(SharedString::from(format!(
+                                                "group-target-{}",
+                                                group.name
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .compact()
+                                            .label(format!("@{}", group.name))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.state.select_group_target(&grp_sel);
+                                                this.refresh_recipient_preview(cx);
+                                                cx.notify();
+                                            })),
                                         )
                                         .child(
                                             div()
-                                                .flex()
-                                                .items_center()
                                                 .flex_shrink_0()
-                                                .gap_0p5()
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "btn-grp-sub-{}",
-                                                        group.group_id
-                                                    )))
-                                                    .ghost()
-                                                    .compact()
-                                                    .label("+")
-                                                    .tooltip("New sub-group")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.state.group_dialog =
-                                                                Some(GroupDialogMode::Create {
-                                                                    parent_group_id: Some(
-                                                                        grp_sub_id.clone(),
-                                                                    ),
-                                                                    parent_name: Some(
-                                                                        grp_sub_name.clone(),
-                                                                    ),
-                                                                });
-                                                            this.group_name_input.update(
-                                                                cx,
-                                                                |inp, cx| {
-                                                                    inp.set_value("", window, cx);
-                                                                    inp.focus(window, cx);
-                                                                },
-                                                            );
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                                )
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "btn-grp-ren-{}",
-                                                        group.group_id
-                                                    )))
-                                                    .ghost()
-                                                    .compact()
-                                                    .label("Ren")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.state.group_dialog =
-                                                                Some(GroupDialogMode::Rename {
-                                                                    group_id: grp_ren_id.clone(),
-                                                                    current_name: grp_ren_name
-                                                                        .clone(),
-                                                                    expected_revision: grp_ren_rev,
-                                                                });
-                                                            this.group_name_input.update(
-                                                                cx,
-                                                                |inp, cx| {
-                                                                    inp.set_value(
-                                                                        &grp_ren_name,
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                    inp.focus(window, cx);
-                                                                },
-                                                            );
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                                )
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "btn-grp-mov-{}",
-                                                        group.group_id
-                                                    )))
-                                                    .ghost()
-                                                    .compact()
-                                                    .label("Mv")
-                                                    .tooltip("Reparent group")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.state.group_dialog =
-                                                            Some(GroupDialogMode::MoveGroup {
-                                                                group_id: grp_mov_id.clone(),
-                                                                group_name: grp_mov_name.clone(),
-                                                                expected_revision: grp_mov_rev,
-                                                            });
-                                                        cx.notify();
-                                                    })),
-                                                )
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "btn-grp-del-{}",
-                                                        group.group_id
-                                                    )))
-                                                    .ghost()
-                                                    .compact()
-                                                    .label("×")
-                                                    .tooltip("Delete group (reparents children)")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.delete_group(
-                                                            grp_del_id.clone(),
-                                                            grp_del_rev,
-                                                            cx,
-                                                        );
-                                                    })),
-                                                ),
+                                                .text_xs()
+                                                .text_color(rgb(p.muted))
+                                                .child(format!("{active_count}/{offline_count}")),
                                         ),
                                 )
-                                .child(div().pl_4().text_xs().text_color(rgb(p.muted)).child(
-                                    format!("{active_count} active, {offline_count} offline"),
-                                )),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .gap_0p5()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "btn-grp-sub-{}",
+                                                group.group_id
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .compact()
+                                            .label("+")
+                                            .tooltip("New sub-group")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.state.group_dialog =
+                                                    Some(GroupDialogMode::Create {
+                                                        parent_group_id: Some(grp_sub_id.clone()),
+                                                        parent_name: Some(grp_sub_name.clone()),
+                                                    });
+                                                this.group_name_input.update(cx, |inp, cx| {
+                                                    inp.set_value("", window, cx);
+                                                    inp.focus(window, cx);
+                                                });
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "btn-grp-ren-{}",
+                                                group.group_id
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .compact()
+                                            .label("Ren")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.state.group_dialog =
+                                                    Some(GroupDialogMode::Rename {
+                                                        group_id: grp_ren_id.clone(),
+                                                        current_name: grp_ren_name.clone(),
+                                                        expected_revision: grp_ren_rev,
+                                                    });
+                                                this.group_name_input.update(cx, |inp, cx| {
+                                                    inp.set_value(&grp_ren_name, window, cx);
+                                                    inp.focus(window, cx);
+                                                });
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "btn-grp-mov-{}",
+                                                group.group_id
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .compact()
+                                            .label("Mv")
+                                            .tooltip("Reparent group")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.state.group_dialog =
+                                                    Some(GroupDialogMode::MoveGroup {
+                                                        group_id: grp_mov_id.clone(),
+                                                        group_name: grp_mov_name.clone(),
+                                                        expected_revision: grp_mov_rev,
+                                                    });
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "btn-grp-del-{}",
+                                                group.group_id
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .compact()
+                                            .label("×")
+                                            .tooltip("Delete group (reparents children)")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.delete_group(
+                                                    grp_del_id.clone(),
+                                                    grp_del_rev,
+                                                    cx,
+                                                );
+                                            })),
+                                        ),
+                                ),
                         );
                 }
                 RosterTreeNode::Member { member, depth } => {
                     #[allow(clippy::cast_precision_loss)]
-                    let indent = px((depth.min(4) as f32) * 10.0);
+                    let indent = px((depth.min(4) as f32) * 8.0);
                     let is_sel = self.state.selected_member_conv_id.as_deref()
                         == Some(member.conversation_id.as_str());
                     let status_badge = if member.status != "active" {
-                        ("OFFLINE", p.muted)
+                        ("OFF", p.muted)
                     } else if member
                         .attachment_state
                         .eq_ignore_ascii_case("waiting_approval")
                     {
-                        ("APPROVAL", p.urgent_text)
+                        ("APPR", p.urgent_text)
                     } else if member.dnd_until.is_some() {
                         ("DND", p.attention_text)
                     } else if member.attachment_state.eq_ignore_ascii_case("working") {
@@ -2539,6 +3083,30 @@ impl CompanionView {
                     } else {
                         ("IDLE", p.accent_text)
                     };
+
+                    // Live 8-bar telemetry sparkline histogram computed from real session events.
+                    let spark_bins = self.state.member_activity_buckets(&member.conversation_id);
+                    let mut sparkline = div()
+                        .flex()
+                        .items_end()
+                        .flex_shrink_0()
+                        .h(px(10.0))
+                        .gap(px(1.0));
+                    for lvl in spark_bins {
+                        let bh = match lvl {
+                            0 => 2.0,
+                            1 => 4.0,
+                            2 => 6.0,
+                            3 => 8.0,
+                            _ => 10.0,
+                        };
+                        let bc = if lvl == 0 {
+                            ThemePalette::hsla(p.border, 0.75)
+                        } else {
+                            ThemePalette::hsla(status_badge.1, 0.85)
+                        };
+                        sparkline = sparkline.child(div().w(px(2.0)).h(px(bh)).rounded_sm().bg(bc));
+                    }
 
                     let m_sel = member.clone();
                     let m_focus = member.clone();
@@ -2549,169 +3117,179 @@ impl CompanionView {
                     let m_up_cid = member.conversation_id.clone();
                     let m_dn_cid = member.conversation_id.clone();
 
-                    list =
-                        list.child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "member-row-{}",
-                                    member.conversation_id
-                                )))
-                                .ml(indent)
-                                .px_2()
-                                .py_1p5()
-                                .rounded_md()
-                                .bg(rgb(if is_sel {
-                                    p.surface_elevated
-                                } else {
-                                    p.surface
-                                }))
-                                .border_1()
-                                .border_color(rgb(if is_sel { p.accent } else { p.border }))
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .gap_1p5()
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "btn-mem-select-{}",
-                                                        member.conversation_id
-                                                    )))
-                                                    .accessibility_id(SharedString::from(format!(
-                                                        "member-target-{}",
-                                                        member.name
-                                                    )))
-                                                    .ghost()
-                                                    .compact()
-                                                    .label(format!("@{}", member.name))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.state.select_member_target(&m_sel);
-                                                        this.refresh_recipient_preview(cx);
-                                                        cx.notify();
-                                                    })),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .px_1()
-                                                        .rounded_sm()
-                                                        .bg(rgb(p.bg))
-                                                        .border_1()
-                                                        .border_color(rgb(p.border))
-                                                        .text_xs()
-                                                        .text_color(rgb(status_badge.1))
-                                                        .child(status_badge.0),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .text_xs()
-                                                        .text_color(rgb(p.muted))
-                                                        .child(member.harness.clone()),
-                                                ),
-                                        ),
-                                )
-                                .when(!member.description.trim().is_empty(), |el| {
-                                    el.child(
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "member-row-{}",
+                                member.conversation_id
+                            )))
+                            .ml(indent)
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(rgb(if is_sel {
+                                p.surface_elevated
+                            } else {
+                                p.surface
+                            }))
+                            .border_1()
+                            .border_color(rgb(if is_sel { p.accent } else { p.border }))
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(rgb(p.muted))
-                                            .child(sanitize_inline_text(&member.description)),
+                                            .flex()
+                                            .items_center()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .gap_1()
+                                            .overflow_hidden()
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "btn-mem-select-{}",
+                                                    member.conversation_id
+                                                )))
+                                                .accessibility_id(SharedString::from(format!(
+                                                    "member-target-{}",
+                                                    member.name
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .compact()
+                                                .label(format!("@{}", member.name))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.state.select_member_target(&m_sel);
+                                                    this.refresh_recipient_preview(cx);
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .bg(rgb(p.bg))
+                                                    .border_1()
+                                                    .border_color(rgb(p.border))
+                                                    .text_xs()
+                                                    .text_color(rgb(status_badge.1))
+                                                    .child(status_badge.0),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .text_color(rgb(p.muted))
+                                                    .child(member.harness.clone()),
+                                            )
+                                            .child(sparkline),
                                     )
-                                })
-                                .child(
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .gap_0p5()
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "btn-mem-focus-{}",
+                                                    member.conversation_id
+                                                )))
+                                                .accessibility_id(SharedString::from(format!(
+                                                    "btn-focus-{}",
+                                                    member.name
+                                                )))
+                                                .outline()
+                                                .xsmall()
+                                                .compact()
+                                                .label("Focus")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.focus_member(&m_focus, cx);
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "btn-mem-dnd-{}",
+                                                    member.conversation_id
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .compact()
+                                                .label(if m_dnd_on { "DND✓" } else { "DND" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_member_dnd(
+                                                        m_dnd_name.clone(),
+                                                        m_dnd_on,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "btn-mem-move-{}",
+                                                    member.conversation_id
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .compact()
+                                                .label("Grp")
+                                                .tooltip("Move to group")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.state.group_dialog =
+                                                        Some(GroupDialogMode::MoveMember {
+                                                            conversation_id: m_move_cid.clone(),
+                                                            member_name: m_move_name.clone(),
+                                                        });
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "btn-mem-up-{}",
+                                                    member.conversation_id
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .compact()
+                                                .label("↑")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.reorder_member(&m_up_cid, -1, cx);
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "btn-mem-dn-{}",
+                                                    member.conversation_id
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .compact()
+                                                .label("↓")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.reorder_member(&m_dn_cid, 1, cx);
+                                                })),
+                                            ),
+                                    ),
+                            )
+                            .when(!member.description.trim().is_empty(), |el| {
+                                el.child(
                                     div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "btn-mem-focus-{}",
-                                                member.conversation_id
-                                            )))
-                                            .accessibility_id(SharedString::from(format!(
-                                                "btn-focus-{}",
-                                                member.name
-                                            )))
-                                            .outline()
-                                            .compact()
-                                            .label("Focus")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.focus_member(&m_focus, cx);
-                                            })),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "btn-mem-dnd-{}",
-                                                member.conversation_id
-                                            )))
-                                            .ghost()
-                                            .compact()
-                                            .label(if m_dnd_on { "DND✓" } else { "DND" })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_member_dnd(
-                                                    m_dnd_name.clone(),
-                                                    m_dnd_on,
-                                                    cx,
-                                                );
-                                            })),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "btn-mem-move-{}",
-                                                member.conversation_id
-                                            )))
-                                            .ghost()
-                                            .compact()
-                                            .label("Grp")
-                                            .tooltip("Move to group")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.state.group_dialog =
-                                                    Some(GroupDialogMode::MoveMember {
-                                                        conversation_id: m_move_cid.clone(),
-                                                        member_name: m_move_name.clone(),
-                                                    });
-                                                cx.notify();
-                                            })),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "btn-mem-up-{}",
-                                                member.conversation_id
-                                            )))
-                                            .ghost()
-                                            .compact()
-                                            .label("↑")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.reorder_member(&m_up_cid, -1, cx);
-                                            })),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "btn-mem-dn-{}",
-                                                member.conversation_id
-                                            )))
-                                            .ghost()
-                                            .compact()
-                                            .label("↓")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.reorder_member(&m_dn_cid, 1, cx);
-                                            })),
-                                        ),
-                                ),
-                        );
+                                        .pl_1()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .text_color(rgb(p.muted))
+                                        .child(sanitize_inline_text(&member.description)),
+                                )
+                            }),
+                    );
                 }
             }
         }
@@ -2965,13 +3543,14 @@ impl CompanionView {
             .id("operator-composer")
             .flex_shrink_0()
             .w_full()
-            .p_2()
+            .px_2()
+            .py_1p5()
             .bg(rgb(p.surface))
             .border_t_1()
             .border_color(rgb(p.border))
             .flex()
             .flex_col()
-            .gap_1p5();
+            .gap_1();
 
         // Explicit Mode Bar: `New Message` (Info 1 | Request 2) vs `Reply to #short_id`.
         match &self.state.composer_mode {
@@ -2999,7 +3578,6 @@ impl CompanionView {
                 box_el = box_el.child(
                     div()
                         .flex()
-                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_1()
@@ -3007,9 +3585,15 @@ impl CompanionView {
                             div()
                                 .flex()
                                 .items_center()
+                                .min_w_0()
+                                .flex_1()
+                                .overflow_hidden()
                                 .gap_1()
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
                                         .text_xs()
                                         .text_color(rgb(p.accent_text))
                                         .child(target_summary),
@@ -3017,6 +3601,7 @@ impl CompanionView {
                                 .when(is_bcast, |el| {
                                     el.child(
                                         div()
+                                            .flex_shrink_0()
                                             .px_1()
                                             .rounded_sm()
                                             .bg(ThemePalette::hsla(p.attention, 0.2))
@@ -3027,11 +3612,22 @@ impl CompanionView {
                                 }),
                         )
                         .child({
+                            let op_locked = self.state.composer_sending
+                                || self.state.uncertain_op_id.is_some()
+                                || self.state.submitted_op.is_some();
                             let mut info_btn = Button::new("btn-type-info")
                                 .accessibility_id("btn-type-info")
+                                .xsmall()
                                 .compact()
+                                .disabled(op_locked)
                                 .label("Info")
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.state.composer_sending
+                                        || this.state.uncertain_op_id.is_some()
+                                        || this.state.submitted_op.is_some()
+                                    {
+                                        return;
+                                    }
                                     this.state.composer_mode = ComposerMode::NewMessage {
                                         msg_type: MessageType::Fyi,
                                     };
@@ -3045,9 +3641,17 @@ impl CompanionView {
                             };
                             let mut req_btn = Button::new("btn-type-request")
                                 .accessibility_id("btn-type-request")
+                                .xsmall()
                                 .compact()
+                                .disabled(op_locked)
                                 .label("Request")
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.state.composer_sending
+                                        || this.state.uncertain_op_id.is_some()
+                                        || this.state.submitted_op.is_some()
+                                    {
+                                        return;
+                                    }
                                     this.state.composer_mode = ComposerMode::NewMessage {
                                         msg_type: MessageType::Request,
                                     };
@@ -3062,7 +3666,7 @@ impl CompanionView {
                             div()
                                 .flex()
                                 .flex_shrink_0()
-                                .gap_1()
+                                .gap_0p5()
                                 .child(info_btn)
                                 .child(req_btn)
                         }),
@@ -3073,6 +3677,23 @@ impl CompanionView {
                 parent_sender,
                 effective_recipients,
             } => {
+                let recip_label = if let Some(ref prev) = self.state.recipient_preview {
+                    let bcast = if prev.is_broadcast {
+                        " [BROADCAST]"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{} ({} active, {} offline){bcast}",
+                        effective_recipients.join(", "),
+                        prev.active_count,
+                        prev.offline_count
+                    )
+                } else if self.state.preview_failed {
+                    "failed to resolve recipients".to_string()
+                } else {
+                    "resolving reply recipients…".to_string()
+                };
                 box_el = box_el.child(
                     div()
                         .px_2()
@@ -3086,17 +3707,30 @@ impl CompanionView {
                         .justify_between()
                         .gap_1()
                         .child(div().text_xs().text_color(rgb(p.reply_text)).child(format!(
-                            "Reply to #{short_id} (@{parent_sender} → {})",
-                            effective_recipients.join(", ")
+                            "Reply to #{short_id} (from {parent_sender} → {recip_label})"
                         )))
                         .child(
                             Button::new("btn-cancel-reply-mode")
                                 .ghost()
                                 .compact()
+                                .disabled(
+                                    self.state.composer_sending
+                                        || self.state.uncertain_op_id.is_some()
+                                        || self.state.submitted_op.is_some(),
+                                )
                                 .label("Cancel")
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.state.composer_sending
+                                        || this.state.uncertain_op_id.is_some()
+                                        || this.state.submitted_op.is_some()
+                                    {
+                                        return;
+                                    }
                                     this.state.composer_mode = ComposerMode::default();
+                                    this.state.recipient_preview = None;
+                                    this.state.preview_failed = false;
                                     this.state.pending_send_op_id = None;
+                                    this.refresh_recipient_preview(cx);
                                     cx.notify();
                                 })),
                         ),
@@ -3142,9 +3776,60 @@ impl CompanionView {
                                 .accessibility_id("btn-check-op-status")
                                 .outline()
                                 .compact()
-                                .label("Check op")
+                                .disabled(self.state.op_check_in_flight)
+                                .label(if self.state.op_check_in_flight {
+                                    "Checking…"
+                                } else {
+                                    "Check op"
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.check_uncertain_op(window, cx);
+                                })),
+                        ),
+                    ),
+            );
+        } else if !self.state.composer_sending && self.state.submitted_op.is_some() {
+            // Always render the explicit "New op" release button whenever a retry `op_id` is
+            // retained — even if `composer_error` was cleared by a draft edit or target click (`R7 M-1`)!
+            let op_label = self
+                .state
+                .submitted_op
+                .as_ref()
+                .map_or("pending", |op| op.op_id.as_str());
+            let msg = self.state.composer_error.clone().unwrap_or_else(|| {
+                format!(
+                    "Retry op {op_label} active to prevent duplicates — Send to retry or click New op."
+                )
+            });
+            box_el = box_el.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(rgb(p.attention_text))
+                            .child(sanitize_inline_text(&msg)),
+                    )
+                    .child(
+                        div().flex_shrink_0().child(
+                            Button::new("btn-discard-retry-op")
+                                .accessibility_id("btn-discard-retry-op")
+                                .outline()
+                                .xsmall()
+                                .compact()
+                                .label("New op")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.submitted_op = None;
+                                    this.state.pending_send_op_id = None;
+                                    this.state.pending_send_draft = None;
+                                    this.state.composer_error = None;
+                                    cx.notify();
                                 })),
                         ),
                     ),
@@ -3162,17 +3847,19 @@ impl CompanionView {
             div()
                 .flex()
                 .items_center()
-                .gap_1p5()
+                .gap_1()
                 .child(
                     div()
                         .flex_1()
-                        .child(Input::new(&self.composer_input).small()),
+                        .min_w_0()
+                        .child(Input::new(&self.composer_input).xsmall()),
                 )
                 .child(
                     Button::new("btn-send-mail")
                         .accessibility_id("btn-send-mail")
                         .accessibility_label("Send Operator Mail")
                         .primary()
+                        .small()
                         .compact()
                         .disabled(!can_send || !connected)
                         .label(if self.state.composer_sending {
@@ -3209,16 +3896,17 @@ impl CompanionView {
 
         // Filter chips + search input.
         let mut chip_row = div()
-            .px_2()
-            .pt_1p5()
-            .pb_1()
+            .px_1p5()
+            .pt_1()
+            .pb_0p5()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_1();
+            .gap_0p5();
         for f in StreamFilter::ALL {
             let mut chip_btn = Button::new(SharedString::from(format!("btn-filter-{}", f.label())))
                 .accessibility_id(SharedString::from(format!("filter-{}", f.label())))
+                .xsmall()
                 .compact()
                 .label(f.label())
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -3234,9 +3922,9 @@ impl CompanionView {
         }
         pane = pane.child(chip_row).child(
             div()
-                .px_2()
-                .pb_1p5()
-                .child(Input::new(&self.search_input).small()),
+                .px_1p5()
+                .pb_1()
+                .child(Input::new(&self.search_input).xsmall()),
         );
 
         // Detail Inspector Drawer (if open) — tracked by ID, `Esc` restores filter & scroll!
@@ -3388,6 +4076,7 @@ impl CompanionView {
                         el.child(
                             Button::new(SharedString::from(format!("btn-inspect-ev-{}", ev.seq)))
                                 .ghost()
+                                .xsmall()
                                 .compact()
                                 .label("Show")
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -3521,14 +4210,12 @@ impl CompanionView {
                                 .compact()
                                 .label("Reply")
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.state.prime_reply_mode(
+                                    this.prime_reply_with_preview(
                                         reply_sid.clone(),
                                         reply_sender.clone(),
-                                        vec![format!("@{reply_sender}")],
+                                        window,
+                                        cx,
                                     );
-                                    this.composer_input
-                                        .update(cx, |inp, cx| inp.focus(window, cx));
-                                    cx.notify();
                                 })),
                         ),
                     );
@@ -3551,10 +4238,28 @@ impl CompanionView {
                 .bg(rgb(p.surface_elevated))
                 .border_1()
                 .border_color(rgb(p.urgent))
-                .child(format!(
-                    "Alert {} ({}): {}",
-                    a.alert_id, a.urgency, a.message
-                )),
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().text_xs().text_color(rgb(p.text)).child(format!(
+                    "Alert {} ({}) from @{}: {}",
+                    a.alert_id,
+                    a.urgency,
+                    sanitize_inline_text(&a.sender_name),
+                    sanitize_inline_text(&a.message)
+                )))
+                .child(
+                    Button::new("btn-close-inspector-alert")
+                        .ghost()
+                        .xsmall()
+                        .compact()
+                        .label("×")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.inspected = None;
+                            cx.notify();
+                        })),
+                ),
             InspectedDetail::OperatorReply(r) => div()
                 .id("inspector-drawer")
                 .mx_2()
@@ -3574,6 +4279,7 @@ impl CompanionView {
     #[allow(clippy::too_many_lines)]
     fn render_confirmation_modal(
         &self,
+        win_h: f32,
         p: ThemePalette,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
@@ -3590,18 +4296,25 @@ impl CompanionView {
         );
         let now = now_ms();
         let modal_disarmed = self.state.is_modal_disarmed(now);
-        let modal_obsolete = self.state.modal_obsolete || detail.status == "obsolete";
+        let modal_expired = self.state.is_modal_expired(wall_epoch_secs());
+        let is_connected = matches!(self.state.connection, ConnectionState::Connected);
+        let modal_obsolete =
+            self.state.modal_obsolete || detail.status == "obsolete" || modal_expired;
         // Fail closed if `complete` is missing OR false (`R2-Low9`).
         let payload_complete = detail
             .display_json
             .as_ref()
             .is_some_and(|v| v.get("complete").and_then(serde_json::Value::as_bool) == Some(true));
         let can_approve = detail.status == "pending"
+            && is_connected
             && !modal_obsolete
             && !modal_disarmed
             && detail.initiator_surface != "companion"
             && payload_complete;
-        let can_deny = detail.status == "pending" && !modal_obsolete && !modal_disarmed;
+        let can_deny =
+            detail.status == "pending" && is_connected && !modal_obsolete && !modal_disarmed;
+        let can_revoke =
+            detail.status == "confirmed" && is_connected && !modal_obsolete && !modal_disarmed;
 
         Some(
             div()
@@ -3618,6 +4331,8 @@ impl CompanionView {
                     div()
                         .w_full()
                         .max_w(px(520.0))
+                        .max_h(px((win_h - 16.0).max(200.0)))
+                        .overflow_hidden()
                         .p_4()
                         .rounded_lg()
                         .bg(rgb(p.surface))
@@ -3633,7 +4348,10 @@ impl CompanionView {
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .text_size(px(14.0))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(rgb(p.attention_text))
                                         .child(format!(
@@ -3642,26 +4360,33 @@ impl CompanionView {
                                         )),
                                 )
                                 .child(
-                                    Button::new("btn-close-cfm-modal")
-                                        .ghost()
-                                        .compact()
-                                        .label("Close (Esc)")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.state.active_confirmation_detail = None;
-                                            this.state.modal_obsolete = false;
-                                            cx.notify();
-                                        })),
+                                    div().flex_shrink_0().child(
+                                        Button::new("btn-close-cfm-modal")
+                                            .ghost()
+                                            .compact()
+                                            .label("Close")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.state.active_confirmation_detail = None;
+                                                this.state.modal_obsolete = false;
+                                                cx.notify();
+                                            })),
+                                    ),
                                 ),
                         )
-                        .child(div().text_xs().text_color(rgb(p.muted)).child(format!(
-                            "Status: {} · Initiator: {} · Binding: {}..",
-                            detail.status,
-                            detail.initiator_surface,
-                            &detail.binding_sha256[..detail.binding_sha256.len().min(16)]
-                        )))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(12.0))
+                                .text_color(rgb(p.muted))
+                                .child(format!(
+                                    "Status: {} · Initiator: {} · Binding: {}..",
+                                    detail.status,
+                                    detail.initiator_surface,
+                                    &detail.binding_sha256[..detail.binding_sha256.len().min(16)]
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
                                 .text_color(rgb(p.text))
                                 .child(escape_visible_controls(&detail.display_summary)),
                         )
@@ -3675,7 +4400,7 @@ impl CompanionView {
                                 .bg(rgb(p.bg))
                                 .border_1()
                                 .border_color(rgb(p.border))
-                                .text_xs()
+                                .text_size(px(12.0))
                                 .text_color(rgb(p.text))
                                 .child(pretty_payload),
                         )
@@ -3751,12 +4476,403 @@ impl CompanionView {
                                         Button::new("btn-modal-revoke")
                                             .accessibility_id("btn-modal-revoke")
                                             .danger()
+                                            .disabled(!can_revoke)
                                             .label("Revoke Grant")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.revoke_confirmation(cid_rev.clone(), cx);
                                             })),
                                     )
                                 }),
+                        ),
+                ),
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_settings_modal(
+        &self,
+        win_h: f32,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        if !self.state.settings_open {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let pct = (self.state.ui_scale * 100.0).round() as u32;
+        let density_tag = if pct <= 80 {
+            "Precision HUD"
+        } else if pct <= 95 {
+            "Compact"
+        } else if pct <= 105 {
+            "Standard"
+        } else {
+            "Large"
+        };
+
+        let mut scale_presets = div().flex().flex_wrap().items_center().gap_1();
+        for (preset_pct, preset_val) in [
+            (70u32, 0.70_f32),
+            (78u32, 0.78_f32),
+            (90u32, 0.90_f32),
+            (100u32, 1.00_f32),
+            (115u32, 1.15_f32),
+            (125u32, 1.25_f32),
+        ] {
+            let active = (self.state.ui_scale - preset_val).abs() < 0.02;
+            let mut b = Button::new(SharedString::from(format!("btn-scale-preset-{preset_pct}")))
+                .accessibility_id(SharedString::from(format!("btn-scale-preset-{preset_pct}")))
+                .xsmall()
+                .compact()
+                .label(format!("{preset_pct}%"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_ui_scale(preset_val, window, cx);
+                }));
+            b = if active { b.primary() } else { b.outline() };
+            scale_presets = scale_presets.child(b);
+        }
+
+        let mut theme_grid = div().flex().flex_wrap().gap_1();
+        for t in ThemeId::ALL {
+            let tp = t.palette();
+            let active = t == self.state.theme;
+            let mut tb = Button::new(SharedString::from(format!(
+                "btn-settings-theme-{}",
+                t.label()
+            )))
+            .xsmall()
+            .compact()
+            .label(t.label())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_theme(t, cx);
+            }));
+            tb = if active { tb.primary() } else { tb.outline() };
+            theme_grid = theme_grid.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded_full()
+                            .bg(rgb(tp.accent))
+                            .border_1()
+                            .border_color(rgb(tp.border)),
+                    )
+                    .child(tb),
+            );
+        }
+
+        let mut fps_row = div().flex().flex_wrap().items_center().gap_1();
+        for fps in [120u32, 60u32, 30u32] {
+            let active = self.state.canvas_fps == fps;
+            let mut fb = Button::new(SharedString::from(format!("btn-fps-{fps}")))
+                .accessibility_id(SharedString::from(format!("btn-fps-{fps}")))
+                .xsmall()
+                .compact()
+                .label(if fps == 120 {
+                    "120 fps (ProMotion)".to_string()
+                } else {
+                    format!("{fps} fps")
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_canvas_fps(fps, cx);
+                }));
+            fb = if active { fb.primary() } else { fb.outline() };
+            fps_row = fps_row.child(fb);
+        }
+
+        let mut rm_row = div().flex().flex_wrap().items_center().gap_1();
+        for (id_s, label, val) in [
+            ("btn-rm-system", "System", None),
+            ("btn-rm-off", "Off", Some(false)),
+            ("btn-rm-on", "On", Some(true)),
+        ] {
+            let active = self.state.reduce_motion_override == val;
+            let mut rb = Button::new(id_s)
+                .xsmall()
+                .compact()
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_reduce_motion_override(val, cx);
+                }));
+            rb = if active { rb.primary() } else { rb.outline() };
+            rm_row = rm_row.child(rb);
+        }
+
+        let cur_scale = self.state.ui_scale;
+        let compact_legend = self.state.compact_canvas_legend;
+        let canvas_shown = !self.state.canvas_collapsed;
+
+        Some(
+            div()
+                .id("settings-modal")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(ThemePalette::hsla(p.bg, 0.84))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_2()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(390.0))
+                        .max_h(px((win_h - 16.0).max(220.0)))
+                        .overflow_hidden()
+                        .p_2p5()
+                        .rounded_md()
+                        .bg(rgb(p.surface))
+                        .border_1()
+                        .border_color(rgb(p.accent))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .border_b_1()
+                                .border_color(rgb(p.border))
+                                .pb_1p5()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.text))
+                                        .child("Preferences (⌘,)"),
+                                )
+                                .child(
+                                    div().flex_shrink_0().child(
+                                        Button::new("btn-close-settings")
+                                            .accessibility_id("btn-close-settings")
+                                            .ghost()
+                                            .xsmall()
+                                            .compact()
+                                            .label("Done")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.state.settings_open = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-modal-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(p.muted))
+                                                        .child(format!(
+                                                            "UI SCALE · {pct}% ({density_tag})"
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            Button::new("btn-scale-down")
+                                                                .accessibility_id("btn-scale-down")
+                                                                .outline()
+                                                                .xsmall()
+                                                                .compact()
+                                                                .label("−")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        this.set_ui_scale(
+                                                                            cur_scale - 0.05,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("btn-scale-up")
+                                                                .accessibility_id("btn-scale-up")
+                                                                .outline()
+                                                                .xsmall()
+                                                                .compact()
+                                                                .label("+")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        this.set_ui_scale(
+                                                                            cur_scale + 0.05,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(scale_presets),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(p.muted))
+                                                .child("VISUAL THEME"),
+                                        )
+                                        .child(theme_grid),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(p.muted))
+                                                .child("ANIMATION BURST CADENCE"),
+                                        )
+                                        .child(fps_row),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(p.muted))
+                                                .child("REDUCE MOTION & CANVAS LAYOUT"),
+                                        )
+                                        .child(rm_row)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new("btn-toggle-compact-legend")
+                                                        .accessibility_id(
+                                                            "btn-toggle-compact-legend",
+                                                        )
+                                                        .outline()
+                                                        .xsmall()
+                                                        .compact()
+                                                        .label(if compact_legend {
+                                                            "Canvas Labels: Inline"
+                                                        } else {
+                                                            "Canvas Labels: Inline + Chip Bar"
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.set_compact_canvas_legend(
+                                                                    !compact_legend,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("btn-settings-toggle-canvas")
+                                                        .outline()
+                                                        .xsmall()
+                                                        .compact()
+                                                        .label(if canvas_shown {
+                                                            "Graph: Visible"
+                                                        } else {
+                                                            "Graph: Hidden"
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.state.canvas_collapsed =
+                                                                !this.state.canvas_collapsed;
+                                                            this.persist_config();
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .pt_1p5()
+                                .border_t_1()
+                                .border_color(rgb(p.border))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .text_xs()
+                                        .text_color(rgb(
+                                            if self.state.config_save_error.is_some() {
+                                                p.urgent_text
+                                            } else {
+                                                p.muted
+                                            },
+                                        ))
+                                        .child(match &self.state.config_save_error {
+                                            Some(err) => {
+                                                format!(
+                                                    "Save failed: {}",
+                                                    sanitize_inline_text(err)
+                                                )
+                                            }
+                                            None => "⌘−/⌘=/⌘0 · Saved".to_string(),
+                                        }),
+                                )
+                                .child(
+                                    div().flex_shrink_0().child(
+                                        Button::new("btn-settings-reset")
+                                            .accessibility_id("btn-settings-reset")
+                                            .ghost()
+                                            .xsmall()
+                                            .compact()
+                                            .label("Reset Defaults")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.reset_visual_defaults(window, cx);
+                                            })),
+                                    ),
+                                ),
                         ),
                 ),
         )
@@ -3774,11 +4890,23 @@ impl CompanionView {
         let paused = self.state.snapshot.as_ref().is_some_and(|s| s.paused);
         let muted = self.state.snapshot.as_ref().is_some_and(|s| s.alerts_muted);
 
-        let mut list = div().flex().flex_col().gap_1();
+        let mut list = div().flex().flex_col().gap_0p5();
         list = list
+            .child(
+                Button::new("pal-open-settings")
+                    .ghost()
+                    .small()
+                    .label("Preferences… (UI Scale, Theme, 120fps)  ⌘,")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.palette_open = false;
+                        this.state.settings_open = true;
+                        cx.notify();
+                    })),
+            )
             .child(
                 Button::new("pal-toggle-pause")
                     .ghost()
+                    .small()
                     .label(if paused {
                         "Resume Yard Delivery"
                     } else {
@@ -3792,6 +4920,7 @@ impl CompanionView {
             .child(
                 Button::new("pal-toggle-mute")
                     .ghost()
+                    .small()
                     .label(if muted {
                         "Unmute Human Alerts"
                     } else {
@@ -3805,10 +4934,11 @@ impl CompanionView {
             .child(
                 Button::new("pal-resync")
                     .ghost()
+                    .small()
                     .label("Resync WatchSnapshot")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.palette_open = false;
-                        this.request_resync();
+                        this.request_gap_resync();
                         cx.notify();
                     })),
             );
@@ -3816,6 +4946,7 @@ impl CompanionView {
             list = list.child(
                 Button::new(SharedString::from(format!("pal-theme-{}", t.label())))
                     .ghost()
+                    .small()
                     .label(format!(
                         "Theme: {}{}",
                         t.label(),
@@ -3888,37 +5019,102 @@ impl CompanionView {
 impl Render for CompanionView {
     #[allow(clippy::too_many_lines)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(px(16.0 * self.state.ui_scale));
+        // While a confirmation modal is presented, move focus off ALL background text inputs
+        // (Composer, Stream filter, Group name) so stray typing cannot leak behind the modal (`R7 Low 4`).
+        if self.state.active_confirmation_detail.is_some()
+            && (self
+                .composer_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+                || self
+                    .search_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                || self
+                    .group_name_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window))
+        {
+            window.focus(&self.focus_handle, cx);
+        }
         let p = self.state.theme.palette();
         let win_w = f32::from(window.viewport_size().width);
+        let win_h = f32::from(window.viewport_size().height);
         let tier = WidthTier::from_width(win_w);
 
         let mut root = div()
             .id("callyard-companion-root")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &TabRoster, _, cx| {
+                if this.state.active_confirmation_detail.is_some() {
+                    return;
+                }
                 this.state.active_tab = ActiveTab::Roster;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TabStream, _, cx| {
+                if this.state.active_confirmation_detail.is_some() {
+                    return;
+                }
                 this.state.active_tab = ActiveTab::Stream;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TabGraph, _, cx| {
+                if this.state.active_confirmation_detail.is_some() {
+                    return;
+                }
                 this.state.active_tab = ActiveTab::Graph;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TogglePalette, _, cx| {
+                if this.state.active_confirmation_detail.is_some() {
+                    return;
+                }
                 this.state.palette_open = !this.state.palette_open;
+                this.state.settings_open = false;
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &ToggleSettings, _, cx| {
+                if this.state.active_confirmation_detail.is_some() {
+                    return;
+                }
+                this.state.settings_open = !this.state.settings_open;
+                this.state.palette_open = false;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
+                let next = this.state.ui_scale + 0.05;
+                this.set_ui_scale(next, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, window, cx| {
+                let next = this.state.ui_scale - 0.05;
+                this.set_ui_scale(next, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, window, cx| {
+                this.set_ui_scale(DEFAULT_UI_SCALE, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| {
+                // Never steal focus back to Composer while a confirmation modal, settings, palette,
+                // or inline group dialog is active (`M8`).
+                if this.state.active_confirmation_detail.is_some()
+                    || this.state.palette_open
+                    || this.state.settings_open
+                    || this.state.group_dialog.is_some()
+                {
+                    return;
+                }
                 this.composer_input
                     .update(cx, |inp, cx| inp.focus(window, cx));
             }))
             .on_action(cx.listener(|this, _: &SubmitComposer, window, cx| {
-                // Never fire Composer/Roster shortcuts while a modal or palette overlay is open (`R2-Low2`)!
+                // Never fire Composer/Roster shortcuts while a modal, settings, or palette overlay is open (`R2-Low2`)!
                 if this.state.active_confirmation_detail.is_some()
                     || this.state.palette_open
+                    || this.state.settings_open
                     || this.state.group_dialog.is_some()
                 {
                     return;
@@ -3928,6 +5124,7 @@ impl Render for CompanionView {
             .on_action(cx.listener(|this, _: &ReorderMemberUp, _, cx| {
                 if this.state.active_confirmation_detail.is_some()
                     || this.state.palette_open
+                    || this.state.settings_open
                     || this.state.group_dialog.is_some()
                 {
                     return;
@@ -3939,6 +5136,7 @@ impl Render for CompanionView {
             .on_action(cx.listener(|this, _: &ReorderMemberDown, _, cx| {
                 if this.state.active_confirmation_detail.is_some()
                     || this.state.palette_open
+                    || this.state.settings_open
                     || this.state.group_dialog.is_some()
                 {
                     return;
@@ -3948,11 +5146,13 @@ impl Render for CompanionView {
                 }
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, _, cx| {
-                if this.state.palette_open {
-                    this.state.palette_open = false;
-                } else if this.state.active_confirmation_detail.is_some() {
+                if this.state.active_confirmation_detail.is_some() {
                     this.state.active_confirmation_detail = None;
                     this.state.modal_obsolete = false;
+                } else if this.state.palette_open {
+                    this.state.palette_open = false;
+                } else if this.state.settings_open {
+                    this.state.settings_open = false;
                 } else if this.state.group_dialog.is_some() {
                     this.state.group_dialog = None;
                 } else if this.state.inspected.is_some() {
@@ -3972,10 +5172,10 @@ impl Render for CompanionView {
 
         if tier == WidthTier::WideSplit {
             // Wide Two-Column Workspace (`>= 680px`):
-            // Left (`330px`): Attention + Groups & Roster + Pinned Composer
-            // Right (flex): Top Live 2D Switchboard Canvas + Bottom Live Stream & Detail Inspector
+            // Left (`336px`): Attention + Groups & Roster + Pinned Composer
+            // Right (flex): Top Live 120fps Switchboard Canvas + Bottom Live Stream & Detail Inspector
             let left_col = div()
-                .w(px(330.0))
+                .w(px(336.0))
                 .h_full()
                 .min_h_0()
                 .border_r_1()
@@ -3983,7 +5183,7 @@ impl Render for CompanionView {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .child(self.render_attention_strip(168.0, p, cx))
+                .child(self.render_attention_strip(134.0, p, cx))
                 .child(self.render_roster_pane(p, cx))
                 .child(self.render_composer(p, cx));
 
@@ -3994,7 +5194,7 @@ impl Render for CompanionView {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .child(self.render_canvas_section(220.0, p, cx))
+                .child(self.render_canvas_section(196.0, p, cx))
                 .child(self.render_stream_and_inspector(p, cx));
 
             root = root.child(
@@ -4012,6 +5212,11 @@ impl Render for CompanionView {
             // Single-column modes (`300–319px`, `320–440px`, `441–679px`):
             // Body strictly shrinks/scrolls (`flex_1().min_h_0().overflow_hidden()`) while the
             // Composer stays pinned on-screen as a `flex_shrink_0` footer (`M5`)!
+            let attention_max_h = if tier == WidthTier::CompactNarrow {
+                152.0
+            } else {
+                108.0
+            };
             let mut body = div()
                 .flex_1()
                 .min_h_0()
@@ -4019,20 +5224,26 @@ impl Render for CompanionView {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .child(self.render_attention_strip(118.0, p, cx));
+                .child(self.render_attention_strip(attention_max_h, p, cx));
 
             if tier != WidthTier::CompactNarrow {
                 let canvas_h = if tier == WidthTier::MediumSingle {
-                    160.0
+                    148.0
                 } else {
-                    104.0
+                    102.0
                 };
                 body = body.child(self.render_canvas_section(canvas_h, p, cx));
             }
 
+            // Normalize `ActiveTab::Graph` whenever leaving `CompactNarrow` so two graphs never
+            // render simultaneously (`M11`).
+            self.state
+                .normalize_active_tab(tier == WidthTier::CompactNarrow);
+
             // Tab switcher (`Roster | Stream`, plus `Graph` tab at `300–319px`).
             let mut roster_tab = Button::new("tab-roster")
                 .accessibility_id("tab-roster")
+                .small()
                 .compact()
                 .label("Roster")
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -4046,6 +5257,7 @@ impl Render for CompanionView {
             };
             let mut stream_tab = Button::new("tab-stream")
                 .accessibility_id("tab-stream")
+                .small()
                 .compact()
                 .label("Stream")
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -4060,9 +5272,9 @@ impl Render for CompanionView {
 
             let mut tabs = div()
                 .flex_shrink_0()
-                .px_2()
-                .pt_1p5()
-                .pb_1()
+                .px_1p5()
+                .pt_1()
+                .pb_0p5()
                 .flex()
                 .items_center()
                 .gap_1()
@@ -4072,6 +5284,7 @@ impl Render for CompanionView {
             if tier == WidthTier::CompactNarrow {
                 let mut graph_tab = Button::new("tab-graph")
                     .accessibility_id("tab-graph")
+                    .small()
                     .compact()
                     .label("Graph")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -4095,18 +5308,23 @@ impl Render for CompanionView {
                     body = body.child(self.render_stream_and_inspector(p, cx));
                 }
                 ActiveTab::Graph => {
-                    body = body.child(self.render_canvas_section(200.0, p, cx));
+                    body = body.child(self.render_canvas_section(196.0, p, cx));
                 }
             }
 
             root = root.child(body).child(self.render_composer(p, cx));
         }
 
-        if let Some(modal) = self.render_confirmation_modal(p, cx) {
-            root = root.child(modal);
+        // Render Confirmation Modal LAST (highest z-order) so Preferences or Command Palette can
+        // NEVER visually obscure an active security confirmation (`M8`).
+        if let Some(settings) = self.render_settings_modal(win_h, p, cx) {
+            root = root.child(settings);
         }
         if let Some(palette) = self.render_palette_overlay(p, cx) {
             root = root.child(palette);
+        }
+        if let Some(modal) = self.render_confirmation_modal(win_h, p, cx) {
+            root = root.child(modal);
         }
 
         // Keep wall clock helper used.

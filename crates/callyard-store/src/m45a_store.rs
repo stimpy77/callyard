@@ -883,11 +883,17 @@ impl Store {
 
     /// Replaces the direct members of `group_id` (enforcing single-group membership via
     /// `PRIMARY KEY (conversation_id, membership_epoch)` by moving any assigned member cleanly).
+    /// When `expected_members` or `expected_source_group_revisions` are supplied, validates each
+    /// moved member's live epoch, current owning group, and affected source group revisions
+    /// transactionally before mutating (`M3`).
+    #[allow(clippy::too_many_lines)]
     pub fn set_group_members_tx(
         tx: &Transaction<'_>,
         group_id: &str,
         conversation_ids: &[String],
         expected_revision: i64,
+        expected_members: &[callyard_protocol::ExpectedMemberMove],
+        expected_source_group_revisions: &[(String, i64)],
         now: i64,
     ) -> Result<GroupSummary, StoreError> {
         let (name, cur_rev): (String, i64) = tx
@@ -904,8 +910,44 @@ impl Store {
             )));
         }
 
-        // Resolve each requested conversation to its live `(conversation_id, epoch)`.
+        let expected_member_map: std::collections::HashMap<
+            &str,
+            &callyard_protocol::ExpectedMemberMove,
+        > = expected_members
+            .iter()
+            .map(|em| (em.conversation_id.as_str(), em))
+            .collect();
+        let expected_src_rev_map: std::collections::HashMap<&str, i64> =
+            expected_source_group_revisions
+                .iter()
+                .map(|(g, r)| (g.as_str(), *r))
+                .collect();
+
+        // Validate any explicitly supplied source-group revisions up front.
+        for (src_gid, exp_rev) in expected_source_group_revisions {
+            let src_row: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT name, revision FROM groups WHERE group_id = ?1",
+                    [src_gid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((src_name, actual_rev)) = src_row else {
+                return Err(StoreError::InvalidState(format!(
+                    "stale source group `{src_gid}`: group no longer exists"
+                )));
+            };
+            if actual_rev != *exp_rev {
+                return Err(StoreError::InvalidState(format!(
+                    "stale source group revision for `{src_name}`: expected {exp_rev}, current {actual_rev}"
+                )));
+            }
+        }
+
+        // Resolve each requested conversation to its live `(conversation_id, epoch)` and verify
+        // expected epoch + source ownership BEFORE performing any DELETE/INSERT (`M3`).
         let mut resolved: Vec<(String, i64)> = Vec::new();
+        let mut affected_groups: BTreeSet<String> = BTreeSet::new();
         let mut seen = BTreeSet::new();
         for cid in conversation_ids {
             if !seen.insert(cid.clone()) {
@@ -925,25 +967,52 @@ impl Store {
                     "conversation `{cid}` has no active or offline membership"
                 )));
             };
-            resolved.push((cid.clone(), ep));
-        }
-
-        // Track any previously-owning groups whose revision should bump when a member moves.
-        let mut affected_groups: BTreeSet<String> = BTreeSet::new();
-        tx.execute("DELETE FROM group_members WHERE group_id = ?1", [group_id])?;
-        for (idx, (cid, ep)) in resolved.iter().enumerate() {
-            if let Some(prev_gid) = tx
+            let cur_owner: Option<String> = tx
                 .query_row(
                     "SELECT group_id FROM group_members
                      WHERE conversation_id = ?1 AND membership_epoch = ?2",
                     params![cid, ep],
-                    |r| r.get::<_, String>(0),
+                    |r| r.get(0),
                 )
-                .optional()?
+                .optional()?;
+            if let Some(exp) = expected_member_map.get(cid.as_str()) {
+                if ep != exp.expected_epoch {
+                    return Err(StoreError::InvalidState(format!(
+                        "stale membership epoch for `{cid}`: expected {}, current {ep}",
+                        exp.expected_epoch
+                    )));
+                }
+                if cur_owner != exp.expected_source_group_id {
+                    return Err(StoreError::InvalidState(format!(
+                        "stale group ownership for `{cid}`: expected {:?}, current {:?}",
+                        exp.expected_source_group_id, cur_owner
+                    )));
+                }
+            }
+            if let Some(prev_gid) = cur_owner
                 && prev_gid != group_id
             {
+                // Cross-group moves MUST always supply BOTH per-member source/epoch expectations
+                // AND source-group revision expectations so concurrent editors cannot silently
+                // steal a member from another group (`M4`).
+                if !expected_member_map.contains_key(cid.as_str()) {
+                    return Err(StoreError::InvalidState(format!(
+                        "cross-group move of `{cid}` from `{prev_gid}` requires expected_members ownership & epoch guard"
+                    )));
+                }
+                if !expected_src_rev_map.contains_key(prev_gid.as_str()) {
+                    return Err(StoreError::InvalidState(format!(
+                        "missing expected source group revision for prior owner `{prev_gid}` of `{cid}`"
+                    )));
+                }
                 affected_groups.insert(prev_gid);
             }
+            resolved.push((cid.clone(), ep));
+        }
+
+        // Apply membership replacement cleanly after all concurrency checks pass.
+        tx.execute("DELETE FROM group_members WHERE group_id = ?1", [group_id])?;
+        for (idx, (cid, ep)) in resolved.iter().enumerate() {
             tx.execute(
                 "INSERT OR REPLACE INTO group_members
                     (group_id, conversation_id, membership_epoch, display_order)
@@ -1023,7 +1092,7 @@ impl Store {
             affected_groups.insert(gid.clone());
         }
 
-        let mut member_targets: Vec<(&str, i64)> = Vec::with_capacity(member_orders.len());
+        let mut member_targets: Vec<(&str, i64, bool)> = Vec::with_capacity(member_orders.len());
         for (cid, order) in member_orders {
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM memberships WHERE conversation_id = ?1 AND status IN ('active', 'offline'))",
@@ -1047,7 +1116,7 @@ impl Store {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            if let Some((gid, gname, actual_rev)) = owner_group {
+            let is_grouped = if let Some((gid, gname, actual_rev)) = owner_group {
                 let Some(&expected_rev) = rev_map.get(gid.as_str()) else {
                     return Err(StoreError::InvalidState(format!(
                         "missing expected_revision for group `{gname}` (`{gid}`) owning member `{cid}`"
@@ -1059,12 +1128,16 @@ impl Store {
                     )));
                 }
                 affected_groups.insert(gid);
-            }
-            member_targets.push((cid.as_str(), *order));
+                true
+            } else {
+                false
+            };
+            member_targets.push((cid.as_str(), *order, is_grouped));
         }
 
-        // Phase 2: Apply all display_order mutations cleanly, then bump each distinct affected
-        // group's revision exactly ONCE!
+        // Phase 2: Apply all display_order mutations cleanly, keeping grouped order strictly in
+        // `group_members.display_order` without clobbering ungrouped `memberships.display_order`
+        // (`M4`), then bump each distinct affected group's revision exactly ONCE!
         let mut ug = 0usize;
         for (gid, order) in group_orders {
             ug += tx.execute(
@@ -1073,21 +1146,24 @@ impl Store {
             )?;
         }
         let mut um = 0usize;
-        for (cid, order) in member_targets {
-            tx.execute(
-                "UPDATE memberships SET display_order = ?1
-                 WHERE conversation_id = ?2 AND status IN ('active', 'offline')",
-                params![order, cid],
-            )?;
-            let _ = tx.execute(
-                "UPDATE group_members SET display_order = ?1
-                 WHERE conversation_id = ?2
-                   AND membership_epoch IN (
-                       SELECT epoch FROM memberships
-                       WHERE conversation_id = ?2 AND status IN ('active', 'offline')
-                   )",
-                params![order, cid],
-            )?;
+        for (cid, order, is_grouped) in member_targets {
+            if is_grouped {
+                tx.execute(
+                    "UPDATE group_members SET display_order = ?1
+                     WHERE conversation_id = ?2
+                       AND membership_epoch IN (
+                           SELECT epoch FROM memberships
+                           WHERE conversation_id = ?2 AND status IN ('active', 'offline')
+                       )",
+                    params![order, cid],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE memberships SET display_order = ?1
+                     WHERE conversation_id = ?2 AND status IN ('active', 'offline')",
+                    params![order, cid],
+                )?;
+            }
             um += 1;
         }
         for gid in &affected_groups {
@@ -1215,15 +1291,14 @@ impl Store {
         Ok(())
     }
 
-    /// Marks a durable `operator_mailbox` reply as read and optionally dismissed (`I9`).
-    pub fn mark_operator_reply_read(
-        &self,
+    /// Marks a durable `operator_mailbox` reply as read and optionally dismissed (`I9`, `H4`, `M1`)
+    /// inside an existing SQLite transaction so callers can execute it inside `execute_idempotent`.
+    pub fn mark_operator_reply_read_tx(
+        tx: &Transaction<'_>,
         msg_id_or_short: &str,
         dismiss: bool,
         now: i64,
     ) -> Result<(String, Option<i64>, Option<i64>), StoreError> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let resolved_msg_id: Option<String> = tx
             .query_row(
                 "SELECT om.msg_id
@@ -1260,8 +1335,31 @@ impl Store {
             [&msg_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        tx.commit()?;
+        Self::append_event_log_tx(
+            tx,
+            "operator_reply_updated",
+            &serde_json::json!({
+                "msg_id": msg_id,
+                "read_at": read_at,
+                "dismissed_at": dismissed_at,
+            }),
+            now,
+        )?;
         Ok((msg_id, read_at, dismissed_at))
+    }
+
+    /// Marks a durable `operator_mailbox` reply as read and optionally dismissed (`I9`).
+    pub fn mark_operator_reply_read(
+        &self,
+        msg_id_or_short: &str,
+        dismiss: bool,
+        now: i64,
+    ) -> Result<(String, Option<i64>, Option<i64>), StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let out = Self::mark_operator_reply_read_tx(&tx, msg_id_or_short, dismiss, now)?;
+        tx.commit()?;
+        Ok(out)
     }
 
     /// Reads active (undismissed) `operator_mailbox` entries for `WatchSnapshot` (`B5`, `I8`, `L4`),
@@ -1330,10 +1428,13 @@ impl Store {
         Ok((out, unread_count, truncated))
     }
 
-    /// Durably dismisses an alert from the `Attention` queue (`I9`).
-    pub fn dismiss_alert(&self, alert_id: &str, now: i64) -> Result<bool, StoreError> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    /// Durably dismisses an alert from the `Attention` queue inside an existing SQLite transaction
+    /// (`I9`, `H4`).
+    pub fn dismiss_alert_tx(
+        tx: &Transaction<'_>,
+        alert_id: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
         let updated = tx.execute(
             "UPDATE alerts SET dismissed_at = COALESCE(dismissed_at, ?1), updated_at = ?1
              WHERE alert_id = ?2",
@@ -1341,14 +1442,22 @@ impl Store {
         )?;
         if updated > 0 {
             Self::append_event_log_tx(
-                &tx,
+                tx,
                 "alert_dismissed",
                 &serde_json::json!({ "alert_id": alert_id }),
                 now,
             )?;
         }
-        tx.commit()?;
         Ok(updated > 0)
+    }
+
+    /// Durably dismisses an alert from the `Attention` queue (`I9`).
+    pub fn dismiss_alert(&self, alert_id: &str, now: i64) -> Result<bool, StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let dismissed = Self::dismiss_alert_tx(&tx, alert_id, now)?;
+        tx.commit()?;
+        Ok(dismissed)
     }
 
     // -----------------------------------------------------------------------
@@ -1504,11 +1613,12 @@ impl Store {
         ))
     }
 
-    /// Converged confirmation approval/denial path checking `(confirmation_id, binding_sha256)`
-    /// atomically in SQLite and enforcing surface separation (`ADR-0012` §5, `B3`/`B4`).
+    /// Transaction-level converged confirmation approval/denial checking
+    /// `(confirmation_id, binding_sha256)` atomically in SQLite and enforcing surface separation
+    /// (`ADR-0012` §5, `B3`/`B4`, `H4`).
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub fn decide_confirmation_v5(
-        &self,
+    pub fn decide_confirmation_v5_tx(
+        tx: &Transaction<'_>,
         confirmation_id: &str,
         expected_binding_sha256: Option<&str>,
         decision: ConfirmationDecisionKind,
@@ -1517,9 +1627,6 @@ impl Store {
         allow_same_surface_terminal_fallback: bool,
         now: i64,
     ) -> Result<(String, String, String), StoreError> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
         let row: Option<(String, String, String, String, Option<String>, i64)> = tx
             .query_row(
                 "SELECT action_kind, binding_sha256, status, initiator_surface, display_json, expires_at
@@ -1548,7 +1655,6 @@ impl Store {
                     "UPDATE pending_confirmations SET status = 'expired' WHERE confirmation_id = ?1",
                     [confirmation_id],
                 )?;
-                tx.commit()?;
             }
             return Err(StoreError::ConfirmationInvalid {
                 confirmation_id: confirmation_id.to_string(),
@@ -1622,7 +1728,7 @@ impl Store {
             }
         } else if approver_surface == initiator_surface && !allow_same_surface_terminal_fallback {
             return Err(StoreError::Forbidden(format!(
-                "surface `{approver_surface}` cannot approve its own confirmation request"
+                "surface `{approver_surface}` cannot approve its own confirmation request while Companion or an active macOS notification banner is waiting; approve or deny in that surface or wait for the banner to expire"
             )));
         }
 
@@ -1675,7 +1781,7 @@ impl Store {
         };
 
         Self::append_event_log_tx(
-            &tx,
+            tx,
             "confirmation_resolved",
             &serde_json::json!({
                 "confirmation_id": confirmation_id,
@@ -1685,7 +1791,6 @@ impl Store {
             }),
             now,
         )?;
-        tx.commit()?;
         Ok((
             action_kind,
             new_status.to_string(),
@@ -1693,15 +1798,43 @@ impl Store {
         ))
     }
 
-    /// Revokes either a `pending` OR an unconsumed `confirmed` grant (`ADR-0012` §5, `B4`).
-    pub fn revoke_confirmation_v5(
+    /// Converged confirmation approval/denial path checking `(confirmation_id, binding_sha256)`
+    /// atomically in SQLite and enforcing surface separation (`ADR-0012` §5, `B3`/`B4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_confirmation_v5(
         &self,
+        confirmation_id: &str,
+        expected_binding_sha256: Option<&str>,
+        decision: ConfirmationDecisionKind,
+        approver_surface: &str,
+        approver_pid: u32,
+        allow_same_surface_terminal_fallback: bool,
+        now: i64,
+    ) -> Result<(String, String, String), StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let out = Self::decide_confirmation_v5_tx(
+            &tx,
+            confirmation_id,
+            expected_binding_sha256,
+            decision,
+            approver_surface,
+            approver_pid,
+            allow_same_surface_terminal_fallback,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Transaction-level revocation of either a `pending` OR an unconsumed `confirmed` grant
+    /// (`ADR-0012` §5, `B4`, `H4`).
+    pub fn revoke_confirmation_v5_tx(
+        tx: &Transaction<'_>,
         confirmation_id: &str,
         actor_surface: &str,
         now: i64,
     ) -> Result<(String, String), StoreError> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row: Option<(String, String)> = tx
             .query_row(
                 "SELECT action_kind, status FROM pending_confirmations WHERE confirmation_id = ?1",
@@ -1729,7 +1862,7 @@ impl Store {
             params![now, actor_surface, confirmation_id],
         )?;
         Self::append_event_log_tx(
-            &tx,
+            tx,
             "confirmation_resolved",
             &serde_json::json!({
                 "confirmation_id": confirmation_id,
@@ -1739,8 +1872,21 @@ impl Store {
             }),
             now,
         )?;
-        tx.commit()?;
         Ok((action_kind, "revoked".to_string()))
+    }
+
+    /// Revokes either a `pending` OR an unconsumed `confirmed` grant (`ADR-0012` §5, `B4`).
+    pub fn revoke_confirmation_v5(
+        &self,
+        confirmation_id: &str,
+        actor_surface: &str,
+        now: i64,
+    ) -> Result<(String, String), StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let out = Self::revoke_confirmation_v5_tx(&tx, confirmation_id, actor_surface, now)?;
+        tx.commit()?;
+        Ok(out)
     }
 
     /// Fetches full untruncated structured detail for an OOB confirmation (`B4`, `I8`).
@@ -1996,13 +2142,15 @@ impl Store {
         Ok((was_present.is_some(), next_gen))
     }
 
-    /// Looks up a member's latest host attachment together with `attachment_gen` and whether that
-    /// attachment is currently `active` so `FocusMember` can enforce strict active-only +
-    /// expected `(conversation_id, membership_epoch, attachment_gen)` validation (`ADR-0012` §10, `B9`).
+    /// Looks up a member's latest host attachment together with `active_attachment_gen` (`Some(gen)`
+    /// ONLY when currently active, `None` when offline/detached) and `is_active` so `FocusMember`
+    /// never confuses an offline member's `expected_attachment_gen: Some(0)` with a historical
+    /// attachment generation (`ADR-0012` §10, `B9`, `M9`).
     pub fn get_member_host_attachment_with_gen(
         &self,
         member_name: &str,
-    ) -> Result<Option<(crate::brb_store::HostAttachmentRecord, i64, bool)>, StoreError> {
+    ) -> Result<Option<(crate::brb_store::HostAttachmentRecord, Option<i64>, bool)>, StoreError>
+    {
         let clean = member_name.trim().trim_start_matches('@');
         let conn = self.lock_conn()?;
         conn.query_row(
@@ -2023,6 +2171,7 @@ impl Store {
                 let ow_str: String = r.get(12)?;
                 let att_gen: i64 = r.get(15)?;
                 let active_i: i64 = r.get(16)?;
+                let is_active = active_i != 0;
                 Ok((
                     crate::brb_store::HostAttachmentRecord {
                         attachment_id: r.get(0)?,
@@ -2041,8 +2190,8 @@ impl Store {
                         cwd: r.get(13)?,
                         resume_cmd: r.get(14)?,
                     },
-                    att_gen,
-                    active_i != 0,
+                    is_active.then_some(att_gen),
+                    is_active,
                 ))
             },
         )
@@ -2147,7 +2296,7 @@ mod tests {
 
         let store =
             Store::open_with_config(&db_path, &StoreConfig::default()).expect("upgrade v4->v5");
-        assert_eq!(store.durability().schema_version, 5);
+        assert_eq!(store.durability().schema_version, 6);
 
         // Verify PRAGMA foreign_key_check returns ZERO rows.
         {
@@ -2289,6 +2438,8 @@ mod tests {
                 &backend.group_id,
                 &[a.conversation_id.clone(), b.conversation_id.clone()],
                 backend.revision,
+                &[],
+                &[],
                 t0,
             )?;
             Store::set_group_members_tx(
@@ -2296,6 +2447,8 @@ mod tests {
                 &frontend.group_id,
                 std::slice::from_ref(&c.conversation_id),
                 frontend.revision,
+                &[],
+                &[],
                 t0,
             )?;
             Ok((eng, backend, frontend))
@@ -2420,6 +2573,7 @@ mod tests {
                 &op_msg.short_id,
                 "alpha is green",
                 &[],
+                None,
                 RateLimitPolicy::default(),
                 t0 + 5,
             )
@@ -2687,5 +2841,423 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn v4_to_v5_migrates_legacy_operator_idempotency_ops_and_retention_preserves_unread_mailbox() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("v4-h1-h3-m4.db");
+        let t0 = 1_790_200_000i64;
+
+        // 1. Seed a populated V4 DB containing a legacy `"operator"` `idempotency_ops` row (`H1`).
+        {
+            let mut conn = rusqlite::Connection::open(&db_path).expect("open raw v4");
+            crate::migrations::init_v4_schema_for_test(&mut conn).expect("init v4");
+            conn.execute(
+                "INSERT INTO idempotency_ops
+                    (caller_principal, op_id, request_digest, result_json, created_at, expires_at)
+                 VALUES ('operator', 'legacy-op-1', 'digest-abc', '{\"ok\":\"cached\"}', ?1, ?2)",
+                params![t0, t0 + 86_400],
+            )
+            .expect("seed legacy operator op");
+        }
+
+        // 2. Open with V5 migration -> verify legacy row migrated cleanly to `"operator:terminal"`.
+        let store = Store::open(&db_path).expect("upgrade to v5");
+        let looked = store
+            .lookup_idempotency_op::<serde_json::Value>("operator:terminal", "legacy-op-1", t0 + 10)
+            .expect("lookup migrated op")
+            .expect("migrated op must exist");
+        assert_eq!(looked.0, "digest-abc");
+        assert_eq!(looked.1, serde_json::json!({"ok": "cached"}));
+
+        // Identical digest replay returns cached value; conflicting digest returns IdempotencyConflict!
+        let replay = store
+            .execute_idempotent(
+                "operator:terminal",
+                Some("legacy-op-1"),
+                "digest-abc",
+                t0 + 11,
+                3600,
+                |_| -> Result<serde_json::Value, StoreError> {
+                    panic!("must replay cached result, not re-execute")
+                },
+            )
+            .expect("identical replay");
+        assert!(!replay.is_executed());
+        assert_eq!(replay.into_inner(), serde_json::json!({"ok": "cached"}));
+
+        let conflict = store.execute_idempotent(
+            "operator:terminal",
+            Some("legacy-op-1"),
+            "different-digest",
+            t0 + 12,
+            3600,
+            |_| Ok(serde_json::json!({"ok": "nope"})),
+        );
+        assert!(matches!(
+            conflict,
+            Err(StoreError::IdempotencyConflict { .. })
+        ));
+
+        // 3. `H3`: Retention sweep MUST preserve message body & short_id of unread operator mailbox
+        //    entries past the 30-day retention window, then purge cleanly once read!
+        let a = store
+            .register_session(
+                &RegisterSessionParams {
+                    harness: "claude".to_string(),
+                    profile_ns: "default".to_string(),
+                    native_session_id: "sid-zulu".to_string(),
+                    root_pid: 2001,
+                    harness_version: "2.1".to_string(),
+                    sandbox_mode: "sandboxed".to_string(),
+                    permission_mode: "default".to_string(),
+                    cwd: "/tmp/z".to_string(),
+                    git_branch: None,
+                    model: None,
+                    endpoint_meta: serde_json::json!({}),
+                    start_source: None,
+                    derived_from_session_id: None,
+                    now: t0,
+                },
+                false,
+            )
+            .expect("reg zulu");
+        let b = store
+            .register_session(
+                &RegisterSessionParams {
+                    harness: "codex".to_string(),
+                    profile_ns: "default".to_string(),
+                    native_session_id: "sid-alpha".to_string(),
+                    root_pid: 2002,
+                    harness_version: "0.179".to_string(),
+                    sandbox_mode: "sandboxed".to_string(),
+                    permission_mode: "default".to_string(),
+                    cwd: "/tmp/a".to_string(),
+                    git_branch: None,
+                    model: None,
+                    endpoint_meta: serde_json::json!({}),
+                    start_source: None,
+                    derived_from_session_id: None,
+                    now: t0,
+                },
+                false,
+            )
+            .expect("reg alpha");
+        let mz = store
+            .join_conversation(&a.conversation_id, "zulu", "", false, t0)
+            .expect("join zulu");
+        let ma = store
+            .join_conversation(&b.conversation_id, "alpha", "", false, t0)
+            .expect("join alpha");
+        let (ep_z, ep_a) = (mz.epoch, ma.epoch);
+
+        // Operator sends request to zulu; zulu replies to operator mailbox.
+        let op_msg = run_tx(&store, |tx| {
+            Store::create_message_tx(
+                tx,
+                &CreateMessageParams {
+                    sender_conv_id: None,
+                    sender_epoch: None,
+                    sender_name: "callyard operator".to_string(),
+                    msg_type: MessageType::Request,
+                    reply_to_msg_id: None,
+                    causal_depth: 0,
+                    body: "status check".to_string(),
+                    recipients: vec![(a.conversation_id.clone(), ep_z, "zulu".to_string())],
+                    is_broadcast: false,
+                    brb_run_id: None,
+                    ttl_secs: None,
+                    now: t0,
+                },
+            )
+        })
+        .expect("op msg");
+        let mailbox_reply = run_tx(&store, |tx| {
+            Store::record_reply_tx(
+                tx,
+                &a.conversation_id,
+                ep_z,
+                "zulu",
+                &op_msg.short_id,
+                "critical unread reply body",
+                &[],
+                None,
+                RateLimitPolicy::default(),
+                t0 + 1,
+            )
+        })
+        .expect("zulu reply to operator");
+
+        // Sweep 40 days later while unread -> body & short_id MUST survive, and operator reply works!
+        let t_old = t0 + 40 * 86_400;
+        let _ = store.sweep_retention(t_old).expect("sweep while unread");
+        let shown_unread = store
+            .load_message_by_short_id(&mailbox_reply.short_id)
+            .expect("unread mailbox reply still loadable");
+        assert_eq!(
+            shown_unread.body.as_deref(),
+            Some("critical unread reply body"),
+            "H3: unread operator mailbox body must survive retention sweep"
+        );
+        // Operator can still preview a reply to that surviving unread mailbox entry!
+        let prev = run_tx(&store, |tx| {
+            Store::preview_operator_reply_tx(tx, &mailbox_reply.short_id, &[])
+        })
+        .expect("H3: unread reply short_id must not be tombstoned");
+        assert_eq!(prev.recipients, vec!["zulu".to_string()]);
+
+        // Mark it read -> next sweep purges body cleanly!
+        store
+            .mark_operator_reply_read(&mailbox_reply.msg_id, false, t_old + 1)
+            .expect("mark read");
+        let _ = store.sweep_retention(t_old + 2).expect("sweep after read");
+        let shown_read = store
+            .load_message_by_short_id(&mailbox_reply.short_id)
+            .expect("metadata remains");
+        assert!(
+            shown_read.body.is_none(),
+            "read operator mailbox body should purge once past retention window"
+        );
+
+        // 4. `M4`: Single source of truth for group member order vs ungrouped order.
+        let _ = ep_a;
+        let grp = run_tx(&store, |tx| {
+            // Set distinct ungrouped order: alpha=1, zulu=9.
+            Store::reorder_groups_and_members_tx(
+                tx,
+                &[],
+                &[
+                    (b.conversation_id.clone(), 1),
+                    (a.conversation_id.clone(), 9),
+                ],
+                &[],
+                t_old + 10,
+            )?;
+            let g = Store::create_group_tx(tx, "team", None, "", t_old + 10)?;
+            // Assign zulu FIRST (group_members.display_order=0), alpha SECOND (=1).
+            Store::set_group_members_tx(
+                tx,
+                &g.group_id,
+                &[a.conversation_id.clone(), b.conversation_id.clone()],
+                g.revision,
+                &[],
+                &[],
+                t_old + 11,
+            )
+        })
+        .expect("assign zulu then alpha");
+        assert_eq!(
+            grp.member_conv_ids,
+            vec![a.conversation_id.clone(), b.conversation_id.clone()]
+        );
+        // `list_members` must reflect `group_members.display_order` (zulu=0 before alpha=1)!
+        let members_grouped = store.list_members().expect("list grouped");
+        let names_grouped: Vec<&str> = members_grouped.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            names_grouped,
+            vec!["zulu", "alpha"],
+            "M4: grouped roster order must match group_members.display_order"
+        );
+        // Reorder inside group (alpha=0, zulu=1) and remove from group -> original ungrouped
+        // `memberships.display_order` (alpha=1, zulu=9) remains preserved!
+        run_tx(&store, |tx| {
+            Store::reorder_groups_and_members_tx(
+                tx,
+                &[],
+                &[
+                    (b.conversation_id.clone(), 0),
+                    (a.conversation_id.clone(), 1),
+                ],
+                &[(grp.group_id.clone(), grp.revision)],
+                t_old + 12,
+            )?;
+            Store::set_group_members_tx(
+                tx,
+                &grp.group_id,
+                &[],
+                grp.revision + 1,
+                &[],
+                &[],
+                t_old + 13,
+            )?;
+            Ok(())
+        })
+        .expect("reorder and ungroup");
+        let members_ungrouped = store.list_members().expect("list ungrouped");
+        let z_ord = members_ungrouped
+            .iter()
+            .find(|m| m.name == "zulu")
+            .expect("zulu")
+            .display_order;
+        let a_ord = members_ungrouped
+            .iter()
+            .find(|m| m.name == "alpha")
+            .expect("alpha")
+            .display_order;
+        assert_eq!(
+            (a_ord, z_ord),
+            (1, 9),
+            "M4: grouped reorder must not overwrite ungrouped memberships.display_order"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn tagged_v5_to_v6_upgrade_adds_location_rev_migrates_operator_ops_and_enforces_cross_group_guards()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("tagged-v5.db");
+        let t0 = 1_700_060_000_i64;
+
+        // 1. Construct an EXACT tagged `edf12de` V5 database (schema_version=5, NO `location_rev`
+        //    column on `attachments`, and legacy `'operator'` `idempotency_ops` row).
+        {
+            let mut raw = rusqlite::Connection::open(&db_path).expect("raw open");
+            crate::migrations::init_tagged_v5_schema_for_test(&mut raw).expect("init tagged v5");
+            let has_loc_rev: bool = {
+                let mut stmt = raw
+                    .prepare("PRAGMA table_info(attachments)")
+                    .expect("pragma");
+                stmt.query_map([], |r| r.get::<_, String>(1))
+                    .expect("map")
+                    .any(|c| c.as_deref() == Ok("location_rev"))
+            };
+            assert!(
+                !has_loc_rev,
+                "tagged V5 fixture must lack attachments.location_rev before V6 upgrade"
+            );
+            raw.execute(
+                "INSERT INTO idempotency_ops
+                    (caller_principal, op_id, request_digest, result_json, created_at, expires_at)
+                 VALUES ('operator', 'op-tagged-v5', 'dig-v5', '\"ok\"', ?1, ?2)",
+                rusqlite::params![t0, t0 + 3600],
+            )
+            .expect("insert legacy operator op");
+        }
+
+        // 2. Open with `Store::open` -> MUST forward-migrate V5 -> V6 cleanly (`Astra H1 / Opus H-1`)!
+        let store = Store::open(&db_path).expect("upgrade tagged v5 -> v6");
+        assert_eq!(store.durability().schema_version, 6);
+        let replay = store
+            .lookup_idempotency_op::<String>("operator:terminal", "op-tagged-v5", t0 + 10)
+            .expect("lookup migrated op");
+        assert_eq!(
+            replay,
+            Some(("dig-v5".to_string(), "ok".to_string())),
+            "V6 migration must migrate legacy 'operator' idempotency rows on tagged V5 DBs"
+        );
+
+        // 3. Registration succeeds on upgraded DB AND metadata-only plugin registration does NOT
+        //    bump `location_rev` (`Astra M7 / Opus M-1`)!
+        let hook_reg = store
+            .register_session(
+                &RegisterSessionParams {
+                    harness: "claude".to_string(),
+                    profile_ns: "default".to_string(),
+                    native_session_id: "sid-v6-plug".to_string(),
+                    root_pid: 44110,
+                    harness_version: "2.1.352".to_string(),
+                    sandbox_mode: "sandboxed".to_string(),
+                    permission_mode: "default".to_string(),
+                    cwd: "/tmp/ws".to_string(),
+                    git_branch: None,
+                    model: None,
+                    endpoint_meta: serde_json::json!({
+                        "host_kind": "rex",
+                        "host_instance": "rex-1",
+                        "host_surface": "pane-1"
+                    }),
+                    start_source: None,
+                    derived_from_session_id: None,
+                    now: t0 + 20,
+                },
+                true,
+            )
+            .expect("hook register on upgraded v6 db");
+        let plugin_reg = store
+            .register_plugin_session(
+                &RegisterSessionParams {
+                    harness: "claude".to_string(),
+                    profile_ns: "default".to_string(),
+                    native_session_id: "sid-v6-plug".to_string(),
+                    root_pid: 44110,
+                    harness_version: "2.1.352".to_string(),
+                    sandbox_mode: "default".to_string(),
+                    permission_mode: "default".to_string(),
+                    cwd: "/tmp/ws".to_string(),
+                    git_branch: None,
+                    model: None,
+                    endpoint_meta: serde_json::json!({"plugin": true}),
+                    start_source: None,
+                    derived_from_session_id: None,
+                    now: t0 + 21,
+                },
+                true,
+            )
+            .expect("plugin metadata register");
+        assert_eq!(
+            plugin_reg.location_rev, hook_reg.location_rev,
+            "metadata-only plugin registration must NOT bump location_rev"
+        );
+
+        // 4. Cross-group move WITHOUT explicit `expected_members` + `expected_source_group_revisions`
+        //    MUST be rejected (`Astra M4`)!
+        let ep_a = store
+            .join_conversation(&hook_reg.conversation_id, "alpha", "a", false, t0 + 22)
+            .expect("join alpha")
+            .epoch;
+        let (g1, g2) = run_tx(&store, |tx| {
+            let g1 = Store::create_group_tx(tx, "team-a", None, "", t0 + 23)?;
+            let g2 = Store::create_group_tx(tx, "team-b", None, "", t0 + 23)?;
+            // Initial assignment from ungrouped -> team-a succeeds with empty cross-group guards.
+            let g1 = Store::set_group_members_tx(
+                tx,
+                &g1.group_id,
+                std::slice::from_ref(&hook_reg.conversation_id),
+                g1.revision,
+                &[],
+                &[],
+                t0 + 24,
+            )?;
+            Ok((g1, g2))
+        })
+        .expect("setup groups");
+
+        let unguarded_cross_move = run_tx(&store, |tx| {
+            Store::set_group_members_tx(
+                tx,
+                &g2.group_id,
+                std::slice::from_ref(&hook_reg.conversation_id),
+                g2.revision,
+                &[],
+                &[],
+                t0 + 25,
+            )
+        });
+        assert!(
+            unguarded_cross_move.is_err(),
+            "Astra M4: cross-group move omitting expected_members/source_group_revisions MUST fail"
+        );
+
+        // With complete expected_members + source_group_revisions guards, the cross-group move succeeds!
+        run_tx(&store, |tx| {
+            Store::set_group_members_tx(
+                tx,
+                &g2.group_id,
+                std::slice::from_ref(&hook_reg.conversation_id),
+                g2.revision,
+                &[callyard_protocol::ExpectedMemberMove {
+                    conversation_id: hook_reg.conversation_id.clone(),
+                    expected_epoch: ep_a,
+                    expected_source_group_id: Some(g1.group_id.clone()),
+                }],
+                &[(g1.group_id.clone(), g1.revision)],
+                t0 + 26,
+            )?;
+            Ok(())
+        })
+        .expect("guarded cross-group move succeeds");
     }
 }

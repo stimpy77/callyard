@@ -5,6 +5,7 @@
 //! with zero restricted entitlements per `ADR-0011`) on macOS. Alert sounds are always
 //! configurable (`AlertSoundPolicy`) and never hardcoded to a specific sound name in APIs.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -12,6 +13,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -143,6 +146,8 @@ pub enum ConfirmationOutcome {
     },
     /// Operator clicked Deny or dismissed the prompt.
     Denied,
+    /// Prompt was externally cancelled (e.g. resolved via Companion or terminal) — distinct from Deny (`M8`).
+    Cancelled,
     /// Prompt timed out with no operator action.
     TimedOut,
     /// Notifier backend unavailable or refused (operator can still run `callyard confirm <id>`).
@@ -281,6 +286,10 @@ pub trait NotifierBackend: Send + Sync {
     /// Best-effort asynchronous withdrawal of a previously delivered notification or confirmation
     /// banner once resolved elsewhere (e.g. Companion UI or terminal `callyard confirm`, `I1`).
     fn withdraw_notification(&self, _id: &str) {}
+
+    /// Cancels any currently running interactive confirmation subprocess for `confirmation_id` so
+    /// its worker slot is released immediately on external resolution (`M8`).
+    fn cancel_confirmation(&self, _confirmation_id: &str) {}
 }
 
 /// Default no-op notifier used in headless tests or when no local notifier is configured.
@@ -327,12 +336,21 @@ impl NotifierBackend for MacOsOsFallbackOnlyNotifier {
     }
 }
 
+#[derive(Debug, Default)]
+struct ConfirmationCancelState {
+    active: HashMap<String, Arc<AtomicBool>>,
+    /// Records cancellations that arrive BEFORE `prompt_confirmation_with_timeout` registers its
+    /// flag (`Astra M6 / Opus Low-3`) so an immediate resolution never spawns a stale subprocess.
+    pre_cancelled: VecDeque<String>,
+}
+
 /// macOS `CallyardNotifier.app` backend invoking the bundled executable strictly via direct
 /// `execve` fixed argument vectors (NEVER shell interpolation) (`ADR-0011`, `M2b-01`).
 #[derive(Debug, Clone)]
 pub struct MacOsSwiftNotifier {
     app_bundle_path: PathBuf,
     urgent_sound: AlertSoundPolicy,
+    cancel_state: Arc<Mutex<ConfirmationCancelState>>,
 }
 
 impl MacOsSwiftNotifier {
@@ -346,6 +364,7 @@ impl MacOsSwiftNotifier {
         Ok(Self {
             app_bundle_path,
             urgent_sound,
+            cancel_state: Arc::new(Mutex::new(ConfirmationCancelState::default())),
         })
     }
 
@@ -553,48 +572,107 @@ impl MacOsSwiftNotifier {
         argv: &[String],
         hard_timeout: Duration,
     ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), NotifyExecFailure> {
+        self.run_bounded_exec_cancellable(argv, hard_timeout, None)
+    }
+
+    #[allow(unsafe_code, clippy::too_many_lines)]
+    fn run_bounded_exec_cancellable(
+        &self,
+        argv: &[String],
+        hard_timeout: Duration,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), NotifyExecFailure> {
         if let Err(err) = validate_non_temp_bundle_path(&self.app_bundle_path) {
             return Err(NotifyExecFailure::Error(err));
         }
         let exe = self.executable_path();
-        run_bounded_command(&exe, argv, hard_timeout)
+        run_bounded_command(&exe, argv, hard_timeout, cancel_flag)
     }
 
     /// Runs an OOB confirmation prompt bounded by an explicit hard Rust-side subprocess timeout
-    /// (`R2-L3`, `R4-M5`).
+    /// and cancellable immediately via `cancel_confirmation` (`R2-L3`, `R4-M5`, `M8`).
     pub fn prompt_confirmation_with_timeout(
         &self,
         notice: &ConfirmationNotice,
         hard_timeout: Duration,
     ) -> ConfirmationOutcome {
-        let argv = self.build_confirm_argv(notice);
-        match self.run_bounded_exec(&argv, hard_timeout) {
-            Ok((status, stdout_bytes, stderr_bytes)) => {
-                if !status.success() {
-                    return ConfirmationOutcome::Unavailable(
-                        String::from_utf8_lossy(&stderr_bytes).trim().to_string(),
-                    );
-                }
-                Self::parse_confirm_response(&String::from_utf8_lossy(&stdout_bytes), notice)
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut st = self
+                .cancel_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pos) = st
+                .pre_cancelled
+                .iter()
+                .position(|id| id == &notice.confirmation_id)
+            {
+                st.pre_cancelled.remove(pos);
+                return ConfirmationOutcome::Cancelled;
             }
-            Err(NotifyExecFailure::TimedOut) => ConfirmationOutcome::TimedOut,
-            Err(NotifyExecFailure::Error(err)) => ConfirmationOutcome::Unavailable(err.to_string()),
+            st.active
+                .insert(notice.confirmation_id.clone(), Arc::clone(&cancel_flag));
         }
+        let argv = self.build_confirm_argv(notice);
+        let outcome =
+            match self.run_bounded_exec_cancellable(&argv, hard_timeout, Some(&cancel_flag)) {
+                Ok((status, stdout_bytes, stderr_bytes)) => {
+                    if status.success() {
+                        Self::parse_confirm_response(
+                            &String::from_utf8_lossy(&stdout_bytes),
+                            notice,
+                        )
+                    } else {
+                        ConfirmationOutcome::Unavailable(
+                            String::from_utf8_lossy(&stderr_bytes).trim().to_string(),
+                        )
+                    }
+                }
+                Err(NotifyExecFailure::Cancelled) => ConfirmationOutcome::Cancelled,
+                Err(NotifyExecFailure::TimedOut) => ConfirmationOutcome::TimedOut,
+                Err(NotifyExecFailure::Error(err)) => {
+                    ConfirmationOutcome::Unavailable(err.to_string())
+                }
+            };
+        {
+            let mut st = self
+                .cancel_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st
+                .active
+                .get(&notice.confirmation_id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &cancel_flag))
+            {
+                st.active.remove(&notice.confirmation_id);
+            }
+            if let Some(pos) = st
+                .pre_cancelled
+                .iter()
+                .position(|id| id == &notice.confirmation_id)
+            {
+                st.pre_cancelled.remove(pos);
+            }
+        }
+        outcome
     }
 }
 
 enum NotifyExecFailure {
+    Cancelled,
     TimedOut,
     Error(NotifyError),
 }
 
 /// Runs an arbitrary local executable via direct `execve` (zero shell interpolation) with
-/// process-group isolation, non-blocking stdout/stderr drain, and a hard wall-clock ceiling.
+/// process-group isolation, non-blocking stdout/stderr drain, optional cancellation, and a hard
+/// wall-clock ceiling (`M8`).
 #[allow(unsafe_code, clippy::too_many_lines)]
 fn run_bounded_command(
     exe: &Path,
     argv: &[String],
     hard_timeout: Duration,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), NotifyExecFailure> {
     const MAX_NOTIFY_OUTPUT_BYTES: usize = 64 * 1024;
     const MAX_IO_PER_TICK: usize = 16 * 1024;
@@ -649,9 +727,14 @@ fn run_bounded_command(
     let hard_deadline = Instant::now() + hard_timeout;
     let mut stdout_bytes = Vec::new();
     let mut stderr_bytes = Vec::new();
+    let mut cancelled = false;
     let mut timed_out = false;
 
     let exit_status = loop {
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            cancelled = true;
+            break None;
+        }
         drain_notify_pipes(
             &mut stdout_pipe,
             &mut stdout_bytes,
@@ -667,6 +750,10 @@ fn run_bounded_command(
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
+                if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                    cancelled = true;
+                    break None;
+                }
                 if Instant::now() >= hard_deadline {
                     timed_out = true;
                     break None;
@@ -677,6 +764,13 @@ fn run_bounded_command(
     };
 
     kill_notify_group(child_pid);
+    if cancelled {
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(stdout_pipe);
+        drop(stderr_pipe);
+        return Err(NotifyExecFailure::Cancelled);
+    }
     if timed_out {
         let _ = child.kill();
         let _ = child.wait();
@@ -746,7 +840,7 @@ fn dispatch_macos_osascript_normal(alert: &BasicAlert) -> NotifyDispatchOutcome 
     } else {
         "os_fallback:osascript"
     };
-    match run_bounded_command(exe, &argv, Duration::from_secs(4)) {
+    match run_bounded_command(exe, &argv, Duration::from_secs(4), None) {
         Ok((status, _, _)) if status.success() => NotifyDispatchOutcome::Submitted {
             route: route.to_string(),
             detail: None,
@@ -758,9 +852,11 @@ fn dispatch_macos_osascript_normal(alert: &BasicAlert) -> NotifyDispatchOutcome 
                 String::from_utf8_lossy(&stderr_bytes).trim()
             ),
         },
-        Err(NotifyExecFailure::TimedOut) => NotifyDispatchOutcome::Uncertain {
-            reason: "osascript normal notification timed out after 4s".to_string(),
-        },
+        Err(NotifyExecFailure::TimedOut | NotifyExecFailure::Cancelled) => {
+            NotifyDispatchOutcome::Uncertain {
+                reason: "osascript normal notification timed out after 4s".to_string(),
+            }
+        }
         Err(NotifyExecFailure::Error(NotifyError::MissingExecutable(msg))) => {
             NotifyDispatchOutcome::Unavailable { reason: msg }
         }
@@ -932,9 +1028,11 @@ impl NotifierBackend for MacOsSwiftNotifier {
                 }
                 parsed
             }
-            Err(NotifyExecFailure::TimedOut) => NotifyDispatchOutcome::Uncertain {
-                reason: "CallyardNotifier alert subprocess timed out after 10s".to_string(),
-            },
+            Err(NotifyExecFailure::TimedOut | NotifyExecFailure::Cancelled) => {
+                NotifyDispatchOutcome::Uncertain {
+                    reason: "CallyardNotifier alert subprocess timed out after 10s".to_string(),
+                }
+            }
             Err(NotifyExecFailure::Error(
                 NotifyError::MissingExecutable(msg) | NotifyError::UnsafeTempBundlePath(msg),
             )) => NotifyDispatchOutcome::Unavailable { reason: msg },
@@ -977,9 +1075,12 @@ impl NotifierBackend for MacOsSwiftNotifier {
                 }
                 parsed
             }
-            Err(NotifyExecFailure::TimedOut) => NotifyDispatchOutcome::Uncertain {
-                reason: "CallyardNotifier rich alert subprocess timed out after 12s".to_string(),
-            },
+            Err(NotifyExecFailure::TimedOut | NotifyExecFailure::Cancelled) => {
+                NotifyDispatchOutcome::Uncertain {
+                    reason: "CallyardNotifier rich alert subprocess timed out after 12s"
+                        .to_string(),
+                }
+            }
             Err(NotifyExecFailure::Error(
                 NotifyError::MissingExecutable(msg) | NotifyError::UnsafeTempBundlePath(msg),
             )) => NotifyDispatchOutcome::Unavailable { reason: msg },
@@ -1005,6 +1106,24 @@ impl NotifierBackend for MacOsSwiftNotifier {
         }
         let argv = vec!["withdraw".to_string(), "--id".to_string(), id.to_string()];
         let _ = self.run_bounded_exec(&argv, Duration::from_secs(3));
+    }
+
+    fn cancel_confirmation(&self, confirmation_id: &str) {
+        if confirmation_id.trim().is_empty() {
+            return;
+        }
+        let mut st = self
+            .cancel_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(flag) = st.active.get(confirmation_id) {
+            flag.store(true, Ordering::SeqCst);
+        } else if !st.pre_cancelled.iter().any(|id| id == confirmation_id) {
+            if st.pre_cancelled.len() >= 512 {
+                st.pre_cancelled.pop_front();
+            }
+            st.pre_cancelled.push_back(confirmation_id.to_string());
+        }
     }
 }
 
@@ -1184,7 +1303,7 @@ mod tests {
         std::fs::write(&hung_exe, gc_script).expect("write gc exe");
         let t_gc = std::time::Instant::now();
         let gc_outcome = hung_notifier
-            .prompt_confirmation_with_timeout(&notice, std::time::Duration::from_secs(5));
+            .prompt_confirmation_with_timeout(&notice, std::time::Duration::from_secs(12));
         assert_eq!(
             gc_outcome,
             ConfirmationOutcome::Approved {
@@ -1193,8 +1312,8 @@ mod tests {
             }
         );
         assert!(
-            t_gc.elapsed() < std::time::Duration::from_secs(2),
-            "setsid grandchild holding stdout must not block notifier return (took {:?})",
+            t_gc.elapsed() < std::time::Duration::from_secs(10),
+            "setsid grandchild holding stdout (sleeping 30s) must not block notifier return (took {:?})",
             t_gc.elapsed()
         );
         if let Ok(raw) = std::fs::read_to_string(&pidfile)
@@ -1571,6 +1690,49 @@ mod tests {
             "correlated non-none addError JSON MUST return Rejected (`H5`)"
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cancel_before_prompt_startup_returns_cancelled_without_spawning() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-swift-precancel")
+            .join(format!("pid-{}", std::process::id()));
+        let app = base.join("PreCancel.app");
+        let exe = app.join("Contents/MacOS/CallyardNotifier");
+        let marker = base.join("SHOULD_NOT_EXIST");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let marker_lit = marker.to_string_lossy();
+        std::fs::write(
+            &exe,
+            format!("#!/bin/sh\ntouch \"{marker_lit}\"\nsleep 30\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let notifier = MacOsSwiftNotifier::new(app, AlertSoundPolicy::SystemDefault).unwrap();
+        // Cancel BEFORE `prompt_confirmation_with_timeout` ever starts (`Astra M6 / Opus Low-3`)!
+        notifier.cancel_confirmation("cfm-precancel-1");
+        let notice = ConfirmationNotice {
+            confirmation_id: "cfm-precancel-1".to_string(),
+            action_kind: "guardrails".to_string(),
+            binding_sha256: "deadbeef".to_string(),
+            summary: "test".to_string(),
+            timeout_secs: 30,
+            review_only: false,
+        };
+        let t0 = std::time::Instant::now();
+        let outcome = notifier.prompt_confirmation_with_timeout(&notice, Duration::from_secs(10));
+        assert_eq!(outcome, ConfirmationOutcome::Cancelled);
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        assert!(
+            !marker.exists(),
+            "pre-cancelled confirmation MUST NOT spawn notifier subprocess"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

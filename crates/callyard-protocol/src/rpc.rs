@@ -798,11 +798,16 @@ pub enum RpcMethod {
         group_id: String,
         expected_revision: i64,
     },
-    /// Replaces a group's direct member conversation list (guarded by `expected_revision`).
+    /// Replaces a group's direct member conversation list (guarded by `expected_revision` and
+    /// optional per-member epoch + source-group concurrency guards, `M3`).
     SetGroupMembers {
         group_id: String,
         conversation_ids: Vec<String>,
         expected_revision: i64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        expected_members: Vec<ExpectedMemberMove>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        expected_source_group_revisions: Vec<(String, i64)>,
     },
     /// Persists custom display ordering for groups and/or ungrouped sessions (`M4.5a-02`, `M11`).
     ReorderGroups {
@@ -821,11 +826,29 @@ pub enum RpcMethod {
     PreviewRecipients {
         recipients: Vec<String>,
     },
+    /// Authoritatively resolves effective reply recipients (including original recipients when
+    /// replying to an operator-originated message) and canonical `(conv_id, epoch)` digest (`H2`).
+    PreviewReply {
+        target_short_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extra_recipients: Vec<String>,
+    },
     /// Operator-origin or staleness-guarded send carrying an optional `expected_recipient_digest` (`I7`).
     SendValidated {
         msg_type: MessageType,
         recipients: Vec<String>,
         body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_recipient_digest: Option<String>,
+    },
+    /// Operator-origin or staleness-guarded reply carrying an optional `expected_recipient_digest` (`H2`).
+    ReplyValidated {
+        target_short_id: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extra_recipients: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_recipient_digest: Option<String>,
     },
@@ -1332,6 +1355,10 @@ pub enum RpcResult {
     Group(GroupSummary),
     GroupsList {
         groups: Vec<GroupSummary>,
+        #[serde(default)]
+        total_count: usize,
+        #[serde(default)]
+        truncated: bool,
     },
     GroupDeleted {
         group_id: String,
@@ -1387,6 +1414,16 @@ pub struct CompanionTrustView {
     pub generation: u64,
     #[serde(default)]
     pub disconnected_streams: usize,
+}
+
+/// Expected current membership epoch and source-group ownership for concurrency-safe cross-group
+/// member moves (`M3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpectedMemberMove {
+    pub conversation_id: String,
+    pub expected_epoch: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_source_group_id: Option<String>,
 }
 
 /// Hierarchical group summary shared by CLI and Companion (`V5`, `ADR-0012` §7).
@@ -1578,6 +1615,8 @@ pub struct WatchSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_brb: Option<BrbRunView>,
     pub recent_alerts: Vec<AlertRecordView>,
+    #[serde(default)]
+    pub alerts_truncated: bool,
     pub recent_events: Vec<EventLogEntry>,
     pub latest_seq: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

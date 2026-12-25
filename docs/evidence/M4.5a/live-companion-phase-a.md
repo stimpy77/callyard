@@ -1,7 +1,7 @@
 # Milestone M4.5a Live Split Verification Evidence
 
 - **Versions:** `callyard=callyard 0.1.0-dev; rustc=rustc 1.100.1 (20ddd0171 2026-11-25); tmux=tmux 3.8a; companion=0.1.0`
-- **Provenance:** `callyard=3fd3eddf06d8..`, `companion_signed=05555d45ff1b..`, `probe=ca17755024b6..`
+- **Provenance:** `callyard=93fc0ff1a5e9..`, `companion_signed=5bc2176d2b52..`, `probe=9fd3e11bf024..`
 
 ## Rendered Metal Verification Screenshots (`GPUI_KIT_DRIVER`, Debug Build Only)
 
@@ -15,7 +15,7 @@
 ```json
 {
   "case1_trace": {
-    "cdhash": "6817697e8e91fe38310a4872aac8acc5b25852b8",
+    "cdhash": "6e91082021bc56f31156de8e830f69beff354774",
     "gui_hits_in_root_workspace": [],
     "release_artifact_features": {
       "callyard-companion": [
@@ -43,48 +43,84 @@
     "signing_id": "dev.callyard.companion"
   },
   "case2_trace": {
+    "accessory_policy_observed": "accessory",
+    "app_reopen_count": 1,
     "disconnected_streams_on_revoke": 1,
-    "enrolled_cdhash": "6817697e8e91fe38310a4872aac8acc5b25852b8",
+    "enrolled_cdhash": "6e91082021bc56f31156de8e830f69beff354774",
+    "gpui_input_focus_attached_observed": true,
     "launchservices_ppid": 1,
     "launchservices_tty": "??",
     "leaked_agent_vars": [],
+    "lifecycle_events": [
+      "companion_lifecycle: event=sidebar_opened policy=accessory tray_alive=true gpui_input_focus_attached=true os_window_active=false",
+      "companion_lifecycle: event=sliver_opened panel=class=GPUIPanel nonactivating=true level=3 policy=accessory tray_alive=true",
+      "companion_lifecycle: event=sidebar_closed via=native_should_close policy=accessory tray_alive=true",
+      "companion_lifecycle: event=app_reopen policy=accessory",
+      "companion_lifecycle: event=sidebar_opened policy=accessory tray_alive=true gpui_input_focus_attached=true os_window_active=false"
+    ],
+    "lifecycle_sequence": [
+      "sidebar_opened",
+      "sliver_opened",
+      "sidebar_closed:native_should_close",
+      "app_reopen",
+      "sidebar_opened"
+    ],
+    "os_key_focus_and_ime_proven_by_background_probe": false,
+    "os_window_active_observed_under_open_g": false,
     "post_revoke_reject_count": 1,
+    "sidebar_close_count": 1,
+    "sidebar_open_count": 2,
+    "sliver_panel_configured": "class=GPUIPanel nonactivating=true level=3",
+    "tray_alive_after_close_and_reopen": true,
     "unenrolled_reject_count": 1
   },
   "case3_trace": {
-    "compact_button_count": 54,
+    "compact_button_count": 55,
     "composer_send_bounds": {
       "compact_310x640": {
-        "height": 32.0,
-        "width": 50.0,
-        "x": 252.0,
-        "y": 600.0
+        "height": 18.5,
+        "width": 36.0,
+        "x": 268.0,
+        "y": 617.0
       },
       "narrow_360x680": {
-        "height": 32.0,
-        "width": 50.0,
-        "x": 302.0,
-        "y": 640.0
+        "height": 18.5,
+        "width": 36.0,
+        "x": 318.0,
+        "y": 657.0
       },
       "untrusted_380x640": {
-        "height": 32.0,
-        "width": 50.0,
-        "x": 322.0,
-        "y": 600.0
+        "height": 18.5,
+        "width": 36.0,
+        "x": 338.0,
+        "y": 617.0
       },
       "wide_780x680": {
-        "height": 32.0,
-        "width": 50.0,
-        "x": 271.0,
-        "y": 640.0
+        "height": 18.5,
+        "width": 36.0,
+        "x": 293.0,
+        "y": 657.0
       }
     },
-    "narrow_button_count": 56,
+    "disarm_transition": {
+      "after_enabled": true,
+      "before_disabled": true,
+      "mid_200ms_still_disabled": true
+    },
+    "modal_disarm_transition": {
+      "approve_after_enabled": true,
+      "approve_before_disabled": true,
+      "approve_mid_200ms_still_disabled": true,
+      "deny_after_enabled": true,
+      "deny_before_disabled": true,
+      "deny_mid_200ms_still_disabled": true
+    },
+    "narrow_button_count": 54,
     "screenshot_sha256": {
-      "shot-compact-amber.png": "be90a2858b912c0d3284a2c0778ff042c2533532db30e2799ece1038aa2ab49b",
-      "shot-narrow-obsidian.png": "ffc92bb98ccf001f88429a4a32fa5cb1a7a4457e0b301a5c64f8fe9d0ee79ded",
-      "shot-untrusted-live.png": "d6cb10becf76310c51a0320d9ec1e58785fcac6d8e4a32f9129f730bb35eaa15",
-      "shot-wide-vellum.png": "f36fad29bc49cdb570a910b333e5a715094ddef655a832095f8ed65fd2625368"
+      "shot-compact-amber.png": "25bcbcbc4176a36142437fbf4af1bbdf76474c5764ceffbaf7680f5815be8605",
+      "shot-narrow-obsidian.png": "c96775de141401fa14e35233b3118f15f214e204d8ab2ec00862ed7bd028c578",
+      "shot-untrusted-live.png": "27ab4111d8ef28c326ca439981bea1d9469db0a302cbc61570520949cfa47439",
+      "shot-wide-vellum.png": "dd36dce94f13259bb2f2e450977bf2503d1007eec122780fd2c522017c915c18"
     },
     "screenshots": [
       "docs/evidence/M4.5a/shot-narrow-obsidian.png",
@@ -93,6 +129,7 @@
       "docs/evidence/M4.5a/shot-untrusted-live.png"
     ],
     "untrusted_labels": [
+      "Companion Preferences",
       "Switch visual theme",
       "Open command palette",
       "Copy trust command",
@@ -105,18 +142,17 @@
       "+ Group",
       "Info",
       "Request",
-      "Send Operator Mail",
-      "Copy join command"
+      "Send Operator Mail"
     ],
-    "wide_button_count": 63
+    "wide_button_count": 61
   },
   "provenance": {
-    "callyard_bin_sha256": "3fd3eddf06d8c93ef872308bf9a9250622de70c4e1d533dd17dcc7646fe0508c",
-    "companion_driver_bin_sha256": "53f16f21e08627dc570ba6187b2687b78795af2473fceb874ff5fd17b44717e8",
-    "companion_raw_release_sha256": "3970ce44327c10472c57cc88c1ac87073ab65efaebfe7ad5e8b0a003c1936d67",
-    "companion_signed_installed_sha256": "05555d45ff1bf6cf7b91ace02401593d5a81042c4419eaa653cc7c3c233593b7",
-    "companion_sources_sha256": "9c7963b63374c2804dfdee60b7a88753878e6a61f838f1c602f16ae6eddcf403",
-    "probe_script_sha256": "ca17755024b64cbcd4d7ca1710ab70aa64af474cb9024953f00ecb8c30a97dd1"
+    "callyard_bin_sha256": "93fc0ff1a5e9ac79d6d2bdc954b18ea6b541f0c7059514331a4e014fab276764",
+    "companion_driver_bin_sha256": "a35a55c59c70afdd213cefae236542c66fc7c431f4969cabaa185af563291d20",
+    "companion_raw_release_sha256": "a554425c1032bce392f12391fa665e6f6c4851806df9941d537eda2a29f19d10",
+    "companion_signed_installed_sha256": "5bc2176d2b5228c11e3839098f494fd27faf3f4123d44b2dc510f959b277e0f7",
+    "companion_sources_sha256": "caf2245b0b95eb2a9bfd6928d33190212de68f02e12f35c19f8a6d9d295297e6",
+    "probe_script_sha256": "9fd3e11bf024e30bf4386c46878cbe65c1704f149ccd4ca1babaa5ba1a67e3ea"
   },
   "versions": "callyard=callyard 0.1.0-dev; rustc=rustc 1.100.1 (20ddd0171 2026-11-25); tmux=tmux 3.8a; companion=0.1.0"
 }

@@ -1029,6 +1029,7 @@ mod tests {
                 dismissed_at: None,
                 created_at: 1040,
             }],
+            alerts_truncated: false,
             recent_events: vec![EventLogEntry {
                 seq: 42,
                 event_kind: "member_joined".to_string(),

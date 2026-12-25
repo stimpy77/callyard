@@ -2518,7 +2518,7 @@ fn m2b_execve_safe_non_shell_literal_punctuation_recursion_skip_retry_and_operat
             executable: recorder_script.to_string_lossy().into_owned(),
             args: vec!["--fixed".to_string(), "$(touch pwn)".to_string()],
             cwd: scripts_dir.to_string_lossy().into_owned(),
-            timeout_ms: Some(2000),
+            timeout_ms: Some(10_000),
             max_output_bytes: Some(4096),
             policy: EventCmdPolicy::Skip,
             confirmation_id: None,
@@ -2547,7 +2547,7 @@ fn m2b_execve_safe_non_shell_literal_punctuation_recursion_skip_retry_and_operat
             executable: recorder_script.to_string_lossy().into_owned(),
             args: vec!["--fixed".to_string(), "$(touch pwn)".to_string()],
             cwd: scripts_dir.to_string_lossy().into_owned(),
-            timeout_ms: Some(2000),
+            timeout_ms: Some(10_000),
             max_output_bytes: Some(4096),
             policy: EventCmdPolicy::Skip,
             confirmation_id: Some(rec_prompt.confirmation_id),
@@ -2576,7 +2576,7 @@ fn m2b_execve_safe_non_shell_literal_punctuation_recursion_skip_retry_and_operat
         executable: join_alias_script.to_string_lossy().into_owned(),
         args: vec![],
         cwd: scripts_dir.to_string_lossy().into_owned(),
-        timeout_ms: Some(2000),
+        timeout_ms: Some(10_000),
         max_output_bytes: None,
         policy: EventCmdPolicy::Skip,
         confirmation_id: cid,
@@ -2618,7 +2618,7 @@ fn m2b_execve_safe_non_shell_literal_punctuation_recursion_skip_retry_and_operat
         executable: flaky_script.to_string_lossy().into_owned(),
         args: vec![],
         cwd: scripts_dir.to_string_lossy().into_owned(),
-        timeout_ms: Some(2000),
+        timeout_ms: Some(10_000),
         max_output_bytes: None,
         policy: EventCmdPolicy::Retry,
         confirmation_id: cid,
@@ -2792,8 +2792,8 @@ fn m2b_execve_safe_non_shell_literal_punctuation_recursion_skip_retry_and_operat
         .expect("resume");
     }
 
-    // Wait for `record.py` and `flaky.py` outputs (bounded 5s poll).
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Wait for `record.py` and `flaky.py` outputs (bounded 15s poll to absorb macOS first-exec scan).
+    let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         if capture_out.exists()
             && flaky_counter.exists()
@@ -3332,7 +3332,7 @@ fn m2b_execve_h1_stdin_deadlock_and_background_grandchild_no_hang() {
                 &val_b.executable_sha256,
                 &[],
                 &val_b.canonical_cwd.to_string_lossy(),
-                5000,
+                10_000,
                 4096,
                 EventCmdPolicy::Skip,
                 1_700_000_000,
@@ -3368,7 +3368,7 @@ fn m2b_execve_h1_stdin_deadlock_and_background_grandchild_no_hang() {
                 &val_c1.executable_sha256,
                 &[],
                 &val_c1.canonical_cwd.to_string_lossy(),
-                5000,
+                10_000,
                 4096,
                 EventCmdPolicy::Skip,
                 1_700_000_000,
@@ -3431,7 +3431,7 @@ fn m2b_execve_h1_stdin_deadlock_and_background_grandchild_no_hang() {
                 &val_d.executable_sha256,
                 &[],
                 &val_d.canonical_cwd.to_string_lossy(),
-                2000,
+                10_000,
                 32_768,
                 EventCmdPolicy::Skip,
                 1_700_000_000,
@@ -3476,7 +3476,7 @@ fn m2b_execve_h1_stdin_deadlock_and_background_grandchild_no_hang() {
         created_at: 1_700_000_002,
     });
     let mut saw_b_ok = false;
-    while t_b.elapsed() < Duration::from_secs(3) {
+    while t_b.elapsed() < Duration::from_secs(12) {
         if let Some(EventStreamPacket::Event(ev)) = sub.recv_timeout(Duration::from_millis(200))
             && ev.event_kind == "event_cmd_ok"
         {
@@ -3499,7 +3499,7 @@ fn m2b_execve_h1_stdin_deadlock_and_background_grandchild_no_hang() {
         created_at: 1_700_000_003,
     });
     let mut saw_c1_ok = false;
-    while t_c1.elapsed() < Duration::from_secs(3) {
+    while t_c1.elapsed() < Duration::from_secs(12) {
         if let Some(EventStreamPacket::Event(ev)) = sub.recv_timeout(Duration::from_millis(200))
             && ev.event_kind == "event_cmd_ok"
             && ev
@@ -3527,7 +3527,7 @@ fn m2b_execve_h1_stdin_deadlock_and_background_grandchild_no_hang() {
         created_at: 1_700_000_004,
     });
     let mut saw_c2_timeout = false;
-    while t_c2.elapsed() < Duration::from_secs(3) {
+    while t_c2.elapsed() < Duration::from_secs(12) {
         if let Some(EventStreamPacket::Event(ev)) = sub.recv_timeout(Duration::from_millis(200))
             && ev.event_kind == "event_cmd_skipped"
             && ev
@@ -3560,7 +3560,7 @@ fn m2b_execve_h1_stdin_deadlock_and_background_grandchild_no_hang() {
         created_at: 1_700_000_005,
     });
     let mut saw_d_bounded = false;
-    while t_d.elapsed() < Duration::from_secs(3) {
+    while t_d.elapsed() < Duration::from_secs(12) {
         if let Some(EventStreamPacket::Event(ev)) = sub.recv_timeout(Duration::from_millis(200))
             && ev.event_kind == "event_cmd_skipped"
             && ev

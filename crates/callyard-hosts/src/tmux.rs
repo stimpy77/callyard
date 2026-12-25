@@ -250,7 +250,6 @@ impl TerminalHost for TmuxHost {
         })
     }
 
-    #[allow(clippy::too_many_lines)]
     fn focus(&self, surface: &HostSurfaceLocation) -> Result<FocusOutcome, HostError> {
         let live = match self.validate(surface)? {
             SurfaceValidity::Live(loc) => loc,
@@ -261,7 +260,11 @@ impl TerminalHost for TmuxHost {
                 });
             }
         };
+        self.focus_validated(&live)
+    }
 
+    #[allow(clippy::too_many_lines)]
+    fn focus_validated(&self, live: &HostSurfaceLocation) -> Result<FocusOutcome, HostError> {
         let bin = self.resolve_bin();
         // Always select target window and pane inside the tmux server first.
         if let Some(ref win) = live.tab_id {
@@ -273,7 +276,7 @@ impl TerminalHost for TmuxHost {
             if out.exit_code != 0 {
                 return Ok(FocusOutcome::StaleSurface {
                     reason: format!("tmux select-window failed: {}", out.stderr.trim()),
-                    resume_cmd: live.resume_cmd,
+                    resume_cmd: live.resume_cmd.clone(),
                 });
             }
         }
@@ -289,7 +292,7 @@ impl TerminalHost for TmuxHost {
         if out.exit_code != 0 {
             return Ok(FocusOutcome::StaleSurface {
                 reason: format!("tmux select-pane failed: {}", out.stderr.trim()),
-                resume_cmd: live.resume_cmd,
+                resume_cmd: live.resume_cmd.clone(),
             });
         }
 
@@ -505,5 +508,70 @@ impl TerminalHost for TmuxHost {
             }
         }
         Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CmdOutput, CommandRunner, OsWindowMeta};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    struct RecordingRunner {
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl CommandRunner for RecordingRunner {
+        fn run(
+            &self,
+            _program: &Path,
+            args: &[String],
+            _env_overrides: &[(&str, &str)],
+            _timeout: Duration,
+        ) -> Result<CmdOutput, HostError> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            let stdout = if args.iter().any(|a| a == "list-clients") {
+                "/dev/ttys001\t1000\n".to_string()
+            } else {
+                String::new()
+            };
+            Ok(CmdOutput {
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn tmux_focus_validated_skips_redundant_validate_commands() {
+        let runner = Arc::new(RecordingRunner {
+            calls: Mutex::new(Vec::new()),
+        });
+        let host = TmuxHost::with_runner(Arc::clone(&runner) as Arc<dyn CommandRunner>);
+        let live = HostSurfaceLocation {
+            host_kind: TerminalHostKind::Tmux,
+            host_instance: "/tmp/tmux.sock:42".to_string(),
+            surface_id: "%7".to_string(),
+            socket_path: Some("/tmp/tmux.sock".to_string()),
+            workspace_id: Some("$1".to_string()),
+            tab_id: Some("@2".to_string()),
+            pane_id: Some("%7".to_string()),
+            tty: None,
+            cwd: None,
+            os_window: OsWindowMeta::default(),
+            resume_cmd: None,
+        };
+        let out = host.focus_validated(&live).expect("focus_validated");
+        assert!(
+            matches!(out, FocusOutcome::SelectedWindowNotRaised { .. }),
+            "expected SelectedWindowNotRaised, got {out:?}"
+        );
+        let calls = runner.calls.lock().unwrap();
+        assert!(
+            calls.iter().all(|c| !c.iter().any(|a| a == "list-panes")),
+            "M9: tmux focus_validated must NOT re-run validate (list-panes); calls={calls:?}"
+        );
     }
 }

@@ -186,6 +186,7 @@ pub struct WatchSnapshotData {
     pub open_owed_truncated: bool,
     pub active_brb: Option<BrbRunView>,
     pub recent_alerts: Vec<AlertRecordView>,
+    pub alerts_truncated: bool,
     pub recent_events: Vec<EventLogEntry>,
     pub latest_seq: i64,
     pub groups: Vec<GroupSummary>,
@@ -1779,6 +1780,22 @@ impl Store {
                     p.now
                 ],
             )?;
+            Self::append_event_log_tx(
+                tx,
+                "alert_suppressed",
+                &serde_json::json!({
+                    "alert_id": alert_id,
+                    "sender": p.sender_name,
+                    "sender_conv_id": p.sender_conv_id,
+                    "urgent": p.urgent,
+                    "queued": false,
+                    "coalesced_count": 1,
+                    "suppressed_reason": "muted",
+                    "quiet_hours_silenced": false,
+                    "preview": clean_msg.chars().take(120).collect::<String>(),
+                }),
+                p.now,
+            )?;
             return Ok(AlertPlanOutcome {
                 alert_id,
                 should_deliver: false,
@@ -1835,6 +1852,22 @@ impl Store {
                  WHERE alert_id = ?4",
                 params![next_count, clean_msg, p.now, existing_id],
             )?;
+            Self::append_event_log_tx(
+                tx,
+                "alert_coalesced",
+                &serde_json::json!({
+                    "alert_id": existing_id,
+                    "sender": p.sender_name,
+                    "sender_conv_id": p.sender_conv_id,
+                    "urgent": p.urgent,
+                    "queued": false,
+                    "coalesced_count": next_count,
+                    "suppressed_reason": "coalesced_10s",
+                    "quiet_hours_silenced": p.quiet_hours_active,
+                    "preview": clean_msg.chars().take(120).collect::<String>(),
+                }),
+                p.now,
+            )?;
             return Ok(AlertPlanOutcome {
                 alert_id: existing_id,
                 should_deliver: false,
@@ -1887,6 +1920,22 @@ impl Store {
                         target_resume_cmd,
                         p.now
                     ],
+                )?;
+                Self::append_event_log_tx(
+                    tx,
+                    "alert_suppressed",
+                    &serde_json::json!({
+                        "alert_id": alert_id,
+                        "sender": p.sender_name,
+                        "sender_conv_id": p.sender_conv_id,
+                        "urgent": p.urgent,
+                        "queued": false,
+                        "coalesced_count": 1,
+                        "suppressed_reason": "urgent_rate_limit",
+                        "quiet_hours_silenced": p.quiet_hours_active,
+                        "preview": clean_msg.chars().take(120).collect::<String>(),
+                    }),
+                    p.now,
                 )?;
                 return Ok(AlertPlanOutcome {
                     alert_id,
@@ -1941,6 +1990,23 @@ impl Store {
             ],
         )?;
 
+        Self::append_event_log_tx(
+            tx,
+            "alert_sent",
+            &serde_json::json!({
+                "alert_id": alert_id,
+                "sender": p.sender_name,
+                "sender_conv_id": p.sender_conv_id,
+                "urgent": p.urgent,
+                "queued": true,
+                "coalesced_count": 1,
+                "suppressed_reason": serde_json::Value::Null,
+                "quiet_hours_silenced": p.quiet_hours_active,
+                "preview": clean_msg.chars().take(120).collect::<String>(),
+            }),
+            p.now,
+        )?;
+
         Ok(AlertPlanOutcome {
             alert_id,
             should_deliver: true,
@@ -1975,6 +2041,18 @@ impl Store {
         // Leave `suppressed_reason` NULL on `'dispatch_uncertain'` rows: the alert was NOT
         // suppressed (external I/O may have already run), so it must remain counted toward the
         // 3/min urgent rate cap across crash recovery (`Add-H2`).
+        // Emit per-alert `alert_delivery_completed` events inside the SAME transaction (`M5`).
+        let crashed_rows: Vec<(String, Option<String>, String, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT alert_id, sender_conv_id, sender_name, urgency, message
+                 FROM alerts
+                 WHERE route_taken = 'dispatching'",
+            )?;
+            stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
         let marked_uncertain = tx.execute(
             "UPDATE alerts
              SET route_taken = 'dispatch_uncertain',
@@ -1983,6 +2061,24 @@ impl Store {
              WHERE route_taken = 'dispatching'",
             [now],
         )?;
+        for (aid, scid, sname, urg, msg) in crashed_rows {
+            Self::append_event_log_tx(
+                tx,
+                "alert_delivery_completed",
+                &serde_json::json!({
+                    "alert_id": aid,
+                    "sender": sname,
+                    "sender_conv_id": scid,
+                    "urgent": urg == "urgent",
+                    "delivered": false,
+                    "uncertain": true,
+                    "route": "dispatch_uncertain",
+                    "suppressed_reason": serde_json::Value::Null,
+                    "preview": msg.chars().take(120).collect::<String>(),
+                }),
+                now,
+            )?;
+        }
         let pending_queued = usize::try_from(tx.query_row(
             "SELECT COUNT(*) FROM alerts WHERE route_taken = 'queued'",
             [],
@@ -2040,9 +2136,9 @@ impl Store {
                 return Ok(None);
             };
 
-            // Live mute recheck immediately before dispatch (`Add-H3`)!
+            // Live mute recheck immediately before dispatch (`Add-H3`, `M5`)!
             if ac.muted {
-                tx.execute(
+                let updated = tx.execute(
                     "UPDATE alerts
                      SET route_taken = 'suppressed',
                          suppressed_reason = 'muted',
@@ -2051,6 +2147,24 @@ impl Store {
                      WHERE alert_id = ?2 AND route_taken = 'queued'",
                     params![now, alert_id],
                 )?;
+                if updated == 1 {
+                    Self::append_event_log_tx(
+                        &tx,
+                        "alert_suppressed",
+                        &serde_json::json!({
+                            "alert_id": alert_id,
+                            "sender": sender_name,
+                            "sender_conv_id": sender_conv_id,
+                            "urgent": urgency == "urgent",
+                            "queued": false,
+                            "coalesced_count": 1,
+                            "suppressed_reason": "muted",
+                            "quiet_hours_silenced": false,
+                            "preview": message.chars().take(120).collect::<String>(),
+                        }),
+                        now,
+                    )?;
+                }
                 continue;
             }
 
@@ -2076,6 +2190,36 @@ impl Store {
                 ac,
             )));
         }
+    }
+
+    /// Atomically updates the final `route_taken` (and optional `suppressed_reason`) on a recorded
+    /// alert, clears `dispatch_payload_json`, AND appends `alert_delivery_completed` inside the
+    /// same `IMMEDIATE` transaction so completion can never overtake `alert_sent` or publish if
+    /// persistence fails (`H5`).
+    pub fn update_alert_route_with_event(
+        &self,
+        alert_id: &str,
+        route_taken: &str,
+        suppressed_reason: Option<&str>,
+        completion_payload: &serde_json::Value,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE alerts
+             SET route_taken = ?1,
+                 suppressed_reason = COALESCE(?2, suppressed_reason),
+                 dispatch_payload_json = NULL,
+                 updated_at = ?3
+             WHERE alert_id = ?4",
+            params![route_taken, suppressed_reason, now, alert_id],
+        )?;
+        if updated == 1 {
+            Self::append_event_log_tx(&tx, "alert_delivery_completed", completion_payload, now)?;
+        }
+        tx.commit()?;
+        Ok(updated == 1)
     }
 
     /// Updates the final `route_taken` (and optional `suppressed_reason`) on a recorded alert and
@@ -2354,7 +2498,14 @@ impl Store {
             MAX_WATCH_OWED_BYTES,
             true,
         )?;
-        let mut recent_alerts = Self::list_recent_alerts_tx(&tx, alert_limit.clamp(1, 50))?;
+        let alert_cap = alert_limit.clamp(1, 50);
+        let mut recent_alerts = Self::list_recent_alerts_tx(&tx, alert_cap.saturating_add(1))?;
+        let mut alerts_truncated = if recent_alerts.len() > alert_cap {
+            recent_alerts.truncate(alert_cap);
+            true
+        } else {
+            false
+        };
         let active_brb = Self::get_active_brb_view_readonly_tx(&tx)?;
 
         // V5 Companion fields (`ADR-0012` §7, `I8`, `I9`): groups, pending confirmations,
@@ -2376,12 +2527,15 @@ impl Store {
             groups.push(g);
         }
 
-        let (pending_confirmations, total_pending_confirmations, pending_confirmations_truncated) =
-            Self::list_pending_confirmations_readonly_tx(
-                &tx,
-                now,
-                crate::m45a_store::MAX_WATCH_CONFIRMATIONS_BYTES,
-            )?;
+        let (
+            mut pending_confirmations,
+            total_pending_confirmations,
+            mut pending_confirmations_truncated,
+        ) = Self::list_pending_confirmations_readonly_tx(
+            &tx,
+            now,
+            crate::m45a_store::MAX_WATCH_CONFIRMATIONS_BYTES,
+        )?;
         let (mut operator_mailbox, unread_operator_replies, mut operator_mailbox_truncated) =
             Self::list_operator_mailbox_readonly_tx(
                 &tx,
@@ -2426,39 +2580,157 @@ impl Store {
         let after_seq = max_seq.saturating_sub(i64::try_from(cap).unwrap_or(50));
         let (mut recent_events, latest_seq, _) = Self::poll_event_log_tx(&tx, after_seq, cap)?;
 
-        // Enforce strict total serialized-frame budget (`<= 768 KiB`, safely below 1 MiB, `I8`)
-        // while keeping authoritative counts intact.
-        let mut total_est = m_bytes
-            .saturating_add(g_bytes)
-            .saturating_add(serde_json::to_vec(&owed_page.items).map_or(0, |v| v.len()))
-            .saturating_add(serde_json::to_vec(&pending_confirmations).map_or(0, |v| v.len()))
-            .saturating_add(serde_json::to_vec(&operator_mailbox).map_or(0, |v| v.len()))
-            .saturating_add(serde_json::to_vec(&recent_alerts).map_or(0, |v| v.len()))
-            .saturating_add(serde_json::to_vec(&recent_events).map_or(0, |v| v.len()));
-        while total_est > crate::m45a_store::MAX_WATCH_SNAPSHOT_TOTAL_BYTES
-            && recent_events.len() > 10
-        {
-            if let Some(removed) = recent_events.first() {
-                let sz = serde_json::to_vec(removed).map_or(128, |v| v.len());
-                recent_events.remove(0);
-                total_est = total_est.saturating_sub(sz);
+        let mut open_owed = owed_page.items;
+        let total_open_owed = owed_page.total_count;
+        let mut open_owed_truncated = owed_page.truncated;
+        let mut pause_reason = pause_reason;
+        let mut active_brb = active_brb;
+
+        // Bound `active_brb` member text previews and `pause_reason` up front so giant resume
+        // notes/wait reasons can never blow past the 768 KiB serialized frame ceiling (`M2`),
+        // while keeping full verbatim notes retrievable via `BrbStatus`.
+        if let Some(ref mut brb) = active_brb {
+            if brb.reason.len() > 512 {
+                brb.reason = format!("{}...", brb.reason.chars().take(509).collect::<String>());
+            }
+            for bm in &mut brb.members {
+                if let Some(ref mut rn) = bm.resume_note
+                    && rn.len() > 256
+                {
+                    *rn = format!("{}...", rn.chars().take(253).collect::<String>());
+                }
+                if let Some(ref mut wr) = bm.wait_reason
+                    && wr.len() > 256
+                {
+                    *wr = format!("{}...", wr.chars().take(253).collect::<String>());
+                }
             }
         }
-        while total_est > crate::m45a_store::MAX_WATCH_SNAPSHOT_TOTAL_BYTES
-            && recent_alerts.len() > 5
+        if let Some(ref mut pr) = pause_reason
+            && pr.len() > 512
         {
-            if let Some(removed) = recent_alerts.pop() {
-                let sz = serde_json::to_vec(&removed).map_or(128, |v| v.len());
-                total_est = total_est.saturating_sub(sz);
-            }
+            *pr = format!("{}...", pr.chars().take(509).collect::<String>());
         }
-        while total_est > crate::m45a_store::MAX_WATCH_SNAPSHOT_TOTAL_BYTES
-            && operator_mailbox.len() > 5
-        {
-            if let Some(removed) = operator_mailbox.pop() {
-                let sz = serde_json::to_vec(&removed).map_or(128, |v| v.len());
-                total_est = total_est.saturating_sub(sz);
+
+        // Enforce strict FINAL serialized-frame budget (`<= 768 KiB` including `active_brb`,
+        // config fields, `pause_reason`, and a 4 KiB `RpcResponse` envelope margin, `M2`) while
+        // keeping every authoritative `total_*` and `attention_total_count` counter intact!
+        let envelope_margin_bytes: usize = 4096;
+        let measure_total_bytes = |members: &[MemberSummary],
+                                   open_owed: &[OwedObligationView],
+                                   active_brb: &Option<BrbRunView>,
+                                   recent_alerts: &[AlertRecordView],
+                                   recent_events: &[EventLogEntry],
+                                   groups: &[GroupSummary],
+                                   pending_confirmations: &[ConfirmationSummaryView],
+                                   operator_mailbox: &[OperatorMailboxEntryView],
+                                   pause_reason: &Option<String>,
+                                   alert_config: &AlertConfig|
+         -> usize {
+            envelope_margin_bytes
+                .saturating_add(serde_json::to_vec(members).map_or(0, |v| v.len()))
+                .saturating_add(serde_json::to_vec(open_owed).map_or(0, |v| v.len()))
+                .saturating_add(serde_json::to_vec(active_brb).map_or(0, |v| v.len()))
+                .saturating_add(serde_json::to_vec(recent_alerts).map_or(0, |v| v.len()))
+                .saturating_add(serde_json::to_vec(recent_events).map_or(0, |v| v.len()))
+                .saturating_add(serde_json::to_vec(groups).map_or(0, |v| v.len()))
+                .saturating_add(serde_json::to_vec(pending_confirmations).map_or(0, |v| v.len()))
+                .saturating_add(serde_json::to_vec(operator_mailbox).map_or(0, |v| v.len()))
+                .saturating_add(pause_reason.as_ref().map_or(0, String::len))
+                .saturating_add(
+                    alert_config
+                        .quiet_hours_spec
+                        .as_ref()
+                        .map_or(0, String::len),
+                )
+                .saturating_add(alert_config.urgent_sound.len())
+        };
+
+        let budget = crate::m45a_store::MAX_WATCH_SNAPSHOT_TOTAL_BYTES;
+        loop {
+            let cur_bytes = measure_total_bytes(
+                &members,
+                &open_owed,
+                &active_brb,
+                &recent_alerts,
+                &recent_events,
+                &groups,
+                &pending_confirmations,
+                &operator_mailbox,
+                &pause_reason,
+                &alert_config,
+            );
+            if cur_bytes <= budget {
+                break;
+            }
+            let aggressive = cur_bytes.saturating_sub(budget) > 16 * 1024;
+            if !recent_events.is_empty() {
+                let drop_n = if aggressive {
+                    (recent_events.len() / 2).max(1)
+                } else {
+                    1
+                };
+                recent_events.drain(0..drop_n);
+            } else if !recent_alerts.is_empty() {
+                let drop_n = if aggressive {
+                    (recent_alerts.len() / 2).max(1)
+                } else {
+                    1
+                };
+                recent_alerts.truncate(recent_alerts.len().saturating_sub(drop_n));
+                alerts_truncated = true;
+            } else if !operator_mailbox.is_empty() {
+                let drop_n = if aggressive {
+                    (operator_mailbox.len() / 2).max(1)
+                } else {
+                    1
+                };
+                operator_mailbox.truncate(operator_mailbox.len().saturating_sub(drop_n));
                 operator_mailbox_truncated = true;
+            } else if !open_owed.is_empty() {
+                let drop_n = if aggressive {
+                    (open_owed.len() / 2).max(1)
+                } else {
+                    1
+                };
+                open_owed.truncate(open_owed.len().saturating_sub(drop_n));
+                open_owed_truncated = true;
+            } else if let Some(ref mut brb) = active_brb
+                && !brb.members.is_empty()
+            {
+                let drop_n = if aggressive {
+                    (brb.members.len() / 2).max(1)
+                } else {
+                    1
+                };
+                brb.members
+                    .truncate(brb.members.len().saturating_sub(drop_n));
+            } else if !pending_confirmations.is_empty() {
+                let drop_n = if aggressive {
+                    (pending_confirmations.len() / 2).max(1)
+                } else {
+                    1
+                };
+                pending_confirmations.truncate(pending_confirmations.len().saturating_sub(drop_n));
+                pending_confirmations_truncated = true;
+            } else if !groups.is_empty() {
+                let drop_n = if aggressive {
+                    (groups.len() / 2).max(1)
+                } else {
+                    1
+                };
+                groups.truncate(groups.len().saturating_sub(drop_n));
+                groups_truncated = true;
+            } else if !members.is_empty() {
+                let drop_n = if aggressive {
+                    (members.len() / 2).max(1)
+                } else {
+                    1
+                };
+                members.truncate(members.len().saturating_sub(drop_n));
+                members_truncated = true;
+            } else {
+                break;
             }
         }
 
@@ -2472,11 +2744,12 @@ impl Store {
             members,
             total_members,
             members_truncated,
-            open_owed: owed_page.items,
-            total_open_owed: owed_page.total_count,
-            open_owed_truncated: owed_page.truncated,
+            open_owed,
+            total_open_owed,
+            open_owed_truncated,
             active_brb,
             recent_alerts,
+            alerts_truncated,
             recent_events,
             latest_seq,
             groups,
