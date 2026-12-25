@@ -777,7 +777,7 @@ fn apply_v6(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
     };
     if !has_location_rev {
         tx.execute(
-            "ALTER TABLE attachments ADD COLUMN location_rev INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE attachments ADD COLUMN location_rev INTEGER NOT NULL DEFAULT 1",
             [],
         )?;
     }

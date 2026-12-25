@@ -79,9 +79,10 @@ Groups serve **both** visual organization **and** first-class message routing:
 ## 6. Clean Alignment with Callyard's Core Roadmap
 
 To keep `M2a`–`M6` focused while making this companion effortless to build later:
+
 1. **Daemon Event Stream (`M4` `callyard watch`):** Ensure the UDS structured JSON event stream emits typed lifecycle events (`member.*`, `message.*`, `delivery.*`, `obligation.*`, `group.*`) so the companion needs zero private daemon internals.
 2. **Optional Group Routing in Core (`M2b` / Post-`M4`):** Support named groups (`@group` fan-out alongside `@all` and `@agent` lists) in `callyard-store` + `callyard-daemon` so CLI users and the companion UI share identical group membership and nested-resolution rules.
 3. **Host Focus Primitives (`M3`):** Reuse `TerminalHost::focus()` (`cmux 2`, `rex`, `tmux`, `plain`) directly for sidebar click-to-jump.
-4. **Formal Midpoint Checkpoint (Post-`M4`, Before `M5`):** An explicit pause/aside callout is wired into [`docs/milestones/M4-alerts-and-watch.md`](milestones/M4-alerts-and-watch.md), [`docs/milestones/M5-agy-pi-omp-opencode.md`](milestones/M5-agy-pi-omp-opencode.md), and [`docs/STATUS.md`](STATUS.md) right after `M4` (once the broker, hosts, `watch` event stream, and notifications are battle-tested in Rust) to formally evaluate this brainstorm and any other newly accumulated ideas before locking `M5`–`M6`:
+4. **Formal Midpoint Checkpyou oint (Post-`M4`, Before `M5`):** An explicit pause/aside callout is wired into [`docs/milestones/M4-alerts-and-watch.md`](milestones/M4-alerts-and-watch.md), [`docs/milestones/M5-agy-pi-omp-opencode.md`](milestones/M5-agy-pi-omp-opencode.md), and [`docs/STATUS.md`](STATUS.md) right after `M4` (once the broker, hosts, `watch` event stream, and notifications are battle-tested in Rust) to formally evaluate this brainstorm and any other newly accumulated ideas before locking `M5`–`M6`:
    - Phase A: Standalone `gpui-kit` floating panel subscribed to UDS `watch` stream (roster tree + groups + composer + click-through telemetry + animated 2D message graph).
    - Phase B: Magnetic `AXUIElement` host attachment, collapsible edge sliver, synchronous split-divider resize, and Vorssaint-plus agent workspace layouts.

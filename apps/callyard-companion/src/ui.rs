@@ -15,6 +15,7 @@ use callyard_protocol::{
     ConfirmationDecisionKind, ErrorCode, GuardrailMode, MemberSummary, MessageType, RpcResult,
     sanitize_inline_text,
 };
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
@@ -28,13 +29,18 @@ use uuid::Uuid;
 
 use crate::canvas::{CanvasHit, render_switchboard_canvas};
 use crate::client::{ClientError, CompanionClient, StreamHandle, now_ms};
-use crate::config::{CompanionConfig, DEFAULT_UI_SCALE, normalize_canvas_fps};
+use crate::config::{
+    CompanionConfig, DEFAULT_UI_SCALE, normalize_canvas_fps, sanitize_font_family,
+};
 use crate::state::{
     ActionNotice, ActiveTab, AttentionKind, CompanionState, ComposerMode, ConnectionState,
     GroupDialogMode, InspectedDetail, LoadedMessageDetail, NoticeLevel, RosterTreeNode,
     StreamFilter,
 };
-use crate::theme::{ThemeId, ThemePalette};
+use crate::theme::{
+    ThemeId, ThemePalette, apply_ui_font_to_gpui_theme, curated_installed_ui_fonts,
+    enumerate_user_font_families, resolve_active_ui_font,
+};
 
 actions!(
     companion_ui,
@@ -172,6 +178,9 @@ impl WidthTier {
 /// Callback pushing live Companion state snapshots back to the app-owned OS menu bar tray.
 pub type TraySyncCallback = Arc<dyn Fn(&CompanionState, &mut App) + Send + Sync>;
 
+/// Callback updating the app-level OS font cache when Preferences refreshes installed fonts (`Astra R6 L1`).
+pub type FontsSyncCallback = Arc<dyn Fn(&[String], &mut App) + Send + Sync>;
+
 /// Interactive GPUI root view for Callyard Companion Phase A.
 pub struct CompanionView {
     pub state: CompanionState,
@@ -179,10 +188,19 @@ pub struct CompanionView {
     pub stream_handle: Option<Arc<StreamHandle>>,
     pub focus_handle: FocusHandle,
     pub attention_focus_handle: FocusHandle,
+    pub confirmation_focus_handle: FocusHandle,
+    pub settings_focus_handle: FocusHandle,
+    pub palette_focus_handle: FocusHandle,
     pub composer_input: Entity<InputState>,
     pub search_input: Entity<InputState>,
     pub group_name_input: Entity<InputState>,
+    pub font_filter_input: Entity<InputState>,
+    pub font_filter_query: String,
+    pub font_browser_open: bool,
+    pub pre_settings_focus: Option<FocusHandle>,
+    pub available_fonts: Option<Vec<String>>,
     pub on_tray_sync: Option<TraySyncCallback>,
+    pub on_fonts_sync: Option<FontsSyncCallback>,
     pub burst_ticker_running: bool,
 }
 
@@ -193,7 +211,7 @@ impl Focusable for CompanionView {
 }
 
 impl CompanionView {
-    #[allow(clippy::too_many_lines)]
+    #[cfg(all(test, feature = "test-support"))]
     pub fn new(
         state: CompanionState,
         client: CompanionClient,
@@ -202,12 +220,46 @@ impl CompanionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        state.theme.apply_gpui_theme(cx);
+        Self::new_with_fonts(
+            state,
+            client,
+            stream_handle,
+            on_tray_sync,
+            None,
+            None,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub fn new_with_fonts(
+        state: CompanionState,
+        client: CompanionClient,
+        stream_handle: Option<Arc<StreamHandle>>,
+        on_tray_sync: Option<TraySyncCallback>,
+        on_fonts_sync: Option<FontsSyncCallback>,
+        preloaded_fonts: Option<Vec<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let available_fonts = if let Some(fonts) = preloaded_fonts {
+            Some(fonts)
+        } else if state.ui_font_family.is_some() || state.settings_open {
+            Some(enumerate_user_font_families(cx))
+        } else {
+            None
+        };
+        let (initial_font, _) =
+            resolve_active_ui_font(state.ui_font_family.as_deref(), available_fonts.as_deref());
+        state.theme.apply_gpui_theme(&initial_font, cx);
         window.set_rem_size(px(16.0 * state.ui_scale));
         let composer_input = cx.new(|cx| InputState::new(window, cx).placeholder("Mail… (⌘⏎)"));
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter stream…"));
         let group_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Group name (e.g. backend)"));
+        let font_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter system fonts…"));
 
         // Seed inputs from restored CompanionState BEFORE subscribing so reopening the sidebar
         // never shows an empty box over a preserved `draft_text` or `stream_search` (`H7`).
@@ -244,6 +296,14 @@ impl CompanionView {
         cx.subscribe(&search_input, |this, entity, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.state.stream_search = entity.read(cx).value().to_string();
+                cx.notify();
+            }
+        })
+        .detach();
+
+        cx.subscribe(&font_filter_input, |this, entity, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.font_filter_query = entity.read(cx).value().to_string();
                 cx.notify();
             }
         })
@@ -291,10 +351,19 @@ impl CompanionView {
             stream_handle,
             focus_handle: cx.focus_handle(),
             attention_focus_handle,
+            confirmation_focus_handle: cx.focus_handle(),
+            settings_focus_handle: cx.focus_handle(),
+            palette_focus_handle: cx.focus_handle(),
             composer_input,
             search_input,
             group_name_input,
+            font_filter_input,
+            font_filter_query: String::new(),
+            font_browser_open: false,
+            pre_settings_focus: None,
+            available_fonts,
             on_tray_sync,
+            on_fonts_sync,
             burst_ticker_running: false,
         };
         view.ensure_burst_ticker(cx);
@@ -363,6 +432,7 @@ impl CompanionView {
     fn persist_config(&mut self) {
         let mut cfg = CompanionConfig::load();
         cfg.theme = self.state.theme;
+        cfg.ui_font_family.clone_from(&self.state.ui_font_family);
         cfg.ui_scale = self.state.ui_scale;
         cfg.canvas_fps = self.state.canvas_fps;
         cfg.compact_canvas_legend = self.state.compact_canvas_legend;
@@ -375,9 +445,132 @@ impl CompanionView {
         }
     }
 
+    pub fn ensure_fonts_loaded(&mut self, cx: &App) {
+        if self.available_fonts.is_none() {
+            self.available_fonts = Some(enumerate_user_font_families(cx));
+        }
+    }
+
+    pub fn active_ui_font(&self) -> (SharedString, bool) {
+        resolve_active_ui_font(
+            self.state.ui_font_family.as_deref(),
+            self.available_fonts.as_deref(),
+        )
+    }
+
+    pub fn apply_theme_and_font(&mut self, cx: &mut Context<Self>) {
+        if self.state.ui_font_family.is_some() {
+            self.ensure_fonts_loaded(cx);
+        }
+        let (font, _) = self.active_ui_font();
+        self.state.theme.apply_gpui_theme(&font, cx);
+    }
+
+    fn capture_pre_overlay_focus(&mut self, window: &Window, cx: &App) {
+        if self.pre_settings_focus.is_some() {
+            return;
+        }
+        if self
+            .composer_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            self.pre_settings_focus = Some(self.composer_input.read(cx).focus_handle(cx));
+        } else if self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            self.pre_settings_focus = Some(self.search_input.read(cx).focus_handle(cx));
+        } else if self
+            .group_name_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            self.pre_settings_focus = Some(self.group_name_input.read(cx).focus_handle(cx));
+        }
+    }
+
+    fn restore_focus_after_overlay_dismiss(&mut self, window: &mut Window, cx: &mut App) {
+        if self.state.active_confirmation_detail.is_some() {
+            window.focus(&self.confirmation_focus_handle, cx);
+        } else if self.state.settings_open {
+            window.focus(&self.settings_focus_handle, cx);
+        } else if self.state.palette_open {
+            window.focus(&self.palette_focus_handle, cx);
+        } else if let Some(prev) = self.pre_settings_focus.take() {
+            window.focus(&prev, cx);
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Capture current background focus handle once so dismissal restores focus cleanly (`Astra M2`).
+        self.capture_pre_overlay_focus(window, cx);
+        // Refresh OS font list on each Preferences open, update app-level cache (`Astra R6 L1`),
+        // AND resync GPUI theme layers!
+        let refreshed = enumerate_user_font_families(cx);
+        if let Some(ref cb) = self.on_fonts_sync {
+            let cb_c = Arc::clone(cb);
+            cb_c(&refreshed, cx);
+        }
+        self.available_fonts = Some(refreshed);
+        let (resolved, _) = self.active_ui_font();
+        apply_ui_font_to_gpui_theme(&resolved, cx);
+        self.state.settings_open = true;
+        self.state.palette_open = false;
+        window.focus(&self.settings_focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.settings_open = false;
+        self.font_browser_open = false;
+        self.restore_focus_after_overlay_dismiss(window, cx);
+        cx.notify();
+    }
+
+    pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture_pre_overlay_focus(window, cx);
+        self.state.palette_open = true;
+        self.state.settings_open = false;
+        self.font_browser_open = false;
+        window.focus(&self.palette_focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.palette_open = false;
+        self.restore_focus_after_overlay_dismiss(window, cx);
+        cx.notify();
+    }
+
+    pub fn close_confirmation_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.active_confirmation_detail = None;
+        self.state.modal_obsolete = false;
+        self.restore_focus_after_overlay_dismiss(window, cx);
+        cx.notify();
+    }
+
+    pub fn set_ui_font_family(&mut self, family: Option<&str>, cx: &mut Context<Self>) {
+        let clean = family.and_then(sanitize_font_family);
+        if clean.is_some() {
+            self.ensure_fonts_loaded(cx);
+        }
+        self.state.ui_font_family = clean;
+        let (resolved, _) = self.active_ui_font();
+        apply_ui_font_to_gpui_theme(&resolved, cx);
+        self.persist_config();
+        cx.notify();
+    }
+
     pub fn set_theme(&mut self, theme: ThemeId, cx: &mut Context<Self>) {
         self.state.theme = theme;
-        theme.apply_gpui_theme(cx);
+        self.apply_theme_and_font(cx);
         self.persist_config();
         self.sync_tray(cx);
         cx.notify();
@@ -417,7 +610,11 @@ impl CompanionView {
     pub fn reset_visual_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let def = CompanionConfig::default();
         self.state.apply_config(&def, now_ms());
-        self.state.theme.apply_gpui_theme(cx);
+        self.font_browser_open = false;
+        self.font_filter_query.clear();
+        self.font_filter_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.apply_theme_and_font(cx);
         window.set_rem_size(px(16.0 * self.state.ui_scale));
         self.persist_config();
         self.sync_tray(cx);
@@ -576,18 +773,6 @@ impl CompanionView {
         if draft.is_empty() {
             return;
         }
-        let op_id = self
-            .state
-            .submitted_op
-            .as_ref()
-            .map(|op| op.op_id.clone())
-            .or_else(|| self.state.pending_send_op_id.clone())
-            .unwrap_or_else(|| format!("cmp-{}", Uuid::now_v7().simple()));
-        self.state
-            .begin_composer_submit(op_id.clone(), draft.clone());
-        cx.notify();
-
-        let client = self.client.clone();
         let mode = self.state.composer_mode.clone();
         let targets = self.state.target_tokens.clone();
         let expected_digest = self
@@ -595,10 +780,43 @@ impl CompanionView {
             .recipient_preview
             .as_ref()
             .map(|p| p.recipient_digest.clone());
+
+        // Astra H1 + R6 H1: NEVER reuse a prior `op_id` or overwrite `submitted_op` with modified
+        // draft, mode, target tokens, or recipient digest, AND tag every async send attempt with
+        // `(req_op_id, req_submit_gen)` so stale completions after disconnect/New-op cannot race!
+        let (op_id, req_submit_gen) = if let Some(ref sub) = self.state.submitted_op {
+            if !sub.retry_payload_matches(&draft, &mode, &targets, expected_digest.as_deref()) {
+                self.state.composer_error = Some(
+                    "Draft or recipients changed since pending op — revert to retry the same op_id, or click 'New op' to send your edit."
+                        .to_string(),
+                );
+                cx.notify();
+                return;
+            }
+            let sub_op_id = sub.op_id.clone();
+            let submit_gen = self.state.begin_composer_retry();
+            (sub_op_id, submit_gen)
+        } else {
+            let fresh_id = self
+                .state
+                .pending_send_op_id
+                .clone()
+                .unwrap_or_else(|| format!("cmp-{}", Uuid::now_v7().simple()));
+            let submit_gen = self.state.begin_composer_submit(
+                fresh_id.clone(),
+                draft.clone(),
+                expected_digest.clone(),
+            );
+            (fresh_id, submit_gen)
+        };
+        cx.notify();
+
+        let client = self.client.clone();
         let stream_h = self.stream_handle.clone();
         let composer_input = self.composer_input.clone();
 
         let submitted_draft = draft.clone();
+        let req_op_id = op_id.clone();
         let mode_for_err = mode.clone();
         let expected_targets_for_err = targets.clone();
         let expected_binding_for_err = self.state.selected_member_binding.clone();
@@ -634,6 +852,19 @@ impl CompanionView {
                     ..
                 }) => {
                     let _ = weak.update_in(cx, |this, window, cx| {
+                        if this.state.op_submit_gen != req_submit_gen
+                            || this
+                                .state
+                                .submitted_op
+                                .as_ref()
+                                .map(|o| o.op_id.as_str())
+                                != Some(req_op_id.as_str())
+                        {
+                            if let Some(ref h) = stream_h {
+                                h.request_refresh();
+                            }
+                            return;
+                        }
                         this.state.clear_composer_op_tracking();
                         // Clear draft ONLY if the user did not edit it while the send was in flight (`M7`, `R4-Low1`).
                         if this.state.draft_text.trim() == submitted_draft.trim() {
@@ -664,6 +895,19 @@ impl CompanionView {
                     ..
                 }) => {
                     let _ = weak.update_in(cx, |this, window, cx| {
+                        if this.state.op_submit_gen != req_submit_gen
+                            || this
+                                .state
+                                .submitted_op
+                                .as_ref()
+                                .map(|o| o.op_id.as_str())
+                                != Some(req_op_id.as_str())
+                        {
+                            if let Some(ref h) = stream_h {
+                                h.request_refresh();
+                            }
+                            return;
+                        }
                         this.state.clear_composer_op_tracking();
                         if this.state.draft_text.trim() == submitted_draft.trim() {
                             this.state.draft_text.clear();
@@ -689,6 +933,16 @@ impl CompanionView {
                 }
                 Ok(_) => {
                     let _ = weak.update(cx, |this, cx| {
+                        if this.state.op_submit_gen != req_submit_gen
+                            || this
+                                .state
+                                .submitted_op
+                                .as_ref()
+                                .map(|o| o.op_id.as_str())
+                                != Some(req_op_id.as_str())
+                        {
+                            return;
+                        }
                         this.state.clear_composer_op_tracking();
                         cx.notify();
                     });
@@ -713,6 +967,16 @@ impl CompanionView {
                         })
                         .await;
                     let _ = weak.update(cx, |this, cx| {
+                        if this.state.op_submit_gen != req_submit_gen
+                            || this
+                                .state
+                                .submitted_op
+                                .as_ref()
+                                .map(|o| o.op_id.as_str())
+                                != Some(req_op_id.as_str())
+                        {
+                            return;
+                        }
                         this.state.clear_composer_op_tracking();
                         // Guard against target/mode changes while the send & refresh were in flight (`Opus Low-5`).
                         if this.state.composer_mode != expected_mode_for_err
@@ -755,12 +1019,32 @@ impl CompanionView {
                 }
                 Err(ClientError::TimeoutOrUncertain { op_id: oid, reason }) => {
                     let _ = weak.update(cx, |this, cx| {
+                        if this.state.op_submit_gen != req_submit_gen
+                            || this
+                                .state
+                                .submitted_op
+                                .as_ref()
+                                .map(|o| o.op_id.as_str())
+                                != Some(req_op_id.as_str())
+                        {
+                            return;
+                        }
                         this.state.mark_send_uncertain(oid.unwrap_or(op_id), reason);
                         cx.notify();
                     });
                 }
                 Err(err) => {
                     let _ = weak.update(cx, |this, cx| {
+                        if this.state.op_submit_gen != req_submit_gen
+                            || this
+                                .state
+                                .submitted_op
+                                .as_ref()
+                                .map(|o| o.op_id.as_str())
+                                != Some(req_op_id.as_str())
+                        {
+                            return;
+                        }
                         // Preserve `submitted_op` & retry `op_id` on offline/conflict errors so a
                         // late-committing prior send can never be duplicated silently (`R7 Low 3`).
                         let keep_retry_id = matches!(
@@ -788,7 +1072,8 @@ impl CompanionView {
     }
 
     /// Checks the durable outcome of an uncertain `op_id` via `OpLookup` without double-sending,
-    /// serialized by generation token so overlapping lookups can never race or wipe a newer draft (`M4`, `M7`).
+    /// serialized by both `(op_check_gen, op_submit_gen, op_id)` so overlapping lookups or stale
+    /// completions can never race, clear a newer op, or restore an obsolete `op_id` (`M4`, `M7`, `Astra R6 H1`).
     pub fn check_uncertain_op(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.op_check_in_flight {
             return;
@@ -799,9 +1084,11 @@ impl CompanionView {
         self.state.op_check_in_flight = true;
         self.state.op_check_gen = self.state.op_check_gen.wrapping_add(1);
         let req_gen = self.state.op_check_gen;
+        let req_submit_gen = self.state.op_submit_gen;
         cx.notify();
 
         let lookup_op_id = op_id.clone();
+        let expected_op_id = op_id.clone();
         let client = self.client.clone();
         let composer_input = self.composer_input.clone();
         cx.spawn_in(window, async move |weak, cx| {
@@ -810,7 +1097,15 @@ impl CompanionView {
                 .spawn(async move { client.op_lookup(lookup_op_id) })
                 .await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                if this.state.op_check_gen != req_gen {
+                if this.state.op_check_gen != req_gen
+                    || this.state.op_submit_gen != req_submit_gen
+                    || this
+                        .state
+                        .submitted_op
+                        .as_ref()
+                        .map(|o| o.op_id.as_str())
+                        != Some(expected_op_id.as_str())
+                {
                     return;
                 }
                 this.state.op_check_in_flight = false;
@@ -880,6 +1175,7 @@ impl CompanionView {
                         // Dismiss any covering Preferences or Command Palette overlay BEFORE
                         // starting the 400ms disarm clock so the timer runs strictly while visible (`M8`).
                         this.state.settings_open = false;
+                        this.font_browser_open = false;
                         this.state.palette_open = false;
                         this.state.active_confirmation_detail = Some(detail);
                         this.state.modal_opened_at_ms = now_ms();
@@ -911,31 +1207,37 @@ impl CompanionView {
         confirmation_id: String,
         binding_sha256: String,
         decision: ConfirmationDecisionKind,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let client = self.client.clone();
         let stream_h = self.stream_handle.clone();
-        cx.spawn(async move |weak, cx| {
+        cx.spawn_in(window, async move |weak, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
                     client.confirm_decision(confirmation_id, binding_sha256, decision)
                 })
                 .await;
-            let _ = weak.update(cx, |this, cx| {
+            let _ = weak.update_in(cx, |this, window, cx| {
                 match res {
                     Ok(RpcResult::ConfirmationDecided {
                         confirmation_id: cid,
                         status,
                         ..
                     }) => {
-                        if let Some(ref mut d) = this.state.active_confirmation_detail
-                            && d.confirmation_id == cid
-                        {
-                            d.status.clone_from(&status);
-                        }
-                        if status == "denied" {
-                            this.state.active_confirmation_detail = None;
+                        let matches_active = this
+                            .state
+                            .active_confirmation_detail
+                            .as_ref()
+                            .is_some_and(|d| d.confirmation_id == cid);
+                        if matches_active {
+                            if status == "denied" {
+                                // Close strictly the matching confirmation AND restore focus (`Astra R8 M2.1`).
+                                this.close_confirmation_modal(window, cx);
+                            } else if let Some(ref mut d) = this.state.active_confirmation_detail {
+                                d.status.clone_from(&status);
+                            }
                         }
                         this.state.notice = Some(ActionNotice {
                             level: NoticeLevel::Info,
@@ -972,18 +1274,33 @@ impl CompanionView {
         .detach();
     }
 
-    pub fn revoke_confirmation(&mut self, confirmation_id: String, cx: &mut Context<Self>) {
+    pub fn revoke_confirmation(
+        &mut self,
+        confirmation_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let revoked_cid = confirmation_id.clone();
         let client = self.client.clone();
         let stream_h = self.stream_handle.clone();
-        cx.spawn(async move |weak, cx| {
+        cx.spawn_in(window, async move |weak, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move { client.revoke_confirmation(confirmation_id) })
                 .await;
-            let _ = weak.update(cx, |this, cx| {
+            let _ = weak.update_in(cx, |this, window, cx| {
                 match res {
                     Ok(_) => {
-                        this.state.active_confirmation_detail = None;
+                        // Dismiss strictly if this same confirmation is still displayed AND restore
+                        // focus cleanly via `close_confirmation_modal` (`Astra R8 M2.1`).
+                        if this
+                            .state
+                            .active_confirmation_detail
+                            .as_ref()
+                            .is_some_and(|d| d.confirmation_id == revoked_cid)
+                        {
+                            this.close_confirmation_modal(window, cx);
+                        }
                         this.state.notice = Some(ActionNotice {
                             level: NoticeLevel::Info,
                             message: "Confirmation grant revoked.".to_string(),
@@ -1700,10 +2017,12 @@ impl CompanionView {
                     .compact()
                     .tooltip("Preferences (⌘,)")
                     .label("⚙")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.settings_open = !this.state.settings_open;
-                        this.state.palette_open = false;
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.state.settings_open {
+                            this.close_settings(window, cx);
+                        } else {
+                            this.open_settings(window, cx);
+                        }
                     })),
             )
             .child(
@@ -1726,10 +2045,12 @@ impl CompanionView {
                     .xsmall()
                     .compact()
                     .label("⌘K")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.palette_open = !this.state.palette_open;
-                        this.state.settings_open = false;
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.state.palette_open {
+                            this.close_palette(window, cx);
+                        } else {
+                            this.open_palette(window, cx);
+                        }
                     })),
             );
 
@@ -2278,8 +2599,8 @@ impl CompanionView {
                                 .compact()
                                 .disabled(disabled_row || disarmed)
                                 .label("Revoke")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.revoke_confirmation(cid_rev.clone(), cx);
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.revoke_confirmation(cid_rev.clone(), window, cx);
                                 })),
                         );
                     }
@@ -3797,9 +4118,15 @@ impl CompanionView {
                 .as_ref()
                 .map_or("pending", |op| op.op_id.as_str());
             let msg = self.state.composer_error.clone().unwrap_or_else(|| {
-                format!(
-                    "Retry op {op_label} active to prevent duplicates — Send to retry or click New op."
-                )
+                if self.state.retry_payload_diverged() {
+                    format!(
+                        "Draft/recipients changed since op {op_label} — revert to retry or click New op to send edit."
+                    )
+                } else {
+                    format!(
+                        "Retry op {op_label} active to prevent duplicates — Send to retry or click New op."
+                    )
+                }
             });
             box_el = box_el.child(
                 div()
@@ -3825,9 +4152,7 @@ impl CompanionView {
                                 .compact()
                                 .label("New op")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.submitted_op = None;
-                                    this.state.pending_send_op_id = None;
-                                    this.state.pending_send_draft = None;
+                                    this.state.clear_composer_op_tracking();
                                     this.state.composer_error = None;
                                     cx.notify();
                                 })),
@@ -4318,7 +4643,9 @@ impl CompanionView {
 
         Some(
             div()
-                .id("confirmation-detail-modal")
+                // Astra M1: pin security confirmation controls & summary to guaranteed-legible
+                // System UI regardless of any decorative or symbol UI font configured by the user.
+                .font_family(SharedString::from(crate::config::SYSTEM_UI_FONT_FAMILY))
                 .occlude()
                 .absolute()
                 .inset_0()
@@ -4362,13 +4689,12 @@ impl CompanionView {
                                 .child(
                                     div().flex_shrink_0().child(
                                         Button::new("btn-close-cfm-modal")
+                                            .accessibility_id("btn-close-cfm-modal")
                                             .ghost()
                                             .compact()
                                             .label("Close")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.state.active_confirmation_detail = None;
-                                                this.state.modal_obsolete = false;
-                                                cx.notify();
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.close_confirmation_modal(window, cx);
                                             })),
                                     ),
                                 ),
@@ -4400,6 +4726,11 @@ impl CompanionView {
                                 .bg(rgb(p.bg))
                                 .border_1()
                                 .border_color(rgb(p.border))
+                                .font_family(
+                                    gpui_kit::component::Theme::global(cx)
+                                        .mono_font_family
+                                        .clone(),
+                                )
                                 .text_size(px(12.0))
                                 .text_color(rgb(p.text))
                                 .child(pretty_payload),
@@ -4440,11 +4771,12 @@ impl CompanionView {
                                             .primary()
                                             .disabled(!can_approve)
                                             .label("Approve")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.submit_confirmation_decision(
                                                     cid_app.clone(),
                                                     bind_app.clone(),
                                                     ConfirmationDecisionKind::Approve,
+                                                    window,
                                                     cx,
                                                 );
                                             })),
@@ -4455,11 +4787,12 @@ impl CompanionView {
                                             .danger()
                                             .disabled(!can_deny)
                                             .label("Deny")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.submit_confirmation_decision(
                                                     cid_deny.clone(),
                                                     bind_deny.clone(),
                                                     ConfirmationDecisionKind::Deny,
+                                                    window,
                                                     cx,
                                                 );
                                             })),
@@ -4478,13 +4811,18 @@ impl CompanionView {
                                             .danger()
                                             .disabled(!can_revoke)
                                             .label("Revoke Grant")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.revoke_confirmation(cid_rev.clone(), cx);
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.revoke_confirmation(
+                                                    cid_rev.clone(),
+                                                    window,
+                                                    cx,
+                                                );
                                             })),
                                     )
                                 }),
                         ),
-                ),
+                )
+                .focus_trap("confirmation-detail-modal", &self.confirmation_focus_handle),
         )
     }
 
@@ -4495,6 +4833,7 @@ impl CompanionView {
         p: ThemePalette,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
+        const MAX_SHOWN_FONTS: usize = 60;
         if !self.state.settings_open {
             return None;
         }
@@ -4606,9 +4945,146 @@ impl CompanionView {
         let compact_legend = self.state.compact_canvas_legend;
         let canvas_shown = !self.state.canvas_collapsed;
 
+        // UI Font Picker (`System` + installed curated presets + searchable full system font list).
+        let (_, font_missing_fallback) = self.active_ui_font();
+        let active_font_label = self.state.ui_font_family.as_deref().unwrap_or("System UI");
+        let installed_fonts: &[String] = self.available_fonts.as_deref().unwrap_or(&[]);
+        let curated_fonts = curated_installed_ui_fonts(installed_fonts);
+        let mut font_presets = div().flex().flex_wrap().items_center().gap_1();
+        {
+            let sys_active = self.state.ui_font_family.is_none();
+            let mut sb = Button::new("btn-font-system")
+                .accessibility_id("btn-font-system")
+                .xsmall()
+                .compact()
+                .label("System")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_ui_font_family(None, cx);
+                }));
+            sb = if sys_active {
+                sb.primary()
+            } else {
+                sb.outline()
+            };
+            font_presets = font_presets.child(
+                div()
+                    .font_family(SharedString::from(crate::config::SYSTEM_UI_FONT_FAMILY))
+                    .child(sb),
+            );
+        }
+        for (idx, fam) in curated_fonts.iter().enumerate() {
+            let fam_c = fam.clone();
+            let active = self.state.ui_font_family.as_deref() == Some(fam.as_str());
+            let mut fb = Button::new(SharedString::from(format!("btn-font-preset-{idx}")))
+                .accessibility_id(SharedString::from(format!("btn-font-preset-{idx}")))
+                .xsmall()
+                .compact()
+                .label(fam.clone())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_ui_font_family(Some(fam_c.as_str()), cx);
+                }));
+            fb = if active { fb.primary() } else { fb.outline() };
+            font_presets =
+                font_presets.child(div().font_family(SharedString::from(fam.clone())).child(fb));
+        }
+        // If the user picked a non-curated installed font, show it as an active pill right here.
+        if let Some(ref selected_fam) = self.state.ui_font_family
+            && !font_missing_fallback
+            && !curated_fonts.iter().any(|c| c == selected_fam)
+        {
+            let sel_c = selected_fam.clone();
+            font_presets = font_presets.child(
+                div().font_family(SharedString::from(sel_c.clone())).child(
+                    Button::new("btn-font-active-custom")
+                        .accessibility_id("btn-font-active-custom")
+                        .primary()
+                        .xsmall()
+                        .compact()
+                        .label(sel_c),
+                ),
+            );
+        }
+
+        let font_browser_open = self.font_browser_open;
+        let query_lower = self.font_filter_query.trim().to_ascii_lowercase();
+        let filtered_fonts: Vec<&String> = installed_fonts
+            .iter()
+            .filter(|f| query_lower.is_empty() || f.to_ascii_lowercase().contains(&query_lower))
+            .collect();
+        let total_filtered_fonts = filtered_fonts.len();
+        let mut font_list_rows = div().flex().flex_col().gap_0p5();
+        for (idx, fam) in filtered_fonts.iter().take(MAX_SHOWN_FONTS).enumerate() {
+            let fam_c = (*fam).clone();
+            let active = self.state.ui_font_family.as_deref() == Some(fam.as_str());
+            let row_text = if active {
+                format!("✓ {fam}")
+            } else {
+                (*fam).clone()
+            };
+            let mut row_btn = Button::new(SharedString::from(format!("btn-font-item-{idx}")))
+                .accessibility_id(SharedString::from(format!("btn-font-item-{idx}")))
+                .accessibility_label((*fam).clone())
+                .w_full()
+                .xsmall()
+                .compact()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_left()
+                        .child(row_text),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_ui_font_family(Some(fam_c.as_str()), cx);
+                }));
+            row_btn = if active {
+                row_btn.primary()
+            } else {
+                row_btn.ghost()
+            };
+            font_list_rows = font_list_rows.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .font_family(SharedString::from((*fam).clone()))
+                    .child(row_btn),
+            );
+        }
+        if total_filtered_fonts == 0 {
+            font_list_rows = font_list_rows.child(
+                div()
+                    .px_1()
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child(if installed_fonts.is_empty() {
+                        "No additional system fonts reported by platform."
+                    } else {
+                        "No installed font matches filter."
+                    }),
+            );
+        } else if total_filtered_fonts > MAX_SHOWN_FONTS {
+            font_list_rows = font_list_rows.child(
+                div()
+                    .px_1()
+                    .py_0p5()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child(format!(
+                        "Showing {MAX_SHOWN_FONTS} of {total_filtered_fonts} fonts — type above to filter"
+                    )),
+            );
+        }
+
         Some(
             div()
-                .id("settings-modal")
+                // Astra M1: pin Preferences recovery chrome (`System`, `Reset Defaults`, `Done`,
+                // filter input) to System UI so a user can NEVER lose legibility of font recovery
+                // controls; each font preset and browser item still previews its own typeface!
+                .font_family(SharedString::from(crate::config::SYSTEM_UI_FONT_FAMILY))
                 .occlude()
                 .absolute()
                 .inset_0()
@@ -4660,9 +5136,8 @@ impl CompanionView {
                                             .xsmall()
                                             .compact()
                                             .label("Done")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.state.settings_open = false;
-                                                cx.notify();
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.close_settings(window, cx);
                                             })),
                                     ),
                                 ),
@@ -4737,6 +5212,110 @@ impl CompanionView {
                                                 ),
                                         )
                                         .child(scale_presets),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(p.muted))
+                                                        .child(Label::new(format!(
+                                                            "UI FONT · {}",
+                                                            sanitize_inline_text(active_font_label)
+                                                        ))),
+                                                )
+                                                .child(
+                                                    div().flex_shrink_0().child(
+                                                        Button::new("btn-toggle-font-browser")
+                                                            .accessibility_id(
+                                                                "btn-toggle-font-browser",
+                                                            )
+                                                            .outline()
+                                                            .xsmall()
+                                                            .compact()
+                                                            .label(if font_browser_open {
+                                                                "Hide Fonts ▴".to_string()
+                                                            } else {
+                                                                format!(
+                                                                    "All Fonts ({}) ▾",
+                                                                    installed_fonts.len()
+                                                                )
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.ensure_fonts_loaded(cx);
+                                                                    this.font_browser_open =
+                                                                        !this.font_browser_open;
+                                                                    if this.font_browser_open {
+                                                                        this.font_filter_input
+                                                                            .update(cx, |inp, cx| {
+                                                                                inp.focus(
+                                                                                    window, cx,
+                                                                                );
+                                                                            });
+                                                                    } else {
+                                                                        window.focus(
+                                                                            &this.settings_focus_handle,
+                                                                            cx,
+                                                                        );
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    ),
+                                                ),
+                                        )
+                                        .when(font_missing_fallback, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(p.attention_text))
+                                                    .child(format!(
+                                                        "Saved font '{}' not installed — using System UI",
+                                                        sanitize_inline_text(active_font_label)
+                                                    )),
+                                            )
+                                        })
+                                        .child(font_presets)
+                                        .when(font_browser_open, |el| {
+                                            el.child(
+                                                div()
+                                                    .mt_0p5()
+                                                    .p_1p5()
+                                                    .rounded_sm()
+                                                    .bg(rgb(p.bg))
+                                                    .border_1()
+                                                    .border_color(rgb(p.border))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(
+                                                        Input::new(&self.font_filter_input)
+                                                            .xsmall(),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("settings-font-list")
+                                                            .max_h(px(148.0))
+                                                            .overflow_y_scroll()
+                                                            .child(font_list_rows),
+                                                    ),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -4874,7 +5453,8 @@ impl CompanionView {
                                     ),
                                 ),
                         ),
-                ),
+                )
+                .focus_trap("settings-modal", &self.settings_focus_handle),
         )
     }
 
@@ -4896,11 +5476,9 @@ impl CompanionView {
                 Button::new("pal-open-settings")
                     .ghost()
                     .small()
-                    .label("Preferences… (UI Scale, Theme, 120fps)  ⌘,")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.palette_open = false;
-                        this.state.settings_open = true;
-                        cx.notify();
+                    .label("Preferences… (Scale, Font, Theme, 120fps)  ⌘,")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_settings(window, cx);
                     })),
             )
             .child(
@@ -4912,8 +5490,8 @@ impl CompanionView {
                     } else {
                         "Pause Yard Delivery"
                     })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.palette_open = false;
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_palette(window, cx);
                         this.toggle_pause(cx);
                     })),
             )
@@ -4926,8 +5504,8 @@ impl CompanionView {
                     } else {
                         "Mute Human Alerts"
                     })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.palette_open = false;
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_palette(window, cx);
                         this.toggle_mute(cx);
                     })),
             )
@@ -4936,10 +5514,9 @@ impl CompanionView {
                     .ghost()
                     .small()
                     .label("Resync WatchSnapshot")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.palette_open = false;
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_palette(window, cx);
                         this.request_gap_resync();
-                        cx.notify();
                     })),
             );
         for t in ThemeId::ALL {
@@ -4956,8 +5533,8 @@ impl CompanionView {
                             ""
                         }
                     ))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.palette_open = false;
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_palette(window, cx);
                         this.set_theme(t, cx);
                     })),
             );
@@ -4965,7 +5542,6 @@ impl CompanionView {
 
         Some(
             div()
-                .id("command-palette-overlay")
                 .occlude()
                 .absolute()
                 .inset_0()
@@ -5001,17 +5577,18 @@ impl CompanionView {
                                 )
                                 .child(
                                     Button::new("btn-close-palette")
+                                        .accessibility_id("btn-close-palette")
                                         .ghost()
                                         .compact()
                                         .label("Esc")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.state.palette_open = false;
-                                            cx.notify();
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_palette(window, cx);
                                         })),
                                 ),
                         )
                         .child(list),
-                ),
+                )
+                .focus_trap("command-palette-overlay", &self.palette_focus_handle),
         )
     }
 }
@@ -5020,26 +5597,42 @@ impl Render for CompanionView {
     #[allow(clippy::too_many_lines)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(px(16.0 * self.state.ui_scale));
-        // While a confirmation modal is presented, move focus off ALL background text inputs
-        // (Composer, Stream filter, Group name) so stray typing cannot leak behind the modal (`R7 Low 4`).
-        if self.state.active_confirmation_detail.is_some()
-            && (self
-                .composer_input
+        if (self.state.settings_open || self.state.ui_font_family.is_some())
+            && self.available_fonts.is_none()
+        {
+            self.ensure_fonts_loaded(cx);
+            let (resolved, _) = self.active_ui_font();
+            apply_ui_font_to_gpui_theme(&resolved, cx);
+        }
+        let (active_ui_font, _) = self.active_ui_font();
+        // Enforce strict modal focus containment (`R7 Low 4`, `Astra M2`, `Astra R6 M2`):
+        // Each overlay (`confirmation-detail-modal`, `settings-modal`, `command-palette-overlay`)
+        // installs a GPUI `focus_trap(...)` so Tab/Shift-Tab cycles strictly inside the active
+        // modal AND focus is moved into the active trap whenever an overlay opens!
+        if self.state.active_confirmation_detail.is_some() {
+            if !self.confirmation_focus_handle.contains_focused(window, cx) {
+                // Capture any previously focused background input BEFORE moving focus into the
+                // confirmation trap so Close / Esc / Deny / Revoke restore it (`Astra R8 M2.1`).
+                self.capture_pre_overlay_focus(window, cx);
+                window.focus(&self.confirmation_focus_handle, cx);
+            }
+        } else if self.state.settings_open {
+            let filter_focused = self
+                .font_filter_input
                 .read(cx)
                 .focus_handle(cx)
-                .is_focused(window)
-                || self
-                    .search_input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window)
-                || self
-                    .group_name_input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window))
+                .is_focused(window);
+            let allowed = if filter_focused {
+                self.font_browser_open
+            } else {
+                self.settings_focus_handle.contains_focused(window, cx)
+            };
+            if !allowed {
+                window.focus(&self.settings_focus_handle, cx);
+            }
+        } else if self.state.palette_open && !self.palette_focus_handle.contains_focused(window, cx)
         {
-            window.focus(&self.focus_handle, cx);
+            window.focus(&self.palette_focus_handle, cx);
         }
         let p = self.state.theme.palette();
         let win_w = f32::from(window.viewport_size().width);
@@ -5050,41 +5643,54 @@ impl Render for CompanionView {
             .id("callyard-companion-root")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &TabRoster, _, cx| {
-                if this.state.active_confirmation_detail.is_some() {
+                if this.state.active_confirmation_detail.is_some()
+                    || this.state.settings_open
+                    || this.state.palette_open
+                {
                     return;
                 }
                 this.state.active_tab = ActiveTab::Roster;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TabStream, _, cx| {
-                if this.state.active_confirmation_detail.is_some() {
+                if this.state.active_confirmation_detail.is_some()
+                    || this.state.settings_open
+                    || this.state.palette_open
+                {
                     return;
                 }
                 this.state.active_tab = ActiveTab::Stream;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TabGraph, _, cx| {
-                if this.state.active_confirmation_detail.is_some() {
+                if this.state.active_confirmation_detail.is_some()
+                    || this.state.settings_open
+                    || this.state.palette_open
+                {
                     return;
                 }
                 this.state.active_tab = ActiveTab::Graph;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &TogglePalette, _, cx| {
+            .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
                 if this.state.active_confirmation_detail.is_some() {
                     return;
                 }
-                this.state.palette_open = !this.state.palette_open;
-                this.state.settings_open = false;
-                cx.notify();
+                if this.state.palette_open {
+                    this.close_palette(window, cx);
+                } else {
+                    this.open_palette(window, cx);
+                }
             }))
-            .on_action(cx.listener(|this, _: &ToggleSettings, _, cx| {
+            .on_action(cx.listener(|this, _: &ToggleSettings, window, cx| {
                 if this.state.active_confirmation_detail.is_some() {
                     return;
                 }
-                this.state.settings_open = !this.state.settings_open;
-                this.state.palette_open = false;
-                cx.notify();
+                if this.state.settings_open {
+                    this.close_settings(window, cx);
+                } else {
+                    this.open_settings(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
                 let next = this.state.ui_scale + 0.05;
@@ -5145,23 +5751,24 @@ impl Render for CompanionView {
                     this.reorder_member(&cid, 1, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &DismissOverlay, _, cx| {
+            .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
                 if this.state.active_confirmation_detail.is_some() {
-                    this.state.active_confirmation_detail = None;
-                    this.state.modal_obsolete = false;
+                    this.close_confirmation_modal(window, cx);
                 } else if this.state.palette_open {
-                    this.state.palette_open = false;
+                    this.close_palette(window, cx);
                 } else if this.state.settings_open {
-                    this.state.settings_open = false;
+                    this.close_settings(window, cx);
                 } else if this.state.group_dialog.is_some() {
                     this.state.group_dialog = None;
+                    cx.notify();
                 } else if this.state.inspected.is_some() {
                     this.state.inspected = None;
+                    cx.notify();
                 }
-                cx.notify();
             }))
             .relative()
             .size_full()
+            .font_family(active_ui_font)
             .bg(rgb(p.bg))
             .text_color(rgb(p.text))
             .flex()

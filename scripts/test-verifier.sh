@@ -1999,6 +1999,7 @@ results = [
             "review_armed_in_screenshot_verified": True,
             "disarm_transition_before_and_after_verified": True,
             "modal_approve_deny_disarm_verified": True,
+            "ui_font_picker_verified": True,
             "accesskit_narrow_button_count": 53,
             "accesskit_wide_button_count": 60,
             "accesskit_compact_button_count": 51,
@@ -2057,6 +2058,16 @@ report = {
             "deny_mid_200ms_still_disabled": True,
             "approve_after_enabled": True,
             "deny_after_enabled": True,
+        },
+        "ui_font_picker": {
+            "discovered_font_count": 280,
+            "prefs_130_bounds_verified": True,
+            "browser_scrolled": True,
+            "browser_filtered_and_picked": True,
+            "picked_font_family": "Menlo",
+            "restored_label_observed": True,
+            "reset_cleared": True,
+            "reset_label_observed": True,
         },
         "screenshot_sha256": {
             "shot-narrow-obsidian.png": png_sha,
@@ -2177,6 +2188,14 @@ assert_m45a_mutation_fails "modal-disarm-mid-200ms-false" 0 \
   'import pathlib; p=pathlib.Path("docs/evidence/M4.5a/live-companion-phase-a.md"); p.write_text(p.read_text().replace("\"approve_mid_200ms_still_disabled\": true", "\"approve_mid_200ms_still_disabled\": false"))'
 assert_m45a_mutation_fails "modal-disarm-deny-not-enabled" 0 \
   'import pathlib; p=pathlib.Path("docs/evidence/M4.5a/live-companion-phase-a.md"); p.write_text(p.read_text().replace("\"deny_after_enabled\": true", "\"deny_after_enabled\": false"))'
+assert_m45a_mutation_fails "ui-font-picker-false" 0 \
+  'import json; p="docs/evidence/M4.5a/live-results.json"; d=json.load(open(p)); d[2]["observations"]["ui_font_picker_verified"]=False; json.dump(d,open(p,"w"))'
+assert_m45a_mutation_fails "ui-font-restored-label-false" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5a/live-companion-phase-a.md"); p.write_text(p.read_text().replace("\"restored_label_observed\": true", "\"restored_label_observed\": false"))'
+assert_m45a_mutation_fails "ui-font-browser-scroll-false" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5a/live-companion-phase-a.md"); p.write_text(p.read_text().replace("\"browser_scrolled\": true", "\"browser_scrolled\": false"))'
+assert_m45a_mutation_fails "ui-font-wrong-picked-family" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5a/live-companion-phase-a.md"); p.write_text(p.read_text().replace("\"picked_font_family\": \"Menlo\"", "\"picked_font_family\": \"OtherFont\""))'
 
 M45A_LEAK="$TMP_WORK/m45a-redaction-leak"
 rm -rf "$M45A_LEAK"

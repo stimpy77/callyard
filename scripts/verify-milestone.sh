@@ -2786,6 +2786,7 @@ required_bool_obs = {
         "review_armed_in_screenshot_verified",
         "disarm_transition_before_and_after_verified",
         "modal_approve_deny_disarm_verified",
+        "ui_font_picker_verified",
     ),
 }
 
@@ -2942,6 +2943,21 @@ if (
     or modal_disarm_t.get("deny_after_enabled") is not True
 ):
     die(f"case3_trace.modal_disarm_transition must prove before, mid-200ms, and after 400ms disarm on Approve & Deny (M10): {modal_disarm_t!r}")
+font_picker_t = c3_trace.get("ui_font_picker")
+if (
+    not isinstance(font_picker_t, dict)
+    or not isinstance(font_picker_t.get("discovered_font_count"), int)
+    or isinstance(font_picker_t.get("discovered_font_count"), bool)
+    or font_picker_t.get("discovered_font_count", 0) < 10
+    or font_picker_t.get("prefs_130_bounds_verified") is not True
+    or font_picker_t.get("browser_scrolled") is not True
+    or font_picker_t.get("browser_filtered_and_picked") is not True
+    or font_picker_t.get("picked_font_family") != "Menlo"
+    or font_picker_t.get("restored_label_observed") is not True
+    or font_picker_t.get("reset_cleared") is not True
+    or font_picker_t.get("reset_label_observed") is not True
+):
+    die(f"case3_trace.ui_font_picker must prove enumeration, 130%/310x640 bounds, browser scroll, filter+pick, restored label, and reset (Astra M3): {font_picker_t!r}")
 shot_shas = c3_trace.get("screenshot_sha256")
 if not isinstance(shot_shas, dict):
     die("case3_trace.screenshot_sha256 missing or non-object")

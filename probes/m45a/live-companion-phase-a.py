@@ -1174,11 +1174,22 @@ def run_driver_session(
                 replies.append(json.loads(line))
             except json.JSONDecodeError:
                 pass
-    if not replies:
+    if res.returncode != 0:
         raise RuntimeError(
-            f"GPUI_KIT_DRIVER produced zero JSON replies (rc={res.returncode}): stderr={res.stderr}"
+            f"GPUI_KIT_DRIVER exited non-zero (rc={res.returncode}): stdout={res.stdout} stderr={res.stderr}"
         )
-    return replies
+    expected_replies = len(commands) + 1  # Every command PLUS the trailing `quit` ack (`Astra R6 M3`).
+    if len(replies) != expected_replies:
+        raise RuntimeError(
+            f"GPUI_KIT_DRIVER returned unexpected reply count ({len(replies)} != {expected_replies}): stdout={res.stdout} stderr={res.stderr}"
+        )
+    for idx, rep in enumerate(replies):
+        if rep.get("ok") is False:
+            cmd_label = commands[idx] if idx < len(commands) else "quit"
+            raise RuntimeError(
+                f"GPUI_KIT_DRIVER command #{idx} ({cmd_label!r}) failed: {rep!r}"
+            )
+    return replies[: len(commands)]
 
 
 def run_case_3(prov: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1433,6 +1444,126 @@ def run_case_3(prov: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
             and modal_deny_after_enabled
         )
 
+        # 7. Interactive UI Font Picker verification in Preferences (isolated temp config, zero HOME writes!
+        #    Astra M3: exercises real font enumeration, browser scroll, auto-focused filter typing,
+        #    font selection, fresh-process label restoration, horizontal+vertical 130%/310x640 bounds,
+        #    and Reset Defaults label + config cleanup!)
+        cfg_font = tmp_root / "cfg-font.json"
+        cfg_font.write_text(
+            json.dumps(
+                {
+                    "theme": "switchboard_obsidian",
+                    "ui_scale": 1.30,
+                    "window_width": 310.0,
+                    "window_height": 640.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        env_font = strip_agent_env()
+        env_font["CALLYARD_COMPANION_CONFIG"] = str(cfg_font)
+        env_font["CALLYARD_DRIVER_MOCK_SNAPSHOT"] = str(mock_snap_path)
+        replies_font = run_driver_session(
+            env_font,
+            [
+                "wait 140",
+                "frame 4",
+                "click id:btn-open-settings",
+                "wait 120",
+                "frame 4",
+                "find role:button",
+                "click id:btn-toggle-font-browser",
+                "wait 120",
+                "frame 4",
+                "find id:btn-font-item-0",
+                "scroll id:btn-font-item-0 0 -160",
+                "wait 80",
+                "frame 4",
+                "find id:btn-font-item-0",
+                "type menlo",
+                "wait 80",
+                "frame 4",
+                "find id:btn-font-item-0",
+                "click id:btn-font-item-0",
+                "wait 80",
+                "frame 4",
+            ],
+            "310x640",
+        )
+        font_prefs_btns = replies_font[5].get("elements", [])
+        all_fonts_label = next(
+            (str(b.get("label") or "") for b in font_prefs_btns if str(b.get("label") or "").startswith("All Fonts (")),
+            "",
+        )
+        m_fcount = re.search(r"All Fonts \((\d+)\)", all_fonts_label)
+        discovered_font_count = int(m_fcount.group(1)) if m_fcount else 0
+
+        # Confirm 130% scale at 310x640 keeps Done and Reset Defaults strictly inside horizontal & vertical bounds!
+        done_in_vp, _ = button_in_viewport(font_prefs_btns, "Done", 310.0, 640.0)
+        reset_in_vp, _ = button_in_viewport(font_prefs_btns, "Reset Defaults", 310.0, 640.0)
+        prefs_130_bounds_verified = done_in_vp and reset_in_vp
+
+        # Confirm real scrolling moved `btn-font-item-0` vertically inside the scrollable font list!
+        before_el = (replies_font[9].get("elements") or [None])[0]
+        after_el = (replies_font[13].get("elements") or [None])[0]
+        scroll_before_y = float((before_el.get("bounds") or {}).get("y", 0.0)) if isinstance(before_el, dict) else None
+        scroll_after_y = float((after_el.get("bounds") or {}).get("y", 0.0)) if isinstance(after_el, dict) else None
+        browser_scrolled = (
+            scroll_before_y is not None
+            and scroll_after_y is not None
+            and scroll_after_y < scroll_before_y - 20.0
+        )
+
+        # Confirm typing "menlo" into the auto-focused filter narrowed `btn-font-item-0` to Menlo and clicking persisted it!
+        filtered_el = (replies_font[17].get("elements") or [None])[0]
+        filtered_has_menlo = isinstance(filtered_el, dict) and str(filtered_el.get("label") or "") == "Menlo"
+        saved_after_pick = json.loads(cfg_font.read_text(encoding="utf-8"))
+        picked_font_family = saved_after_pick.get("ui_font_family")
+        browser_filtered_and_picked = filtered_has_menlo and picked_font_family == "Menlo"
+
+        # Now launch a FRESH driver process with the persisted config and verify BOTH:
+        # (a) live UI restores and renders `UI FONT · Menlo` label, and
+        # (b) clicking Reset Defaults clears config AND live UI renders `UI FONT · System UI`!
+        replies_restore = run_driver_session(
+            env_font,
+            [
+                "wait 140",
+                "frame 4",
+                "click id:btn-open-settings",
+                "wait 120",
+                "frame 4",
+                "find role:label",
+                "click id:btn-settings-reset",
+                "wait 80",
+                "frame 4",
+                "find role:label",
+            ],
+            "360x680",
+        )
+        restored_labels = [
+            str(el.get("value") or el.get("label") or "")
+            for el in replies_restore[5].get("elements", [])
+            if el.get("visible") is True
+        ]
+        reset_labels = [
+            str(el.get("value") or el.get("label") or "")
+            for el in replies_restore[9].get("elements", [])
+            if el.get("visible") is True
+        ]
+        restored_label_observed = any("UI FONT · Menlo" in v for v in restored_labels)
+        reset_label_observed = any("UI FONT · System UI" in v for v in reset_labels)
+        saved_after_reset = json.loads(cfg_font.read_text(encoding="utf-8"))
+        reset_cleared = "ui_font_family" not in saved_after_reset
+        ui_font_picker_verified = (
+            discovered_font_count >= 10
+            and prefs_130_bounds_verified
+            and browser_scrolled
+            and browser_filtered_and_picked
+            and restored_label_observed
+            and reset_cleared
+            and reset_label_observed
+        )
+
         # M5 + M12: Verify key Composer `Send Operator Mail` button is strictly inside EVERY viewport!
         narrow_send_ok, narrow_send_bounds = button_in_viewport(narrow_buttons, "Send Operator Mail", 360.0, 680.0)
         wide_send_ok, wide_send_bounds = button_in_viewport(wide_buttons, "Send Operator Mail", 780.0, 680.0)
@@ -1465,6 +1596,7 @@ def run_case_3(prov: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
             "review_armed_in_screenshot_verified": review_armed_verified,
             "disarm_transition_before_and_after_verified": disarm_transition_before_and_after_verified,
             "modal_approve_deny_disarm_verified": modal_approve_deny_disarm_verified,
+            "ui_font_picker_verified": ui_font_picker_verified,
             "accesskit_narrow_button_count": len(narrow_buttons),
             "accesskit_wide_button_count": len(wide_buttons),
             "accesskit_compact_button_count": len(compact_buttons),
@@ -1493,6 +1625,16 @@ def run_case_3(prov: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
                 "compact_310x640": compact_send_bounds,
                 "untrusted_380x640": untrusted_send_bounds,
             },
+            "ui_font_picker": {
+                "discovered_font_count": discovered_font_count,
+                "prefs_130_bounds_verified": prefs_130_bounds_verified,
+                "browser_scrolled": browser_scrolled,
+                "browser_filtered_and_picked": browser_filtered_and_picked,
+                "picked_font_family": picked_font_family,
+                "restored_label_observed": restored_label_observed,
+                "reset_cleared": reset_cleared,
+                "reset_label_observed": reset_label_observed,
+            },
             "screenshot_sha256": screenshot_sha256,
             "untrusted_labels": untrusted_labels[:15],
             "screenshots": [
@@ -1513,6 +1655,7 @@ def run_case_3(prov: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
             and review_armed_verified
             and disarm_transition_before_and_after_verified
             and modal_approve_deny_disarm_verified
+            and ui_font_picker_verified
         ):
             raise RuntimeError(f"Case 3 failed: obs={obs} trace={trace}")
         if len(narrow_buttons) < 8 or len(wide_buttons) < 10:

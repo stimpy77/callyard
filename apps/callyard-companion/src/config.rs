@@ -11,10 +11,70 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 use crate::theme::ThemeId;
+
+/// Deserializes `ui_font_family` leniently so a malformed non-string value (e.g. number, array,
+/// or object in a hand-edited `companion.json`) degrades to `None` without wiping unrelated
+/// user preferences (`Astra L2`).
+fn deserialize_optional_font_family<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(serde_json::Value::String(s)) => sanitize_font_family(&s),
+        _ => None,
+    })
+}
+
+/// Virtual GPUI font family representing the platform's default UI typeface.
+pub const SYSTEM_UI_FONT_FAMILY: &str = ".SystemUIFont";
+
+/// Maximum accepted UTF-8 byte length for a persisted font family name.
+pub const MAX_FONT_FAMILY_LEN: usize = 128;
+
+/// Sanitizes a configured or user-supplied UI font family name.
+///
+/// Rejects empty strings, `.SystemUIFont` (normalized to `None`), hidden `.`-prefixed system
+/// CoreText faces, excessively long strings, and control/bidi/invisible formatting characters so
+/// a malformed `companion.json` can never inject invisible characters or hidden private faces.
+pub fn sanitize_font_family(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == SYSTEM_UI_FONT_FAMILY
+        || trimmed.starts_with('.')
+        || trimmed.len() > MAX_FONT_FAMILY_LEN
+    {
+        return None;
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{0085}'
+                    | '\u{00AD}'
+                    | '\u{034F}'
+                    | '\u{061C}'
+                    | '\u{115F}'..='\u{1160}'
+                    | '\u{180B}'..='\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{3164}'
+                    | '\u{FE00}'..='\u{FE0F}'
+                    | '\u{FEFF}'
+                    | '\u{FFA0}'
+                    | '\u{FFF9}'..='\u{FFFB}'
+                    | '\u{E0000}'..='\u{E01EF}'
+            )
+    }) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
 
 /// Persisted UI preferences for Callyard Companion.
 #[allow(clippy::struct_excessive_bools)]
@@ -22,6 +82,13 @@ use crate::theme::ThemeId;
 pub struct CompanionConfig {
     #[serde(default)]
     pub theme: ThemeId,
+    /// Optional user-selected UI font family (`None` = OS default `.SystemUIFont`).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_font_family",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ui_font_family: Option<String>,
     /// Precision UI scale factor applied via GPUI `window.set_rem_size(16.0 * ui_scale)`.
     /// Defaults to `0.78` (crisp high-DPI Retina HUD density); configurable live in GUI Settings (`0.65..=1.30`).
     #[serde(default = "default_ui_scale")]
@@ -82,6 +149,7 @@ impl Default for CompanionConfig {
     fn default() -> Self {
         Self {
             theme: ThemeId::default(),
+            ui_font_family: None,
             ui_scale: default_ui_scale(),
             canvas_fps: default_canvas_fps(),
             compact_canvas_legend: true,
@@ -125,6 +193,7 @@ impl CompanionConfig {
             return Self::default();
         };
         let mut cfg = serde_json::from_str::<Self>(&raw).unwrap_or_default();
+        cfg.ui_font_family = cfg.ui_font_family.as_deref().and_then(sanitize_font_family);
         cfg.ui_scale = if cfg.ui_scale.is_finite() {
             cfg.ui_scale.clamp(0.65, 1.30)
         } else {
@@ -222,6 +291,7 @@ mod tests {
 
         let cfg = CompanionConfig {
             theme: ThemeId::DraftingVellum,
+            ui_font_family: Some("Avenir Next".to_string()),
             ui_scale: 0.90,
             canvas_fps: 120,
             compact_canvas_legend: false,
@@ -234,6 +304,22 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("ser");
         let parsed: CompanionConfig = serde_json::from_str(&json).expect("de");
         assert_eq!(parsed, cfg);
+
+        // Sanitizer rejects hidden private macOS faces, control/bidi chars, and normalizes `.SystemUIFont`.
+        assert_eq!(
+            sanitize_font_family("  DIN Alternate  ").as_deref(),
+            Some("DIN Alternate")
+        );
+        assert_eq!(sanitize_font_family(""), None);
+        assert_eq!(sanitize_font_family("   "), None);
+        assert_eq!(sanitize_font_family(SYSTEM_UI_FONT_FAMILY), None);
+        assert_eq!(sanitize_font_family(".Al Bayan PUA"), None);
+        assert_eq!(sanitize_font_family("Inter\nInjected"), None);
+        assert_eq!(sanitize_font_family("Inter\u{202E}Spoof"), None);
+        assert_eq!(
+            sanitize_font_family(&"A".repeat(MAX_FONT_FAMILY_LEN + 1)),
+            None
+        );
 
         // Save to an explicit temp path and verify private 0600 permissions + atomic replace (`L1`).
         let tmp_dir = env::temp_dir().join(format!(
@@ -257,7 +343,18 @@ mod tests {
         )
         .expect("legacy de");
         assert!((legacy.ui_scale - DEFAULT_UI_SCALE).abs() < f32::EPSILON);
+        assert_eq!(legacy.ui_font_family, None);
         assert_eq!(legacy.canvas_fps, 120);
+
+        // Astra L2: malformed non-string `ui_font_family` MUST NOT reset unrelated preferences!
+        let malformed_font: CompanionConfig = serde_json::from_str(
+            r#"{"theme":"drafting_vellum","ui_font_family":12345,"ui_scale":1.10,"canvas_fps":60}"#,
+        )
+        .expect("lenient font de");
+        assert_eq!(malformed_font.theme, ThemeId::DraftingVellum);
+        assert_eq!(malformed_font.ui_font_family, None);
+        assert!((malformed_font.ui_scale - 1.10).abs() < f32::EPSILON);
+        assert_eq!(malformed_font.canvas_fps, 60);
         assert!(legacy.compact_canvas_legend);
         assert_eq!(legacy.reduce_motion_override, None);
         assert_eq!(normalize_canvas_fps(144), 120);

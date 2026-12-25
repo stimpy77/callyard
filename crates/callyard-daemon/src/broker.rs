@@ -7010,15 +7010,25 @@ impl Broker {
 
         // Measure the EXACT serialized `RpcResponse::WatchSnapshot` frame outside the store lock
         // and trim chunk-wise until strictly `<= 768 KiB` while preserving every authoritative
-        // `total_*` and `attention_total_count` counter (`Astra M3`, `Opus Low-8`).
+        // `total_*` and `attention_total_count` counter (`Astra M3`, `Opus Low-8`, `Astra L4`).
         let max_wire_bytes = callyard_store::MAX_WATCH_SNAPSHOT_TOTAL_BYTES;
         let op_id_owned = req_op_id.map(ToString::to_string);
+        let measure_snapshot =
+            |candidate: &callyard_protocol::WatchSnapshot| -> Result<usize, RpcError> {
+                serde_json::to_vec(&RpcResponse::success(
+                    op_id_owned.clone(),
+                    RpcResult::WatchSnapshot(Box::new(candidate.clone())),
+                ))
+                .map(|v| v.len())
+                .map_err(|e| {
+                    RpcError::new(
+                        ErrorCode::Internal,
+                        format!("failed measuring WatchSnapshot wire size: {e}"),
+                    )
+                })
+            };
         loop {
-            let wire_len = serde_json::to_vec(&RpcResponse::success(
-                op_id_owned.clone(),
-                RpcResult::WatchSnapshot(Box::new(snap.clone())),
-            ))
-            .map_or(0, |v| v.len());
+            let wire_len = measure_snapshot(&snap)?;
             if wire_len <= max_wire_bytes {
                 break;
             }
@@ -7095,14 +7105,26 @@ impl Broker {
                     .truncate(snap.members.len().saturating_sub(drop_n));
                 snap.members_truncated = true;
             } else if snap.paused_reason.as_ref().is_some_and(|s| s.len() > 64) {
-                snap.paused_reason = snap
-                    .paused_reason
-                    .map(|s| format!("{}...", s.chars().take(61).collect::<String>()));
+                snap.paused_reason = snap.paused_reason.map(|s| truncate_utf8_bytes(&s, 64));
             } else if snap.active_brb.is_some() {
                 snap.active_brb = None;
             } else {
-                break;
+                return Err(RpcError::new(
+                    ErrorCode::Internal,
+                    format!(
+                        "WatchSnapshot exceeds {max_wire_bytes}-byte budget after exhausting all trimmable fields ({wire_len} bytes)"
+                    ),
+                ));
             }
+        }
+        let final_wire_len = measure_snapshot(&snap)?;
+        if final_wire_len > max_wire_bytes {
+            return Err(RpcError::new(
+                ErrorCode::Internal,
+                format!(
+                    "WatchSnapshot exceeds {max_wire_bytes}-byte budget after trimming ({final_wire_len} bytes)"
+                ),
+            ));
         }
 
         Ok(RpcResult::WatchSnapshot(Box::new(snap)))
@@ -8680,4 +8702,41 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+/// Truncates a UTF-8 string strictly to `<= max_bytes` bytes (including a `"..."` suffix when
+/// truncated), preserving valid UTF-8 char boundaries so multibyte strings like `"é" * 62` can
+/// never defeat byte-budget checks (`Astra R6 L4`).
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let budget = max_bytes.saturating_sub(3);
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > budget {
+            break;
+        }
+        end = next;
+    }
+    format!("{}...", &s[..end])
+}
+
+#[cfg(test)]
+mod l4_tests {
+    use super::truncate_utf8_bytes;
+
+    #[test]
+    fn truncate_utf8_bytes_strictly_bounds_multibyte_paused_reason() {
+        let multibyte = "é".repeat(120);
+        let trimmed = truncate_utf8_bytes(&multibyte, 64);
+        assert!(
+            trimmed.len() <= 64,
+            "trimmed multibyte string must be <= 64 UTF-8 bytes, got {}",
+            trimmed.len()
+        );
+        assert!(trimmed.ends_with("..."));
+        assert_eq!(truncate_utf8_bytes(&trimmed, 64), trimmed);
+    }
 }

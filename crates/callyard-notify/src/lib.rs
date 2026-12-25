@@ -572,7 +572,13 @@ impl MacOsSwiftNotifier {
         argv: &[String],
         hard_timeout: Duration,
     ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), NotifyExecFailure> {
-        self.run_bounded_exec_cancellable(argv, hard_timeout, None)
+        self.run_bounded_exec_cancellable(
+            argv,
+            hard_timeout,
+            None,
+            #[cfg(test)]
+            None,
+        )
     }
 
     #[allow(unsafe_code, clippy::too_many_lines)]
@@ -580,21 +586,45 @@ impl MacOsSwiftNotifier {
         &self,
         argv: &[String],
         hard_timeout: Duration,
-        cancel_flag: Option<&AtomicBool>,
+        cancel_guard: Option<(&Mutex<ConfirmationCancelState>, &AtomicBool)>,
+        #[cfg(test)] spawn_counter: Option<&std::sync::atomic::AtomicUsize>,
     ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), NotifyExecFailure> {
         if let Err(err) = validate_non_temp_bundle_path(&self.app_bundle_path) {
             return Err(NotifyExecFailure::Error(err));
         }
         let exe = self.executable_path();
-        run_bounded_command(&exe, argv, hard_timeout, cancel_flag)
+        run_bounded_command(
+            &exe,
+            argv,
+            hard_timeout,
+            cancel_guard,
+            #[cfg(test)]
+            spawn_counter,
+        )
     }
 
     /// Runs an OOB confirmation prompt bounded by an explicit hard Rust-side subprocess timeout
-    /// and cancellable immediately via `cancel_confirmation` (`R2-L3`, `R4-M5`, `M8`).
+    /// and cancellable immediately via `cancel_confirmation` (`R2-L3`, `R4-M5`, `M8`, `Astra M4`).
     pub fn prompt_confirmation_with_timeout(
         &self,
         notice: &ConfirmationNotice,
         hard_timeout: Duration,
+    ) -> ConfirmationOutcome {
+        self.prompt_confirmation_inner(
+            notice,
+            hard_timeout,
+            None,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn prompt_confirmation_inner(
+        &self,
+        notice: &ConfirmationNotice,
+        hard_timeout: Duration,
+        after_register_hook: Option<&dyn Fn()>,
+        #[cfg(test)] spawn_counter: Option<&std::sync::atomic::AtomicUsize>,
     ) -> ConfirmationOutcome {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         {
@@ -613,27 +643,30 @@ impl MacOsSwiftNotifier {
             st.active
                 .insert(notice.confirmation_id.clone(), Arc::clone(&cancel_flag));
         }
+        if let Some(hook) = after_register_hook {
+            hook();
+        }
         let argv = self.build_confirm_argv(notice);
-        let outcome =
-            match self.run_bounded_exec_cancellable(&argv, hard_timeout, Some(&cancel_flag)) {
-                Ok((status, stdout_bytes, stderr_bytes)) => {
-                    if status.success() {
-                        Self::parse_confirm_response(
-                            &String::from_utf8_lossy(&stdout_bytes),
-                            notice,
-                        )
-                    } else {
-                        ConfirmationOutcome::Unavailable(
-                            String::from_utf8_lossy(&stderr_bytes).trim().to_string(),
-                        )
-                    }
+        let outcome = match self.run_bounded_exec_cancellable(
+            &argv,
+            hard_timeout,
+            Some((&self.cancel_state, &cancel_flag)),
+            #[cfg(test)]
+            spawn_counter,
+        ) {
+            Ok((status, stdout_bytes, stderr_bytes)) => {
+                if status.success() {
+                    Self::parse_confirm_response(&String::from_utf8_lossy(&stdout_bytes), notice)
+                } else {
+                    ConfirmationOutcome::Unavailable(
+                        String::from_utf8_lossy(&stderr_bytes).trim().to_string(),
+                    )
                 }
-                Err(NotifyExecFailure::Cancelled) => ConfirmationOutcome::Cancelled,
-                Err(NotifyExecFailure::TimedOut) => ConfirmationOutcome::TimedOut,
-                Err(NotifyExecFailure::Error(err)) => {
-                    ConfirmationOutcome::Unavailable(err.to_string())
-                }
-            };
+            }
+            Err(NotifyExecFailure::Cancelled) => ConfirmationOutcome::Cancelled,
+            Err(NotifyExecFailure::TimedOut) => ConfirmationOutcome::TimedOut,
+            Err(NotifyExecFailure::Error(err)) => ConfirmationOutcome::Unavailable(err.to_string()),
+        };
         {
             let mut st = self
                 .cancel_state
@@ -665,14 +698,15 @@ enum NotifyExecFailure {
 }
 
 /// Runs an arbitrary local executable via direct `execve` (zero shell interpolation) with
-/// process-group isolation, non-blocking stdout/stderr drain, optional cancellation, and a hard
-/// wall-clock ceiling (`M8`).
+/// process-group isolation, non-blocking stdout/stderr drain, optional cancellation serialized
+/// strictly with the spawn decision (`Astra M4`), and a hard wall-clock ceiling (`M8`).
 #[allow(unsafe_code, clippy::too_many_lines)]
 fn run_bounded_command(
     exe: &Path,
     argv: &[String],
     hard_timeout: Duration,
-    cancel_flag: Option<&AtomicBool>,
+    cancel_guard: Option<(&Mutex<ConfirmationCancelState>, &AtomicBool)>,
+    #[cfg(test)] spawn_counter: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), NotifyExecFailure> {
     const MAX_NOTIFY_OUTPUT_BYTES: usize = 64 * 1024;
     const MAX_IO_PER_TICK: usize = 16 * 1024;
@@ -690,12 +724,38 @@ fn run_bounded_command(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let mut child = cmd.spawn().map_err(|e| {
-        NotifyExecFailure::Error(NotifyError::ExecutionFailed(format!(
-            "failed to spawn {}: {e}",
-            exe.display()
-        )))
-    })?;
+    let cancel_flag = cancel_guard.map(|(_, f)| f);
+    // Serialize the cancellation check with `cmd.spawn()` under `cancel_state` mutex so a
+    // cancellation arriving after registration and before spawn can NEVER launch a child (`Astra M4`).
+    let mut child = if let Some((lock, flag)) = cancel_guard {
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if flag.load(Ordering::SeqCst) {
+            return Err(NotifyExecFailure::Cancelled);
+        }
+        #[cfg(test)]
+        if let Some(c) = spawn_counter {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+        cmd.spawn().map_err(|e| {
+            NotifyExecFailure::Error(NotifyError::ExecutionFailed(format!(
+                "failed to spawn {}: {e}",
+                exe.display()
+            )))
+        })?
+    } else {
+        #[cfg(test)]
+        if let Some(c) = spawn_counter {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+        cmd.spawn().map_err(|e| {
+            NotifyExecFailure::Error(NotifyError::ExecutionFailed(format!(
+                "failed to spawn {}: {e}",
+                exe.display()
+            )))
+        })?
+    };
     let child_pid = child.id();
 
     let mut stdout_pipe = child.stdout.take();
@@ -840,7 +900,14 @@ fn dispatch_macos_osascript_normal(alert: &BasicAlert) -> NotifyDispatchOutcome 
     } else {
         "os_fallback:osascript"
     };
-    match run_bounded_command(exe, &argv, Duration::from_secs(4), None) {
+    match run_bounded_command(
+        exe,
+        &argv,
+        Duration::from_secs(4),
+        None,
+        #[cfg(test)]
+        None,
+    ) {
         Ok((status, _, _)) if status.success() => NotifyDispatchOutcome::Submitted {
             route: route.to_string(),
             detail: None,
@@ -1732,6 +1799,37 @@ mod tests {
         assert!(
             !marker.exists(),
             "pre-cancelled confirmation MUST NOT spawn notifier subprocess"
+        );
+
+        // Astra M4: Cancel AFTER registration in `active` and BEFORE `cmd.spawn()`!
+        let notice_mid = ConfirmationNotice {
+            confirmation_id: "cfm-post-register-before-spawn".to_string(),
+            action_kind: "guardrails".to_string(),
+            binding_sha256: "cafebabe".to_string(),
+            summary: "test mid-window cancel".to_string(),
+            timeout_secs: 30,
+            review_only: false,
+        };
+        let spawn_attempts = std::sync::atomic::AtomicUsize::new(0);
+        let t1 = std::time::Instant::now();
+        let mid_outcome = notifier.prompt_confirmation_inner(
+            &notice_mid,
+            Duration::from_secs(10),
+            Some(&|| {
+                notifier.cancel_confirmation("cfm-post-register-before-spawn");
+            }),
+            Some(&spawn_attempts),
+        );
+        assert_eq!(mid_outcome, ConfirmationOutcome::Cancelled);
+        assert!(t1.elapsed() < Duration::from_millis(500));
+        assert_eq!(
+            spawn_attempts.load(Ordering::SeqCst),
+            0,
+            "Astra R6 M4: cmd.spawn() MUST NEVER be called when cancelled before spawn lock"
+        );
+        assert!(
+            !marker.exists(),
+            "Astra M4: cancellation after registration and before spawn MUST NOT launch child"
         );
         let _ = std::fs::remove_dir_all(&base);
     }

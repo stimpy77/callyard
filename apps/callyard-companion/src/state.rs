@@ -21,7 +21,9 @@ use callyard_protocol::{
 };
 
 use crate::client::SnapshotSyncMode;
-use crate::config::{CompanionConfig, DEFAULT_UI_SCALE, normalize_canvas_fps};
+use crate::config::{
+    CompanionConfig, DEFAULT_UI_SCALE, normalize_canvas_fps, sanitize_font_family,
+};
 use crate::theme::ThemeId;
 use crate::tray::{TrayAttentionEntry, TrayViewModel};
 
@@ -219,14 +221,33 @@ pub struct TrafficPulse {
     pub duration_ms: u64,
 }
 
-/// Immutable record of an in-flight or uncertain Operator Mail submission (`H3`), preserved across
-/// Composer edits, connection transitions, and sidebar hide/reopen until its outcome is confirmed.
+/// Immutable record of an in-flight or uncertain Operator Mail submission (`H3`, `Astra H1`),
+/// preserved across Composer edits, connection transitions, and sidebar hide/reopen until its
+/// outcome is confirmed or explicitly released via `New op`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InFlightComposerOp {
     pub op_id: String,
     pub draft: String,
     pub mode: ComposerMode,
     pub target_tokens: Vec<String>,
+    pub recipient_digest: Option<String>,
+}
+
+impl InFlightComposerOp {
+    /// Returns `true` strictly when the current Composer payload (draft, mode, targets, and
+    /// recipient digest) matches the original submitted operation (`Astra H1`).
+    pub fn retry_payload_matches(
+        &self,
+        draft: &str,
+        mode: &ComposerMode,
+        targets: &[String],
+        digest: Option<&str>,
+    ) -> bool {
+        self.draft.trim() == draft.trim()
+            && &self.mode == mode
+            && self.target_tokens == targets
+            && self.recipient_digest.as_deref() == digest
+    }
 }
 
 /// Slow-reader sequence gap indicator (`Codex #7`).
@@ -320,6 +341,7 @@ pub enum RosterTreeNode {
 #[derive(Debug, Clone)]
 pub struct CompanionState {
     pub theme: ThemeId,
+    pub ui_font_family: Option<String>,
     pub ui_scale: f32,
     pub canvas_fps: u32,
     pub compact_canvas_legend: bool,
@@ -334,6 +356,10 @@ pub struct CompanionState {
     /// Independent contiguous live-stream sequence cursor (never jumped ahead by partial 50-event
     /// `WatchSnapshot` refreshes so 64-recipient bursts lose zero events, `H6`).
     pub stream_cursor_seq: i64,
+    /// Authoritative sequence watermark of the latest applied `WatchSnapshot` (`Astra M5`).
+    /// Historical replayed events with `seq <= snapshot_watermark_seq` merge into `events` for
+    /// audit visibility but NEVER overwrite newer snapshot mutable state (`paused`, `alerts_muted`).
+    pub snapshot_watermark_seq: i64,
     pub gap_notice: Option<GapNotice>,
 
     // Layout & navigation
@@ -372,6 +398,7 @@ pub struct CompanionState {
     pub pending_send_op_id: Option<String>,
     pub pending_send_draft: Option<String>,
     pub uncertain_op_id: Option<String>,
+    pub op_submit_gen: u64,
     pub op_check_in_flight: bool,
     pub op_check_gen: u64,
     pub composer_error: Option<String>,
@@ -402,6 +429,7 @@ impl CompanionState {
     pub fn new(theme: ThemeId, reduce_motion: bool) -> Self {
         Self {
             theme,
+            ui_font_family: None,
             ui_scale: DEFAULT_UI_SCALE,
             canvas_fps: 120,
             compact_canvas_legend: true,
@@ -414,6 +442,7 @@ impl CompanionState {
             last_snapshot_at: None,
             events: VecDeque::with_capacity(MAX_STREAM_EVENTS),
             stream_cursor_seq: 0,
+            snapshot_watermark_seq: 0,
             gap_notice: None,
             active_tab: ActiveTab::Roster,
             canvas_collapsed: false,
@@ -445,6 +474,7 @@ impl CompanionState {
             pending_send_op_id: None,
             pending_send_draft: None,
             uncertain_op_id: None,
+            op_submit_gen: 0,
             op_check_in_flight: false,
             op_check_gen: 0,
             composer_error: None,
@@ -479,6 +509,7 @@ impl CompanionState {
     /// Applies persisted [`CompanionConfig`] visual & density settings onto live state.
     pub fn apply_config(&mut self, cfg: &CompanionConfig, now_ms: u64) {
         self.theme = cfg.theme;
+        self.ui_font_family = cfg.ui_font_family.as_deref().and_then(sanitize_font_family);
         self.ui_scale = if cfg.ui_scale.is_finite() {
             cfg.ui_scale.clamp(0.65, 1.30)
         } else {
@@ -640,7 +671,9 @@ impl CompanionState {
             }
         }
 
+        let fresh_latest_seq = fresh.latest_seq;
         self.snapshot = Some(fresh);
+        self.snapshot_watermark_seq = fresh_latest_seq;
         self.last_snapshot_at = Some(wall_secs);
         self.connection = ConnectionState::Connected;
         for ev in &newly_seen_for_pulse {
@@ -718,31 +751,37 @@ impl CompanionState {
                     if ev.seq > snap.latest_seq {
                         snap.latest_seq = ev.seq;
                     }
-                    match ev.event_kind.as_str() {
-                        "yard_paused" => {
-                            snap.paused = true;
-                            snap.paused_reason = ev
-                                .payload
-                                .get("reason")
-                                .and_then(|v| v.as_str())
-                                .map(ToString::to_string);
-                        }
-                        "yard_resumed" => {
-                            snap.paused = false;
-                            snap.paused_reason = None;
-                        }
-                        "alerts_mute_changed" => {
-                            if let Some(m) =
-                                ev.payload.get("muted").and_then(serde_json::Value::as_bool)
-                            {
-                                snap.alerts_muted = m;
+                    // Astra M5: only apply mutable snapshot state transitions when the event is
+                    // strictly newer than the latest applied snapshot watermark! Older replayed
+                    // historical events still merge into `self.events` below without regressing
+                    // authoritative pause/mute state.
+                    if ev.seq > self.snapshot_watermark_seq {
+                        match ev.event_kind.as_str() {
+                            "yard_paused" => {
+                                snap.paused = true;
+                                snap.paused_reason = ev
+                                    .payload
+                                    .get("reason")
+                                    .and_then(|v| v.as_str())
+                                    .map(ToString::to_string);
                             }
-                            snap.alerts_muted_until = ev
-                                .payload
-                                .get("muted_until")
-                                .and_then(serde_json::Value::as_i64);
+                            "yard_resumed" => {
+                                snap.paused = false;
+                                snap.paused_reason = None;
+                            }
+                            "alerts_mute_changed" => {
+                                if let Some(m) =
+                                    ev.payload.get("muted").and_then(serde_json::Value::as_bool)
+                                {
+                                    snap.alerts_muted = m;
+                                }
+                                snap.alerts_muted_until = ev
+                                    .payload
+                                    .get("muted_until")
+                                    .and_then(serde_json::Value::as_i64);
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
 
@@ -1208,28 +1247,69 @@ impl CompanionState {
         Ok(())
     }
 
-    /// Records the immutable identity of a newly submitted Composer operation (`H3`).
-    pub fn begin_composer_submit(&mut self, op_id: String, draft: String) {
+    /// Records the immutable identity of a newly submitted Composer operation (`H3`, `Astra H1`),
+    /// advancing `op_submit_gen` so stale async completions from any prior op are ignored.
+    pub fn begin_composer_submit(
+        &mut self,
+        op_id: String,
+        draft: String,
+        recipient_digest: Option<String>,
+    ) -> u64 {
+        self.op_submit_gen = self.op_submit_gen.wrapping_add(1);
         self.submitted_op = Some(InFlightComposerOp {
             op_id: op_id.clone(),
             draft: draft.clone(),
             mode: self.composer_mode.clone(),
             target_tokens: self.target_tokens.clone(),
+            recipient_digest,
         });
         self.pending_send_op_id = Some(op_id);
         self.pending_send_draft = Some(draft);
         self.composer_sending = true;
         self.composer_error = None;
         self.preview_stale_notice = None;
+        self.op_submit_gen
     }
 
-    /// Clears all in-flight / pending Composer operation tracking after a terminal outcome.
+    /// Re-arms an identical retry of `submitted_op` while advancing `op_submit_gen` so an older
+    /// late-finishing async send attempt cannot race with the active retry (`Astra R6 H1`).
+    pub fn begin_composer_retry(&mut self) -> u64 {
+        self.op_submit_gen = self.op_submit_gen.wrapping_add(1);
+        self.composer_sending = true;
+        self.composer_error = None;
+        self.preview_stale_notice = None;
+        self.op_submit_gen
+    }
+
+    /// Returns `true` when a retained retry `submitted_op` no longer matches the current Composer
+    /// draft, mode, target tokens, or recipient digest (`Astra H1`).
+    pub fn retry_payload_diverged(&self) -> bool {
+        let Some(ref sub) = self.submitted_op else {
+            return false;
+        };
+        let cur_digest = self
+            .recipient_preview
+            .as_ref()
+            .map(|p| p.recipient_digest.as_str());
+        !sub.retry_payload_matches(
+            &self.draft_text,
+            &self.composer_mode,
+            &self.target_tokens,
+            cur_digest,
+        )
+    }
+
+    /// Clears all in-flight / pending Composer operation tracking after a terminal outcome or
+    /// explicit `New op` release, bumping both `op_submit_gen` and `op_check_gen` (`Astra R6 H1`).
     pub fn clear_composer_op_tracking(&mut self) {
         self.composer_sending = false;
         self.submitted_op = None;
         self.pending_send_op_id = None;
         self.pending_send_draft = None;
         self.uncertain_op_id = None;
+        self.op_check_in_flight = false;
+        self.op_submit_gen = self.op_submit_gen.wrapping_add(1);
+        self.op_check_gen = self.op_check_gen.wrapping_add(1);
     }
 
     /// Switches Composer into explicit `Reply to #short_id` mode (`SIDEBAR_DESIGN_SPEC.md` §4.3).
@@ -2056,8 +2136,28 @@ mod tests {
             100,
         );
 
-        // H3 + M1: In-flight send survives disconnect AND window hide; op_check_in_flight resets!
-        st.begin_composer_submit("cmp-op-77".to_string(), "deploy patch".to_string());
+        // H3 + M1 + Astra H1: In-flight send survives disconnect AND window hide; op_check_in_flight
+        // resets; payload divergence is detected across draft & recipient digest changes!
+        st.draft_text = "deploy patch".to_string();
+        st.recipient_preview = Some(RecipientPreviewView {
+            recipients: vec!["alpha".to_string()],
+            resolved: Vec::new(),
+            active_count: 1,
+            offline_count: 0,
+            total_count: 1,
+            is_broadcast: false,
+            recipient_digest: "dig-77".to_string(),
+        });
+        st.begin_composer_submit(
+            "cmp-op-77".to_string(),
+            "deploy patch".to_string(),
+            Some("dig-77".to_string()),
+        );
+        assert!(!st.retry_payload_diverged());
+        st.draft_text = "edited unsent draft".to_string();
+        assert!(st.retry_payload_diverged());
+        st.draft_text = "deploy patch".to_string();
+        assert!(!st.retry_payload_diverged());
         st.set_offline("socket closed".to_string());
         assert!(!st.composer_sending);
         assert_eq!(st.uncertain_op_id.as_deref(), Some("cmp-op-77"));
@@ -2065,6 +2165,39 @@ mod tests {
         assert!(
             st.to_tray_view_model(true, false).top_attention.is_empty(),
             "M2: disconnected tray must not expose stale top_attention rows"
+        );
+
+        // Astra M5: historical replayed event older than `snapshot_watermark_seq` merges into
+        // `events` without regressing authoritative `paused` / `alerts_muted` state!
+        let mut snap_unpaused = base_snapshot();
+        snap_unpaused.latest_seq = 50;
+        snap_unpaused.paused = false;
+        snap_unpaused.alerts_muted = false;
+        st.stream_cursor_seq = 5;
+        st.apply_snapshot(
+            snap_unpaused,
+            Vec::new(),
+            SnapshotSyncMode::Reconcile,
+            1050,
+            105,
+        );
+        assert_eq!(st.snapshot_watermark_seq, 50);
+        st.apply_packet(
+            EventStreamPacket::Event(EventLogEntry {
+                seq: 6,
+                event_kind: "yard_paused".to_string(),
+                payload: serde_json::json!({"reason": "stale pause"}),
+                created_at: 80,
+            }),
+            1060,
+        );
+        assert!(
+            st.events.iter().any(|e| e.seq == 6),
+            "historical replayed event should still merge into stream log"
+        );
+        assert!(
+            !st.snapshot.as_ref().expect("snap").paused,
+            "Astra M5: historical event seq=6 <= watermark=50 must NOT regress authoritative paused=false"
         );
 
         st.op_check_in_flight = true;

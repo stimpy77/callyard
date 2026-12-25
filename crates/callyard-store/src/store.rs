@@ -1025,7 +1025,7 @@ impl Store {
                              root_pid, root_pid_start_time, harness, harness_version, sandbox_mode, permission_mode,
                              host_kind, host_instance, host_surface, os_window_meta_json,
                              state, endpoint_meta_json, active, location_rev, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'idle', ?16, 1, 0, ?17, ?17)",
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'idle', ?16, 1, 1, ?17, ?17)",
                         params![
                             new_att_id,
                             conversation_id,
@@ -1046,7 +1046,7 @@ impl Store {
                             p.now
                         ],
                     )?;
-                    (new_att_id, next_gen, 0, token, true)
+                    (new_att_id, next_gen, 1, token, true)
                 }
             } else {
                 let next_gen: i64 = tx.query_row(
@@ -1071,7 +1071,7 @@ impl Store {
                          root_pid, root_pid_start_time, harness, harness_version, sandbox_mode, permission_mode,
                          host_kind, host_instance, host_surface, os_window_meta_json,
                          state, endpoint_meta_json, active, location_rev, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'idle', ?16, 1, 0, ?17, ?17)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'idle', ?16, 1, 1, ?17, ?17)",
                     params![
                         att_id,
                         conversation_id,
@@ -1092,7 +1092,7 @@ impl Store {
                         p.now
                     ],
                 )?;
-                (att_id, next_gen, 0, token, false)
+                (att_id, next_gen, 1, token, false)
             };
 
         // Clear any prior session-end markers now that this conversation has a live attachment,

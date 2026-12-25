@@ -32,7 +32,7 @@ use gpui_kit::{
     WindowKind, WindowOptions, div, px, rgb,
 };
 use state::CompanionState;
-use theme::ThemeId;
+use theme::{ThemeId, enumerate_user_font_families, resolve_active_ui_font};
 use tray::{NativeSystemTray, SystemTrayBackend, TrayAction, TrayViewModel};
 use ui::{CompanionView, register_keybindings};
 
@@ -49,6 +49,8 @@ struct CompanionAppState {
     sidebar_opening: bool,
     sliver_window: Option<AnyWindowHandle>,
     pending_confirmation_detail_id: Option<String>,
+    pending_open_preferences: bool,
+    cached_fonts: Option<Vec<String>>,
     last_state: CompanionState,
 }
 
@@ -118,6 +120,12 @@ fn wall_secs() -> i64 {
             .as_secs(),
     )
     .unwrap_or(0)
+}
+
+fn sync_fonts_cache(fonts: &[String], cx: &mut App) {
+    if cx.has_global::<CompanionAppState>() {
+        cx.global_mut::<CompanionAppState>().cached_fonts = Some(fonts.to_vec());
+    }
 }
 
 fn sync_tray_from_state(state: &CompanionState, cx: &mut App) {
@@ -202,21 +210,23 @@ fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
     }
 
     let cfg = CompanionConfig::load();
-    let (mut init_state, client, stream_handle) = if cx.has_global::<CompanionAppState>() {
-        let st = cx.global_mut::<CompanionAppState>();
-        st.sidebar_opening = true;
-        (
-            st.last_state.clone(),
-            st.client.clone(),
-            Arc::clone(&st.stream_handle),
-        )
-    } else {
-        let client = CompanionClient::default();
-        let (h, _) = spawn_daemon_stream(client.clone());
-        let mut st = CompanionState::new(cfg.theme, panel_macos::os_reduce_motion_enabled());
-        st.apply_config(&cfg, now_ms());
-        (st, client, Arc::new(h))
-    };
+    let (mut init_state, client, stream_handle, preloaded_fonts) =
+        if cx.has_global::<CompanionAppState>() {
+            let st = cx.global_mut::<CompanionAppState>();
+            st.sidebar_opening = true;
+            (
+                st.last_state.clone(),
+                st.client.clone(),
+                Arc::clone(&st.stream_handle),
+                st.cached_fonts.clone(),
+            )
+        } else {
+            let client = CompanionClient::default();
+            let (h, _) = spawn_daemon_stream(client.clone());
+            let mut st = CompanionState::new(cfg.theme, panel_macos::os_reduce_motion_enabled());
+            st.apply_config(&cfg, now_ms());
+            (st, client, Arc::new(h), None)
+        };
     // Re-arm any open approval modal on reopen so its 400ms anti-misclick delay always holds (`R2-Medium2`).
     if init_state.active_confirmation_detail.is_some() {
         init_state.modal_opened_at_ms = now_ms();
@@ -251,14 +261,17 @@ fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
     };
 
     let tray_cb: ui::TraySyncCallback = Arc::new(sync_tray_from_state);
+    let fonts_cb: ui::FontsSyncCallback = Arc::new(sync_fonts_cache);
 
     let task = gpui_kit::open_window(opts, cx, move |window, cx| {
         let view = cx.new(|cx| {
-            CompanionView::new(
+            CompanionView::new_with_fonts(
                 init_state,
                 client,
                 Some(stream_handle),
                 Some(tray_cb),
+                Some(fonts_cb),
+                preloaded_fonts,
                 window,
                 cx,
             )
@@ -308,7 +321,8 @@ fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
                 cx.global_mut::<CompanionAppState>().sidebar_opening = false;
             }
             if let Ok((handle, view_entity)) = opened {
-                let (latest_state, pending_cfm, tray_alive) = if cx.has_global::<CompanionAppState>() {
+                let (latest_state, pending_cfm, pending_prefs, tray_alive) =
+                    if cx.has_global::<CompanionAppState>() {
                     let st = cx.global_mut::<CompanionAppState>();
                     st.sidebar_window = Some(handle);
                     st.sidebar_view = Some(view_entity.clone());
@@ -348,9 +362,16 @@ fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
                             p.started_at_ms = open_ts;
                         }
                     }
-                    (Some(latest), st.pending_confirmation_detail_id.take(), tray_alive)
+                    let open_prefs = st.pending_open_preferences;
+                    st.pending_open_preferences = false;
+                    (
+                        Some(latest),
+                        st.pending_confirmation_detail_id.take(),
+                        open_prefs,
+                        tray_alive,
+                    )
                 } else {
-                    (None, None, false)
+                    (None, None, false, false)
                 };
                 if let Some(latest) = latest_state {
                     let reply_refresh_sid = match &latest.composer_mode {
@@ -369,7 +390,7 @@ fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
                         && !latest.preview_failed;
                     view_entity.update(cx, |this, cx| {
                         this.state = latest;
-                        this.state.theme.apply_gpui_theme(cx);
+                        this.apply_theme_and_font(cx);
                         // Mode-aware preview restore after hide/reopen (`M1`).
                         if let Some(sid) = reply_refresh_sid {
                             this.refresh_reply_preview(sid, cx);
@@ -395,6 +416,14 @@ fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
                             this.composer_input.update(cx, |inp, cx| inp.focus(window, cx));
                             this.composer_input.read(cx).focus_handle(cx).is_focused(window)
                         });
+                        // Astra R7 M2.2 + L1.1: route deferred tray `Preferences…` through the
+                        // exact same `open_settings(window, cx)` path (clears any stale palette,
+                        // refreshes OS fonts + app cache, resyncs theme, and focuses modal trap!).
+                        if pending_prefs {
+                            view_entity.update(cx, |this, cx| {
+                                this.open_settings(window, cx);
+                            });
+                        }
                         (attached, window.is_window_active())
                     })
                     .unwrap_or((false, false));
@@ -516,7 +545,13 @@ fn main() {
         register_keybindings(cx);
 
         let cfg = CompanionConfig::load();
-        cfg.theme.apply_gpui_theme(cx);
+        let startup_fonts = cfg
+            .ui_font_family
+            .as_ref()
+            .map(|_| enumerate_user_font_families(cx));
+        let (startup_font, _) =
+            resolve_active_ui_font(cfg.ui_font_family.as_deref(), startup_fonts.as_deref());
+        cfg.theme.apply_gpui_theme(&startup_font, cx);
         let reduce_motion = panel_macos::os_reduce_motion_enabled();
         let mut init_state = CompanionState::new(cfg.theme, reduce_motion);
         init_state.apply_config(&cfg, now_ms());
@@ -611,6 +646,8 @@ fn main() {
             sidebar_opening: false,
             sliver_window: None,
             pending_confirmation_detail_id: None,
+            pending_open_preferences: false,
+            cached_fonts: startup_fonts,
             last_state: init_state,
         });
 
@@ -737,20 +774,29 @@ fn main() {
                             TrayAction::ToggleSidebar => open_or_show_sidebar_window(cx, false),
                             TrayAction::ToggleSliver => toggle_sliver_window(cx),
                             TrayAction::OpenPreferences => {
-                                let existing_view = if cx.has_global::<CompanionAppState>() {
-                                    cx.global_mut::<CompanionAppState>()
-                                        .last_state
-                                        .settings_open = true;
-                                    cx.global::<CompanionAppState>().sidebar_view.clone()
-                                } else {
-                                    None
-                                };
-                                open_or_show_sidebar_window(cx, true);
-                                if let Some(view) = existing_view {
-                                    view.update(cx, |this, cx| {
-                                        this.state.settings_open = true;
-                                        cx.notify();
+                                let (existing_win, existing_view) =
+                                    if cx.has_global::<CompanionAppState>() {
+                                        let st = cx.global::<CompanionAppState>();
+                                        (st.sidebar_window, st.sidebar_view.clone())
+                                    } else {
+                                        (None, None)
+                                    };
+                                if let (Some(win), Some(view)) = (existing_win, existing_view) {
+                                    open_or_show_sidebar_window(cx, true);
+                                    let _ = win.update(cx, |_, window, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.open_settings(window, cx);
+                                        });
                                     });
+                                } else {
+                                    // Deferred path (`Astra R7 M2.2 / L1.1`): queue open_settings
+                                    // to run once the new window mounts so stale palette state is
+                                    // cleared and OS font list + app cache are refreshed!
+                                    if cx.has_global::<CompanionAppState>() {
+                                        cx.global_mut::<CompanionAppState>()
+                                            .pending_open_preferences = true;
+                                    }
+                                    open_or_show_sidebar_window(cx, true);
                                 }
                             }
                             TrayAction::OpenAttentionItem {
@@ -852,8 +898,16 @@ fn main() {
                                     {
                                         view.update(cx, |this, cx| this.set_theme(theme, cx));
                                     } else {
-                                        theme.apply_gpui_theme(cx);
                                         let mut cfg = CompanionConfig::load();
+                                        let hidden_fonts = cfg
+                                            .ui_font_family
+                                            .as_ref()
+                                            .map(|_| enumerate_user_font_families(cx));
+                                        let (resolved_font, _) = resolve_active_ui_font(
+                                            cfg.ui_font_family.as_deref(),
+                                            hidden_fonts.as_deref(),
+                                        );
+                                        theme.apply_gpui_theme(&resolved_font, cx);
                                         cfg.theme = theme;
                                         let save_err = cfg.save().err();
                                         let st = cx.global_mut::<CompanionAppState>();
@@ -1096,7 +1150,7 @@ mod gpui_tests {
     }
 
     #[gpui_kit::test]
-    #[allow(clippy::unused_async)]
+    #[allow(clippy::unused_async, clippy::too_many_lines)]
     async fn precision_ui_scale_default_settings_modal_occlude_and_live_config(
         cx: &mut TestAppContext,
     ) {
@@ -1136,10 +1190,37 @@ mod gpui_tests {
         let view = view_holder.expect("view captured");
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            // Open GUI Preferences modal via header gear button!
+            // Astra M2: Focus Composer first, then open GUI Preferences modal via header gear
+            // button -> Composer MUST lose focus immediately!
+            view.update(cx, |this, cx| {
+                this.composer_input
+                    .update(cx, |inp, cx| inp.focus(window, cx));
+            });
+            window.render_frame(cx);
+            assert!(
+                view.read(cx)
+                    .composer_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "precondition: composer_input is focused before opening Preferences"
+            );
             window.click("btn-open-settings", cx);
             window.render_frame(cx);
             assert!(view.read(cx).state.settings_open);
+            assert!(
+                gpui_kit::base::active_focus_trap(window, cx).is_some(),
+                "Astra R6 M2: Preferences modal MUST install an active GPUI focus trap"
+            );
+            assert!(
+                !view
+                    .read(cx)
+                    .composer_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "Astra M2: opening Preferences MUST move focus off background composer_input"
+            );
             assert!(window.find("btn-scale-preset-100").visible());
             assert!(window.find("btn-fps-120").visible());
 
@@ -1154,14 +1235,196 @@ mod gpui_tests {
             window.render_frame(cx);
             assert!((view.read(cx).state.ui_scale - 1.0).abs() < f32::EPSILON);
 
-            // Toggling `compact_canvas_legend` off restores optional chip row!
+            // Seed installed font list (headless TestTextSystem returns empty list) and verify
+            // full UI font picker flow: curated preset -> theme switch preserves font -> browser
+            // auto-focuses filter input & picks non-curated font -> Reset Defaults -> close restores focus!
+            view.update(cx, |this, cx| {
+                this.available_fonts = Some(vec![
+                    "Avenir Next".to_string(),
+                    "DIN Alternate".to_string(),
+                    "GeistMono Nerd Font".to_string(),
+                    "Menlo".to_string(),
+                    "Optima".to_string(),
+                ]);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.find("btn-font-system").visible());
+            assert!(window.find("btn-font-preset-0").visible());
+            assert!(window.find("btn-toggle-font-browser").visible());
+
+            // Pick first curated preset ("Avenir Next") -> updates state AND gpui-kit Theme.
+            window.click("btn-font-preset-0", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).state.ui_font_family.as_deref(),
+                Some("Avenir Next")
+            );
+            assert_eq!(
+                gpui_kit::component::Theme::global(cx).font_family.as_ref(),
+                "Avenir Next"
+            );
+
+            // Switching visual theme MUST preserve the user's selected UI font!
+            view.update(cx, |this, cx| {
+                this.set_theme(ThemeId::DraftingVellum, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                gpui_kit::component::Theme::global(cx).font_family.as_ref(),
+                "Avenir Next",
+                "theme switch must preserve chosen UI font family"
+            );
+
+            // Astra M2: Opening All Fonts browser MUST focus `font_filter_input`!
+            window.click("btn-toggle-font-browser", cx);
+            window.render_frame(cx);
+            assert!(
+                view.read(cx)
+                    .font_filter_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "Astra M2: expanding All Fonts browser MUST focus font_filter_input"
+            );
+            view.update(cx, |this, cx| {
+                this.font_filter_query = "optima".to_string();
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.find("btn-font-item-0").visible());
+            window.click("btn-font-item-0", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).state.ui_font_family.as_deref(),
+                Some("Optima")
+            );
+            assert_eq!(
+                gpui_kit::component::Theme::global(cx).font_family.as_ref(),
+                "Optima"
+            );
+            assert!(window.find("btn-font-active-custom").visible());
+
+            // Reset Defaults restores System UI font AND 0.78 scale!
+            window.click("btn-settings-reset", cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).state.ui_font_family, None);
+            assert_eq!(
+                gpui_kit::component::Theme::global(cx).font_family.as_ref(),
+                config::SYSTEM_UI_FONT_FAMILY
+            );
+            assert!((view.read(cx).state.ui_scale - config::DEFAULT_UI_SCALE).abs() < f32::EPSILON);
+
+            // Toggling `compact_canvas_legend` off restores optional chip row AND closing
+            // Preferences restores focus back to Composer (`Astra M2`)!
             window.click("btn-toggle-compact-legend", cx);
             window.click("btn-close-settings", cx);
             window.render_frame(cx);
             assert!(!view.read(cx).state.settings_open);
+            assert!(
+                gpui_kit::base::active_focus_trap(window, cx).is_none(),
+                "Astra R6 M2: closing Preferences MUST release the active GPUI focus trap"
+            );
+            assert!(
+                view.read(cx)
+                    .composer_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "Astra M2: closing Preferences must restore prior composer focus"
+            );
             assert!(window.find("canvas-node-conv-alpha").visible());
         })
         .expect("settings modal & live scale test");
+
+        // Astra R7/R8 M2.1: Real keystroke simulation (`cmd-k -> escape -> cmd-k -> escape`)
+        // AND confirmation modal open + `escape` dismissal MUST capture and restore prior
+        // Composer focus so keyboard shortcuts keep reaching Companion without manual refocus!
+        cx.simulate_keystrokes(handle.into(), "cmd-k");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                view.read(cx).state.palette_open,
+                "Astra R8 M2.1: real keybinding `cmd-k` must open Command Palette"
+            );
+            assert!(gpui_kit::base::active_focus_trap(window, cx).is_some());
+        })
+        .expect("verify first cmd-k opened palette");
+        cx.simulate_keystrokes(handle.into(), "escape");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!view.read(cx).state.palette_open);
+            assert!(gpui_kit::base::active_focus_trap(window, cx).is_none());
+            assert!(
+                view.read(cx)
+                    .composer_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "Astra R8 M2.1: real keybinding `escape` on Palette must restore Composer focus"
+            );
+        })
+        .expect("verify escape restored focus");
+        cx.simulate_keystrokes(handle.into(), "cmd-k");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                view.read(cx).state.palette_open,
+                "Astra R8 M2.1: second `cmd-k` immediately after `escape` MUST open Command Palette"
+            );
+        })
+        .expect("verify second cmd-k opened palette");
+        cx.simulate_keystrokes(handle.into(), "escape");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!view.read(cx).state.palette_open);
+            // Open confirmation modal while Composer is focused -> render captures Composer focus
+            // and moves focus into confirmation trap; dismissing via `escape` restores Composer!
+            view.update(cx, |this, cx| {
+                this.state.active_confirmation_detail =
+                    Some(callyard_protocol::ConfirmationDetailView {
+                        confirmation_id: "cfm-focus-1".to_string(),
+                        action_kind: "guardrails".to_string(),
+                        binding_sha256: "aabbccdd".to_string(),
+                        status: "pending".to_string(),
+                        initiator_surface: "outside_terminal".to_string(),
+                        approver_surface: None,
+                        display_summary: "focus restoration check".to_string(),
+                        display_json: Some(serde_json::json!({"complete": true})),
+                        created_at: 1000,
+                        expires_at: 9_999_999_999,
+                    });
+                this.state.modal_opened_at_ms = now_ms();
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(gpui_kit::base::active_focus_trap(window, cx).is_some());
+            assert!(
+                !view
+                    .read(cx)
+                    .composer_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "confirmation modal must move focus off background composer_input"
+            );
+        })
+        .expect("open confirmation modal while composer focused");
+        cx.simulate_keystrokes(handle.into(), "escape");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(view.read(cx).state.active_confirmation_detail.is_none());
+            assert!(gpui_kit::base::active_focus_trap(window, cx).is_none());
+            assert!(
+                view.read(cx)
+                    .composer_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "Astra R8 M2.1: dismissing confirmation modal via `escape` MUST restore prior Composer focus"
+            );
+        })
+        .expect("verify confirmation modal escape restored composer focus");
     }
 
     #[gpui_kit::test]
@@ -1257,19 +1520,31 @@ mod gpui_tests {
             100,
         );
 
+        let mut view_holder: Option<Entity<CompanionView>> = None;
         let handle = cx.open_window(Size::new(px(310.0), px(640.0)), |window, cx| {
             let view = cx.new(|cx| {
-                CompanionView::new(
+                let mut v = CompanionView::new(
                     st,
                     CompanionClient::new("/nonexistent/broker.sock".into()),
                     None,
                     None,
                     window,
                     cx,
-                )
+                );
+                // Astra M3: seed 80 synthetic fonts including an ultra-wide family name to
+                // exercise the 60-item cap, horizontal containment, and live filter narrowing!
+                let mut many_fonts: Vec<String> = (0..79)
+                    .map(|i| format!("Synthetic HUD Font {i:02}"))
+                    .collect();
+                many_fonts.push("UltraWide Long System Font Family Name Example 99".to_string());
+                v.available_fonts = Some(many_fonts);
+                v.font_browser_open = true;
+                v
             });
+            view_holder = Some(view.clone());
             gpui_kit::base::Root::new(view, window, cx)
         });
+        let view = view_holder.expect("view captured");
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.find("btn-close-settings").visible());
@@ -1277,14 +1552,36 @@ mod gpui_tests {
             let close_b = window.find("btn-close-settings").bounds();
             let reset_b = window.find("btn-settings-reset").bounds();
             assert!(
-                f32::from(close_b.top()) >= 0.0 && f32::from(close_b.bottom()) <= 640.0,
-                "L2: close button must stay inside 310x640 viewport even at 130% scale: {close_b:?}"
+                f32::from(close_b.left()) >= 0.0
+                    && f32::from(close_b.right()) <= 310.0
+                    && f32::from(close_b.top()) >= 0.0
+                    && f32::from(close_b.bottom()) <= 640.0,
+                "L2/Astra M3: close button must stay inside 310x640 horizontally & vertically at 130%: {close_b:?}"
             );
             assert!(
-                f32::from(reset_b.top()) >= 0.0 && f32::from(reset_b.bottom()) <= 640.0,
-                "L2: reset button must stay inside 310x640 viewport even at 130% scale: {reset_b:?}"
+                f32::from(reset_b.left()) >= 0.0
+                    && f32::from(reset_b.right()) <= 310.0
+                    && f32::from(reset_b.top()) >= 0.0
+                    && f32::from(reset_b.bottom()) <= 640.0,
+                "L2/Astra M3: reset button must stay inside 310x640 horizontally & vertically at 130%: {reset_b:?}"
             );
             assert!(window.find("btn-scale-preset-78").visible());
+            // Verify 60-row cap enforces bounded rendering and filtering locates item #75!
+            assert!(window.try_find("btn-font-item-59").is_some());
+            assert!(window.try_find("btn-font-item-60").is_none());
+            view.update(cx, |this, cx| {
+                this.font_filter_query = "Font 75".to_string();
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("btn-font-item-0").is_some());
+            assert!(window.try_find("btn-font-item-1").is_none());
+            window.click("btn-font-item-0", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).state.ui_font_family.as_deref(),
+                Some("Synthetic HUD Font 75")
+            );
         })
         .expect("settings modal 130% scale at 310x640");
     }
@@ -1607,7 +1904,7 @@ mod gpui_tests {
     }
 
     #[gpui_kit::test]
-    #[allow(clippy::unused_async)]
+    #[allow(clippy::unused_async, clippy::too_many_lines)]
     async fn r3_m8_h3_modal_z_order_revoke_disarm_and_composer_type_lock(cx: &mut TestAppContext) {
         use callyard_protocol::ConfirmationDetailView;
         cx.update(|cx| {
@@ -1639,8 +1936,25 @@ mod gpui_tests {
             expires_at: 9_999_999_999,
         });
         st.modal_opened_at_ms = opened_now;
-        // H3: Start an in-flight Composer submit; Info/Request type buttons MUST NOT clear op_id!
-        st.begin_composer_submit("cmp-locked-1".to_string(), "hold steady".to_string());
+        // H3 + Astra H1: Start an in-flight Composer submit; Info/Request type buttons MUST NOT
+        // clear op_id, AND editing the draft before retrying MUST refuse to reuse op_id or
+        // overwrite `submitted_op`!
+        st.target_tokens = vec!["@alpha".to_string()];
+        st.recipient_preview = Some(callyard_protocol::RecipientPreviewView {
+            recipients: vec!["alpha".to_string()],
+            resolved: Vec::new(),
+            active_count: 1,
+            offline_count: 0,
+            total_count: 1,
+            is_broadcast: false,
+            recipient_digest: "dig-locked-1".to_string(),
+        });
+        st.draft_text = "hold steady".to_string();
+        st.begin_composer_submit(
+            "cmp-locked-1".to_string(),
+            "hold steady".to_string(),
+            Some("dig-locked-1".to_string()),
+        );
 
         let mut view_holder: Option<Entity<CompanionView>> = None;
         let handle = cx.open_window(Size::new(px(360.0), px(680.0)), |window, cx| {
@@ -1691,6 +2005,34 @@ mod gpui_tests {
             assert!(
                 window.find("btn-discard-retry-op").visible(),
                 "R7 M-1: New op button MUST stay visible even after draft edit clears composer_error"
+            );
+            // Astra H1: Editing the draft and calling `submit_composer` MUST NOT overwrite
+            // `submitted_op` or reuse `cmp-locked-1`!
+            view.update(cx, |this, cx| {
+                this.state.draft_text = "edited unsent message".to_string();
+                this.submit_composer(window, cx);
+            });
+            window.render_frame(cx);
+            assert!(
+                !view.read(cx).state.composer_sending,
+                "Astra H1: modified draft MUST NOT reuse pending op_id"
+            );
+            assert_eq!(
+                view.read(cx)
+                    .state
+                    .submitted_op
+                    .as_ref()
+                    .map(|o| o.draft.as_str()),
+                Some("hold steady"),
+                "Astra H1: original submitted_op draft MUST remain immutable"
+            );
+            assert!(
+                view.read(cx)
+                    .state
+                    .composer_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("New op")),
+                "Astra H1: user must be instructed to revert or click New op"
             );
             // 3. Clicking "New op" explicitly releases the retry lock and allows switching to Info!
             window.click("btn-discard-retry-op", cx);

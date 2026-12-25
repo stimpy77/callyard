@@ -5,8 +5,134 @@
 //! WCAG AA (`>= 4.5:1`) contrast across every interactive state (`Astra M11 / Opus M-6`).
 
 use gpui_kit::component::{Theme, ThemeMode, ThemeTokens};
-use gpui_kit::{App, Hsla, rgb};
+use gpui_kit::{App, Hsla, SharedString, rgb};
 use serde::{Deserialize, Serialize};
+
+use crate::config::{SYSTEM_UI_FONT_FAMILY, sanitize_font_family};
+
+/// Curated technical HUD, geometric sans, and crisp monospace quick-pick candidates shown in
+/// Preferences when actually installed on the local OS.
+const CURATED_UI_FONT_CANDIDATES: &[&str] = &[
+    "Inter",
+    "Geist",
+    "SF Pro Text",
+    "Avenir Next",
+    "DIN Alternate",
+    "Helvetica Neue",
+    "GeistMono Nerd Font",
+    "JetBrainsMono Nerd Font",
+    "CommitMono Nerd Font",
+    "FiraCode Nerd Font",
+    "Iosevka Nerd Font",
+    "SF Mono",
+    "Menlo",
+    "Segoe UI",
+    "Ubuntu",
+];
+
+/// Known non-text symbol, pictogram, ornament, braille, and emoji font families whose Latin
+/// codepoints render as unreadable symbols (`Astra M1`).
+pub fn is_non_text_symbol_font(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "webdings"
+            | "wingdings"
+            | "wingdings 2"
+            | "wingdings 3"
+            | "zapf dingbats"
+            | "symbol"
+            | "apple symbols"
+            | "apple braille"
+            | "apple color emoji"
+            | "bodoni ornaments"
+            | "hoefler text ornaments"
+            | "gb18030 bitmap"
+            | "marlett"
+            | "segoe ui symbol"
+            | "segoe ui emoji"
+            | "noto color emoji"
+    ) || lower.contains("dingbat")
+        || lower.contains("wingding")
+        || lower.contains("webding")
+        || lower.contains("braille")
+        || lower.contains("ornament")
+        || lower.ends_with(" emoji")
+}
+
+/// Enumerates sorted, deduplicated, user-selectable OS font families from GPUI's platform text
+/// system, excluding hidden `.`-prefixed internal system faces and non-text symbol/pictogram fonts.
+pub fn enumerate_user_font_families(cx: &App) -> Vec<String> {
+    let mut names: Vec<String> = cx
+        .text_system()
+        .all_font_names()
+        .into_iter()
+        .filter_map(|raw| sanitize_font_family(&raw))
+        .filter(|name| !is_non_text_symbol_font(name))
+        .collect();
+    names.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    names.dedup();
+    names
+}
+
+/// Picks up to 6 crisp, installed quick-pick UI font presets from `available` spanning geometric
+/// sans, condensed HUD, and monospace families.
+pub fn curated_installed_ui_fonts(available: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(6);
+    for candidate in CURATED_UI_FONT_CANDIDATES {
+        if let Some(exact) = available.iter().find(|f| f.as_str() == *candidate) {
+            out.push(exact.clone());
+            if out.len() >= 6 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Resolves a configured UI font family safely against the installed system font list so an
+/// uninstalled or manually edited family in `companion.json` never crashes GPUI text layout.
+///
+/// Returns `(gpui_font_family, is_missing_fallback)`:
+/// - `configured == None` -> `(".SystemUIFont", false)`
+/// - `available == Some(list)` with `!list.is_empty()` -> exact match `(name, false)` or safe
+///   fallback `(".SystemUIFont", true)`
+/// - `available == Some([])` (headless `TestTextSystem` stub) -> `(".SystemUIFont", false)`
+/// - `available == None` (not yet enumerated) -> `(".SystemUIFont", false)`
+pub fn resolve_active_ui_font(
+    configured: Option<&str>,
+    available: Option<&[String]>,
+) -> (SharedString, bool) {
+    let Some(clean) = configured.and_then(sanitize_font_family) else {
+        return (SharedString::from(SYSTEM_UI_FONT_FAMILY), false);
+    };
+    if is_non_text_symbol_font(&clean) {
+        // Astra R6 M1: signal fallback=true so excluded symbol fonts never render as an active
+        // custom pill and transparently report fallback to System UI!
+        return (SharedString::from(SYSTEM_UI_FONT_FAMILY), true);
+    }
+    match available {
+        Some(list) if !list.is_empty() => {
+            if list.iter().any(|f| f == &clean) {
+                (SharedString::from(clean), false)
+            } else {
+                (SharedString::from(SYSTEM_UI_FONT_FAMILY), true)
+            }
+        }
+        _ => (SharedString::from(SYSTEM_UI_FONT_FAMILY), false),
+    }
+}
+
+/// Applies the resolved UI font family directly onto GPUI Kit's global `Theme` and syncs the
+/// `gpui-base` projection (`BaseTheme.tokens.typography.sans`) so every widget stays in step.
+pub fn apply_ui_font_to_gpui_theme(ui_font_family: &SharedString, cx: &mut App) {
+    Theme::global_mut(cx).font_family = ui_font_family.clone();
+    Theme::sync_base(cx);
+}
 
 /// Selectable visual themes matching `docs/SIDEBAR_DESIGN_SPEC.md` §2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -40,9 +166,10 @@ impl ThemeId {
         matches!(self, Self::SwitchboardObsidian | Self::AmberConstellation)
     }
 
-    /// Synchronizes GPUI Kit's global component `Theme` (`ThemeMode` + opaque WCAG-verified
-    /// resting/hover/active button, input, and text tokens) with this Switchboard palette.
-    pub fn apply_gpui_theme(self, cx: &mut App) {
+    /// Synchronizes GPUI Kit's global component `Theme` (`ThemeMode`, resolved UI `font_family`,
+    /// and opaque WCAG-verified resting/hover/active button, input, and text tokens) with this
+    /// Switchboard palette.
+    pub fn apply_gpui_theme(self, ui_font_family: &SharedString, cx: &mut App) {
         let mode = if self.is_dark() {
             ThemeMode::Dark
         } else {
@@ -51,6 +178,7 @@ impl ThemeId {
         Theme::change(mode, None, cx);
         let p = self.palette();
         let theme = Theme::global_mut(cx);
+        theme.font_family = ui_font_family.clone();
         theme.colors.background = rgb(p.bg).into();
         theme.colors.foreground = rgb(p.text).into();
         theme.colors.border = rgb(p.border).into();
@@ -89,6 +217,7 @@ impl ThemeId {
         theme.colors.popover = rgb(p.surface).into();
         theme.colors.popover_foreground = rgb(p.text).into();
         theme.tokens = ThemeTokens::from(theme.colors);
+        Theme::sync_base(cx);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -257,6 +386,69 @@ mod tests {
         let l2 = relative_luminance(bg);
         let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
         (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn ui_font_resolution_picks_installed_presets_and_falls_back_safely() {
+        let installed: Vec<String> = vec![
+            "Avenir Next",
+            "CommitMono Nerd Font",
+            "DIN Alternate",
+            "GeistMono Nerd Font",
+            "Helvetica Neue",
+            "Iosevka Nerd Font",
+            "Menlo",
+            "SF Mono",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let curated = curated_installed_ui_fonts(&installed);
+        assert_eq!(
+            curated,
+            vec![
+                "Avenir Next",
+                "DIN Alternate",
+                "Helvetica Neue",
+                "GeistMono Nerd Font",
+                "CommitMono Nerd Font",
+                "Iosevka Nerd Font",
+            ]
+        );
+
+        assert_eq!(
+            resolve_active_ui_font(None, Some(&installed)),
+            (SharedString::from(SYSTEM_UI_FONT_FAMILY), false)
+        );
+        assert_eq!(
+            resolve_active_ui_font(Some("DIN Alternate"), Some(&installed)),
+            (SharedString::from("DIN Alternate"), false)
+        );
+        assert_eq!(
+            resolve_active_ui_font(Some("Uninstalled Custom Font"), Some(&installed)),
+            (SharedString::from(SYSTEM_UI_FONT_FAMILY), true)
+        );
+        // Astra M1: symbol/pictogram fonts are rejected and transparently flag fallback=true!
+        for bad_sym in [
+            "Webdings",
+            "Wingdings",
+            "Wingdings 2",
+            "Wingdings 3",
+            "Zapf Dingbats",
+            "Apple Braille",
+        ] {
+            assert!(is_non_text_symbol_font(bad_sym));
+            assert_eq!(
+                resolve_active_ui_font(Some(bad_sym), Some(&installed)),
+                (SharedString::from(SYSTEM_UI_FONT_FAMILY), true)
+            );
+        }
+        // Headless test text system with empty font list never crashes or flags missing.
+        assert_eq!(
+            resolve_active_ui_font(Some("DIN Alternate"), Some(&[])),
+            (SharedString::from(SYSTEM_UI_FONT_FAMILY), false)
+        );
     }
 
     #[test]

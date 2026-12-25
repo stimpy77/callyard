@@ -3198,6 +3198,10 @@ mod tests {
             )
             .expect("plugin metadata register");
         assert_eq!(
+            hook_reg.location_rev, 1,
+            "ADR-0012 §7: new attachments on upgraded V6 DB must initialize location_rev to 1"
+        );
+        assert_eq!(
             plugin_reg.location_rev, hook_reg.location_rev,
             "metadata-only plugin registration must NOT bump location_rev"
         );
