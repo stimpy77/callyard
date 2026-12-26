@@ -1169,6 +1169,7 @@ pub(crate) fn format_rpc_result(res: &RpcResult) -> String {
             outcome,
             detail,
             resume_cmd,
+            ..
         } => {
             let mut out = format!("focus @{member_name} ({host_kind}, {outcome}): {detail}");
             if let Some(cmd) = resume_cmd {
@@ -1225,6 +1226,7 @@ pub(crate) fn format_rpc_result(res: &RpcResult) -> String {
             outcome,
             detail,
             resume_cmd,
+            ..
         } => {
             let mut out = format!(
                 "focus-alert {alert_id} (@{member_name}, {host_kind}, {outcome}): {detail}"

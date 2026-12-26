@@ -424,6 +424,7 @@ impl TerminalHost for RexHost {
                         "focused rex block `{}` in session `{sid}`, but no Rex GUI app client is connected",
                         live.surface_id
                     ),
+                    client_pid: None,
                 });
             };
             let mut sel_args = Self::base_args(live.socket_path.as_deref());
@@ -446,12 +447,14 @@ impl TerminalHost for RexHost {
                         sel_out.exit_code,
                         sel_out.stderr.trim()
                     ),
+                    client_pid: None,
                 }),
                 Err(err) => Ok(FocusOutcome::SelectedWindowNotRaised {
                     detail: format!(
                         "focused rex block `{}`, but Rex GUI session.select errored: {err}",
                         live.surface_id
                     ),
+                    client_pid: None,
                 }),
             }
         } else {
@@ -460,6 +463,7 @@ impl TerminalHost for RexHost {
                     "focused rex block `{}` without a resolved Rex GUI session_id",
                     live.surface_id
                 ),
+                client_pid: None,
             })
         }
     }

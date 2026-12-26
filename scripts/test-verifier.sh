@@ -1820,7 +1820,7 @@ if out="$(run_verifier_fn "$M4_LEAK" "check_evidence_redacted" 2>&1)"; then
 fi
 pass_msg "M4 redaction leak rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
 
-echo "==> [9/9] M4.5a typed live-results.json, Cargo JSON feature isolation & Companion provenance adversarial mutations"
+echo "==> [9/10] M4.5a typed live-results.json, Cargo JSON feature isolation & Companion provenance adversarial mutations"
 M45A_FIX="$TMP_WORK/m45a-fix"
 mkdir -p "$M45A_FIX/docs/evidence/M4.5a" "$M45A_FIX/scripts" "$M45A_FIX/probes/m45a" \
          "$M45A_FIX/target/debug" \
@@ -2205,5 +2205,466 @@ if out="$(run_verifier_fn "$M45A_LEAK" "check_evidence_redacted" 2>&1)"; then
   die "M4.5a unredacted personal path leak UNEXPECTEDLY PASSED!"
 fi
 pass_msg "M4.5a redaction leak rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
+
+echo "==> [10/10] M4.5b typed live-results.json, AX docking hosts, sliver, split-divider & provenance adversarial mutations"
+M45B_FIX="$TMP_WORK/m45b-fix"
+mkdir -p "$M45B_FIX/docs/evidence/M4.5b" "$M45B_FIX/scripts" "$M45B_FIX/probes/m45b" \
+         "$M45B_FIX/target/debug" \
+         "$M45B_FIX/crates/callyard-protocol/src" \
+         "$M45B_FIX/apps/callyard-companion/target/release" \
+         "$M45B_FIX/apps/callyard-companion/target/debug" \
+         "$M45B_FIX/apps/callyard-companion/src" \
+         "$M45B_FIX/apps/callyard-companion/Resources" \
+         "$M45B_FIX/apps/callyard-companion/scripts" \
+         "$M45B_FIX/fake-companion/CallyardCompanion.app/Contents/MacOS"
+cp "$ROOT_DIR/scripts/verify-milestone.sh" "$M45B_FIX/scripts/verify-milestone.sh"
+printf 'synthetic-callyard-m45b-bin\n' > "$M45B_FIX/target/debug/callyard"
+printf 'synthetic-raw-companion-m45b-bin\n' > "$M45B_FIX/apps/callyard-companion/target/release/callyard-companion"
+printf 'synthetic-debug-driver-m45b-bin\n' > "$M45B_FIX/apps/callyard-companion/target/debug/callyard-companion"
+printf 'synthetic-signed-companion-m45b-bin\n' > "$M45B_FIX/fake-companion/CallyardCompanion.app/Contents/MacOS/callyard-companion"
+printf '#!/usr/bin/env python3\n# synthetic m45b probe\n' > "$M45B_FIX/probes/m45b/live-docking-phase-b.py"
+printf '[package]\nname = "callyard-protocol"\n' > "$M45B_FIX/crates/callyard-protocol/Cargo.toml"
+printf 'pub const PROTO: u8 = 2;\n' > "$M45B_FIX/crates/callyard-protocol/src/lib.rs"
+printf '[package]\nname = "callyard-companion"\n' > "$M45B_FIX/apps/callyard-companion/Cargo.toml"
+printf '# lock\n' > "$M45B_FIX/apps/callyard-companion/Cargo.lock"
+printf '0.1.0\n' > "$M45B_FIX/apps/callyard-companion/VERSION"
+printf 'fn main() {}\n' > "$M45B_FIX/apps/callyard-companion/src/main.rs"
+printf '<plist/>\n' > "$M45B_FIX/apps/callyard-companion/Resources/Info.plist.template"
+printf '#!/usr/bin/env bash\n' > "$M45B_FIX/apps/callyard-companion/scripts/bundle-app.sh"
+printf '#!/usr/bin/env bash\n' > "$M45B_FIX/apps/callyard-companion/scripts/build-driver.sh"
+
+M45B_BIN_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$M45B_FIX/target/debug/callyard")"
+M45B_RAW_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$M45B_FIX/apps/callyard-companion/target/release/callyard-companion")"
+M45B_DRIVER_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$M45B_FIX/apps/callyard-companion/target/debug/callyard-companion")"
+M45B_SIGNED_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$M45B_FIX/fake-companion/CallyardCompanion.app/Contents/MacOS/callyard-companion")"
+M45B_PROBE_SHA="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$M45B_FIX/probes/m45b/live-docking-phase-b.py")"
+M45B_SOURCES_SHA="$(python3 - "$M45B_FIX/apps/callyard-companion" <<'PY'
+import hashlib, sys
+from pathlib import Path
+comp_dir = Path(sys.argv[1]).resolve()
+repo_root = comp_dir.parent.parent
+h = hashlib.sha256()
+entries = []
+for rel in ("Cargo.toml", "Cargo.lock", "VERSION", "scripts/bundle-app.sh", "scripts/build-driver.sh"):
+    p = comp_dir / rel
+    if p.is_file():
+        entries.append((f"companion/{rel}", p))
+for sub in ("src", "Resources"):
+    d = comp_dir / sub
+    if d.is_dir():
+        for p in sorted(d.rglob("*")):
+            if p.is_file() and not p.name.startswith("."):
+                entries.append((f"companion/{p.relative_to(comp_dir).as_posix()}", p))
+proto_dir = repo_root / "crates" / "callyard-protocol"
+if (proto_dir / "Cargo.toml").is_file():
+    entries.append(("callyard-protocol/Cargo.toml", proto_dir / "Cargo.toml"))
+if (proto_dir / "src").is_dir():
+    for p in sorted((proto_dir / "src").rglob("*")):
+        if p.is_file() and not p.name.startswith("."):
+            entries.append((f"callyard-protocol/{p.relative_to(proto_dir).as_posix()}", p))
+entries = sorted(set(entries), key=lambda kv: kv[0])
+for rel, p in entries:
+    h.update(rel.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(p.read_bytes())
+    h.update(b"\x00")
+print(h.hexdigest())
+PY
+)"
+
+cat > "$M45B_FIX/apps/callyard-companion/target/debug/callyard-companion.driver-manifest.json" <<JSON
+{
+  "built_by": "build-driver.sh",
+  "companion_sources_sha256": "$M45B_SOURCES_SHA",
+  "driver_bin_sha256": "$M45B_DRIVER_SHA"
+}
+JSON
+
+cat > "$M45B_FIX/fake-companion/CallyardCompanion.app.manifest.json" <<JSON
+{
+  "bundle_identifier": "dev.callyard.companion",
+  "version": "0.1.0",
+  "entitlement_bytes": 0,
+  "hardened_runtime": true,
+  "companion_sources_sha256": "$M45B_SOURCES_SHA",
+  "raw_release_bin_sha256": "$M45B_RAW_SHA",
+  "signed_installed_bin_sha256": "$M45B_SIGNED_SHA",
+  "signing_policy": "adhoc",
+  "cdhash": "11223344556677889900aabbccddeeff11223344",
+  "release_artifact_features": {
+    "callyard-companion": ["default"],
+    "gpui-kit": ["assets", "component", "gpui-pre"],
+    "gpui": ["default"]
+  }
+}
+JSON
+
+python3 - "$M45B_FIX" "$M45B_BIN_SHA" "$M45B_RAW_SHA" "$M45B_SIGNED_SHA" "$M45B_DRIVER_SHA" "$M45B_SOURCES_SHA" "$M45B_PROBE_SHA" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+fix_dir = Path(sys.argv[1])
+bin_sha, raw_sha, signed_sha, driver_sha, sources_sha, probe_sha = sys.argv[2:8]
+ev = fix_dir / "docs" / "evidence" / "M4.5b"
+png_stub = b"\x89PNG\r\n\x1a\n" + (b"\x00" * 8000)
+png_sha = hashlib.sha256(png_stub).hexdigest()
+for shot in (
+    "shot-m45b-dock-modal-stale-grant.png",
+    "shot-m45b-docked-rail-divider.png",
+):
+    (ev / shot).write_bytes(png_stub)
+
+prov = {
+    "callyard_bin_sha256": bin_sha,
+    "companion_raw_release_sha256": raw_sha,
+    "companion_signed_installed_sha256": signed_sha,
+    "companion_driver_bin_sha256": driver_sha,
+    "companion_sources_sha256": sources_sha,
+    "probe_script_sha256": probe_sha,
+}
+results = [
+    {
+        "case_id": "m45b-live-release-bundle-ax-fallback-hotkey-and-enumeration",
+        "version": "callyard=0.1.0-dev",
+        "status": "pass",
+        "evidence_file": "docs/evidence/M4.5b/live-docking-phase-b.md",
+        "observations": {
+            **prov,
+            "zero_gui_leak": True,
+            "zero_entitlements": True,
+            "zero_driver_in_release": True,
+            "driver_manifest_matches": True,
+            "bundle_id": "dev.callyard.companion",
+            "lsui_element": True,
+            "cdhash": "11223344556677889900aabbccddeeff11223344",
+            "launchservices_ppid": 1,
+            "release_trust_observed": "trusted",
+            "release_live_ax_write_verified": True,
+            "displays_detected": 1,
+            "attachable_windows_detected": 4,
+            "hotkey_registered_count": 1,
+            "hotkey_label": "⌃⌥Space",
+            "sliver_nonactivating_accessory_verified": True,
+            "sidebar_accessory_verified": True,
+            "accessibility_denied_fallback_verified": True,
+        },
+    },
+    {
+        "case_id": "m45b-live-driver-dock-modal-split-divider-and-sliver-ui",
+        "version": "callyard=0.1.0-dev",
+        "status": "pass",
+        "evidence_file": "docs/evidence/M4.5b/live-docking-phase-b.md",
+        "observations": {
+            **prov,
+            "stale_grant_modal_verified": True,
+            "recovery_banner_verified": True,
+            "docked_rail_controls_verified": True,
+            "screenshots_count": 2,
+        },
+    },
+    {
+        "case_id": "m45b-live-macos-ax-hosts-docking-resize-layout-and-deep-focus",
+        "version": "callyard=0.1.0-dev",
+        "status": "pass",
+        "evidence_file": "docs/evidence/M4.5b/live-docking-phase-b.md",
+        "observations": {
+            **prov,
+            "ax_trusted": True,
+            "hosts_verified": ["cmux2", "rex", "terminal"],
+            "all_three_hosts_verified": True,
+            "config_private_mode_0600_verified": True,
+            "split_divider_initial_width": 460.0,
+            "split_divider_persisted_width": 340.0,
+            "sliver_nonactivating_focus_preserved": True,
+            "sliver_click_reexpand_verified": True,
+            "host_restore_width_delta_px": 4.0,
+            "vorssaint_layout_applied": True,
+            "operator_preexisting_terminal_windows_untouched": True,
+            "crash_recovery_auto_restored": True,
+            "crash_recovery_manual_preserved": True,
+            "deep_focus_hint_verified": True,
+            "deep_focus_stale_refused_null_hint": True,
+            "deep_focus_os_window_raise_verified": True,
+        },
+    },
+]
+(ev / "live-results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+report = {
+    "milestone": "M4.5b",
+    "versions": "callyard=0.1.0-dev",
+    "operator_home_config_untouched": True,
+    "provenance": prov,
+    "case1_trace": {
+        "gui_hits_in_root_workspace": [],
+        "signing_id": "dev.callyard.companion",
+        "cdhash": "11223344556677889900aabbccddeeff11223344",
+        "release_artifact_features": {
+            "callyard-companion": ["default"],
+            "gpui-kit": ["assets", "component", "gpui-pre"],
+            "gpui": ["default"],
+        },
+        "launchservices_ppid": 1,
+        "release_dock_init": {
+            "trust": "trusted",
+            "displays": 1,
+            "attachable_windows": 4,
+            "hotkey_registered": 1,
+            "hotkey_label": "⌃⌥Space",
+        },
+        "release_live_ax_restore": {
+            "crash_recovery_source": "seeded_managed_dock_record",
+            "target_original_frame": {"x": 100.0, "y": 90.0, "width": 980.0, "height": 560.0},
+            "before_frame": {"x": 460.0, "y": 90.0, "width": 620.0, "height": 560.0},
+            "after_frame": {"x": 100.0, "y": 90.0, "width": 980.0, "height": 560.0},
+            "managed_dock_cleared": True,
+        },
+        "sliver_nonactivating_panel_verified": True,
+        "sidebar_accessory_verified": True,
+        "accessibility_denied_fallback_verified": True,
+        "denied_fallback_mode": "simulated_force_floating_dock",
+    },
+    "case2_trace": {
+        "simulated_dock_states": ["stale_grant", "docked_left"],
+        "screenshot_sha256": {
+            "shot-m45b-dock-modal-stale-grant.png": png_sha,
+            "shot-m45b-docked-rail-divider.png": png_sha,
+        }
+    },
+    "case3_trace": {
+        "hosts_verified": {
+            "terminal": {
+                "disposable_window_id": 101,
+                "before_attach_frame": {"x": 40.0, "y": 80.0, "width": 1080.0, "height": 620.0},
+                "while_docked_frame": {"x": 500.0, "y": 80.0, "width": 620.0, "height": 620.0},
+                "after_detach_frame": {"x": 40.0, "y": 80.0, "width": 1080.0, "height": 620.0},
+                "shrink_px": 460.0,
+                "restore_delta_px": 0.0,
+                "managed_dock_present_while_docked": True,
+                "managed_dock_cleared_after_detach": True,
+                "attached_and_detached_ok": True,
+            },
+            "cmux2": {
+                "disposable_window_id": 102,
+                "before_attach_frame": {"x": 80.0, "y": 90.0, "width": 1040.0, "height": 620.0},
+                "while_docked_frame": {"x": 420.0, "y": 90.0, "width": 700.0, "height": 620.0},
+                "after_detach_frame": {"x": 80.0, "y": 90.0, "width": 1040.0, "height": 620.0},
+                "shrink_px": 340.0,
+                "restore_delta_px": 0.0,
+                "managed_dock_present_while_docked": True,
+                "managed_dock_cleared_after_detach": True,
+                "attached_and_detached_ok": True,
+            },
+            "rex": {
+                "disposable_window_id": 103,
+                "before_attach_frame": {"x": 120.0, "y": 100.0, "width": 1000.0, "height": 600.0},
+                "while_docked_frame": {"x": 460.0, "y": 100.0, "width": 660.0, "height": 600.0},
+                "after_detach_frame": {"x": 120.0, "y": 100.0, "width": 1000.0, "height": 600.0},
+                "shrink_px": 340.0,
+                "restore_delta_px": 0.0,
+                "managed_dock_present_while_docked": True,
+                "managed_dock_cleared_after_detach": True,
+                "attached_and_detached_ok": True,
+            },
+        },
+        "term_display_id": 1,
+        "split_divider_initial_width": 460.0,
+        "split_divider_persisted_width": 340.0,
+        "split_divider_before_drag_host_frame": {"x": 500.0, "y": 80.0, "width": 620.0, "height": 620.0},
+        "split_divider_after_drag_host_frame": {"x": 380.0, "y": 80.0, "width": 740.0, "height": 620.0},
+        "sliver_panel_nonactivating_verified": True,
+        "sliver_frontmost_pid_after": 2001,
+        "sliver_expected_frontmost_pid": 2001,
+        "sliver_companion_driver_pid": 9999,
+        "sliver_before_collapse_host_frame": {"x": 40.0, "y": 80.0, "width": 1080.0, "height": 620.0},
+        "sliver_while_docked_host_frame": {"x": 380.0, "y": 80.0, "width": 740.0, "height": 620.0},
+        "sliver_after_collapse_host_frame": {"x": 40.0, "y": 80.0, "width": 1076.0, "height": 620.0},
+        "sliver_reexpanded_host_frame": {"x": 380.0, "y": 80.0, "width": 740.0, "height": 620.0},
+        "sliver_window_closed_after_click": True,
+        "sliver_click_reexpand_verified": True,
+        "host_restore_width_delta_px": 4.0,
+        "vorssaint_layout_title_hint": "CALLYARD-M45B-DISP-1234",
+        "vorssaint_layout_before": {"x": 460.0, "y": 250.0, "width": 580.0, "height": 380.0},
+        "vorssaint_layout_after": {"x": 120.0, "y": 126.0, "width": 846.0, "height": 548.0},
+        "operator_preexisting_terminal_windows_untouched": True,
+        "operator_preexisting_terminal_frames_before": [
+            {"slot": 0, "frame": {"x": 20.0, "y": 40.0, "width": 800.0, "height": 500.0}}
+        ],
+        "operator_preexisting_terminal_frames_after": [
+            {"slot": 0, "frame": {"x": 20.0, "y": 40.0, "width": 800.0, "height": 500.0}}
+        ],
+        "crash_recovery_frames": {
+            "crash_recovery_source": "seeded_managed_dock_record",
+            "saved_frame": {"x": 70.0, "y": 90.0, "width": 920.0, "height": 580.0},
+            "shrunk_frame": {"x": 380.0, "y": 80.0, "width": 720.0, "height": 560.0},
+            "auto_recovered_frame": {"x": 70.0, "y": 90.0, "width": 920.0, "height": 580.0},
+            "manual_frame": {"x": 260.0, "y": 140.0, "width": 660.0, "height": 480.0},
+            "after_manual_guard_frame": {"x": 260.0, "y": 140.0, "width": 660.0, "height": 480.0},
+        },
+        "crash_recovery_auto_restored": True,
+        "crash_recovery_manual_preserved": True,
+        "deep_focus_hint": {
+            "outcome": "unsupported_with_hint",
+            "focus_result_source": "live_daemon_replayed_via_driver_hook",
+            "bundle_id": "com.apple.Terminal",
+            "root_pid_matched": True,
+            "resolved_gui_pid_matched_terminal": True,
+            "companion_raise_event_verified": True,
+            "companion_raise_os_outcome": "activated_app_only",
+            "frontmost_before_raise_pid": 3001,
+            "expected_focus_away_pid": 3001,
+            "frontmost_after_raise_pid": 2001,
+            "expected_raise_pid": 2001,
+            "os_window_raise_frontmost_matched": True,
+            "attachment_gen": 1,
+            "stale_outcome": "stale_member_identity",
+            "stale_os_window_hint_key_present": True,
+            "stale_os_window_hint": None,
+        },
+    },
+}
+(ev / "live-docking-phase-b.md").write_text(
+    "# synthetic M4.5b evidence\n\n```json\n" + json.dumps(report, indent=2) + "\n```\n",
+    encoding="utf-8",
+)
+PY
+
+M45B_FAKE_COMP="fake-companion/CallyardCompanion.app/Contents/MacOS/callyard-companion"
+run_verifier_fn "$M45B_FIX" "validate_m45b_live_results_json docs/evidence/M4.5b/live-results.json docs/evidence/M4.5b 0 m5 $M45B_FAKE_COMP" >/dev/null \
+  || die "complete M4.5b fixture (post-M4.5b historical mode) should have PASSED!"
+pass_msg "complete M4.5b fixture PASSED (post-M4.5b historical mode)"
+
+out="$(run_verifier_fn "$M45B_FIX" "validate_m45b_live_results_json docs/evidence/M4.5b/live-results.json docs/evidence/M4.5b 1 m4.5b $M45B_FAKE_COMP" 2>&1)" \
+  || die "M4.5b matching 6-way provenance fixture should have PASSED! Output: $out"
+echo "$out" | grep -Fq "M4.5b live 6-way provenance verified:" \
+  || die "M4.5b matching provenance failed to print verified line! Output: $out"
+pass_msg "M4.5b matching 6-way provenance + zero-driver manifest PASSED"
+
+if out="$(CALLYARD_SKIP_BIN_SHA_MATCH=1 run_verifier_fn "$M45B_FIX" "validate_m45b_live_results_json docs/evidence/M4.5b/live-results.json docs/evidence/M4.5b 1 m4.5b $M45B_FAKE_COMP" 2>&1)"; then
+  die "M4.5b CALLYARD_SKIP_BIN_SHA_MATCH env bypass UNEXPECTEDLY PASSED!"
+fi
+pass_msg "M4.5b env bypass rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
+
+assert_m45b_mutation_fails() {
+  local name="$1"
+  local enforce_flag="$2"
+  local mut_py="$3"
+  local copy="$TMP_WORK/m45b-mut-$name"
+  rm -rf "$copy"
+  cp -R "$M45B_FIX" "$copy"
+  (cd "$copy" && python3 -c "$mut_py")
+  if out="$(run_verifier_fn "$copy" "validate_m45b_live_results_json docs/evidence/M4.5b/live-results.json docs/evidence/M4.5b $enforce_flag m4.5b $M45B_FAKE_COMP" 2>&1)"; then
+    die "M4.5b MUTATION '$name' UNEXPECTEDLY PASSED!"
+  fi
+  local fail_line
+  fail_line="$(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1 || true)"
+  [[ -n "$fail_line" ]] || die "M4.5b MUTATION '$name' failed without FAIL: diagnostic (output was: $out)"
+  pass_msg "M4.5b mutation rejected [$name]: $fail_line"
+}
+
+assert_m45b_mutation_fails "stale-callyard-bin-sha" 1 \
+  'open("target/debug/callyard","wb").write(b"rebuilt\n")'
+assert_m45b_mutation_fails "stale-signed-companion-sha" 1 \
+  'open("fake-companion/CallyardCompanion.app/Contents/MacOS/callyard-companion","wb").write(b"tampered\n")'
+assert_m45b_mutation_fails "stale-raw-release-sha" 1 \
+  'open("apps/callyard-companion/target/release/callyard-companion","wb").write(b"rebuilt\n")'
+assert_m45b_mutation_fails "stale-driver-bin-sha" 1 \
+  'open("apps/callyard-companion/target/debug/callyard-companion","wb").write(b"rebuilt\n")'
+assert_m45b_mutation_fails "stale-companion-sources-sha" 1 \
+  'open("apps/callyard-companion/src/main.rs","wb").write(b"fn main() { /* mutated */ }\n")'
+assert_m45b_mutation_fails "stale-protocol-source-sha" 1 \
+  'open("crates/callyard-protocol/src/lib.rs","wb").write(b"pub const PROTO: u8 = 9;\n")'
+assert_m45b_mutation_fails "stale-probe-script-sha" 1 \
+  'open("probes/m45b/live-docking-phase-b.py","a").write("# mutated\n")'
+assert_m45b_mutation_fails "forbidden-driver-feature-in-manifest" 1 \
+  'import json; p="fake-companion/CallyardCompanion.app.manifest.json"; d=json.load(open(p)); d["release_artifact_features"]["gpui-kit"].append("driver"); json.dump(d,open(p,"w"))'
+assert_m45b_mutation_fails "nonzero-entitlement-bytes" 1 \
+  'import json; p="fake-companion/CallyardCompanion.app.manifest.json"; d=json.load(open(p)); d["entitlement_bytes"]=32; json.dump(d,open(p,"w"))'
+assert_m45b_mutation_fails "missing-rex-host" 0 \
+  'import json; p="docs/evidence/M4.5b/live-results.json"; d=json.load(open(p)); d[2]["observations"]["hosts_verified"]=["cmux2","terminal"]; json.dump(d,open(p,"w"))'
+assert_m45b_mutation_fails "split-divider-not-shifted" 0 \
+  'import json; p="docs/evidence/M4.5b/live-results.json"; d=json.load(open(p)); d[2]["observations"]["split_divider_persisted_width"]=440.0; json.dump(d,open(p,"w"))'
+assert_m45b_mutation_fails "split-divider-bool-spoof" 0 \
+  'import json; p="docs/evidence/M4.5b/live-results.json"; d=json.load(open(p)); d[2]["observations"]["split_divider_persisted_width"]=True; json.dump(d,open(p,"w"))'
+assert_m45b_mutation_fails "host-did-not-actually-shrink" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"while_docked_frame\": {\n          \"x\": 460.0,\n          \"y\": 100.0,\n          \"width\": 660.0", "\"while_docked_frame\": {\n          \"x\": 120.0,\n          \"y\": 100.0,\n          \"width\": 995.0"))'
+assert_m45b_mutation_fails "split-divider-host-unmoved" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"split_divider_after_drag_host_frame\": {\n      \"x\": 380.0,\n      \"y\": 80.0,\n      \"width\": 740.0", "\"split_divider_after_drag_host_frame\": {\n      \"x\": 500.0,\n      \"y\": 80.0,\n      \"width\": 622.0"))'
+assert_m45b_mutation_fails "sliver-stole-frontmost-focus" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"sliver_frontmost_pid_after\": 2001", "\"sliver_frontmost_pid_after\": 9999"))'
+assert_m45b_mutation_fails "sliver-frontmost-wrong-unrelated-pid" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"sliver_frontmost_pid_after\": 2001", "\"sliver_frontmost_pid_after\": 3333"))'
+assert_m45b_mutation_fails "release-trust-not-trusted" 0 \
+  'import json; p="docs/evidence/M4.5b/live-results.json"; d=json.load(open(p)); d[0]["observations"]["release_trust_observed"]="denied"; json.dump(d,open(p,"w"))'
+assert_m45b_mutation_fails "release-live-ax-restore-unmoved" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"after_frame\": {\n        \"x\": 100.0,\n        \"y\": 90.0,\n        \"width\": 980.0", "\"after_frame\": {\n        \"x\": 460.0,\n        \"y\": 90.0,\n        \"width\": 622.0"))'
+assert_m45b_mutation_fails "operator-preexisting-terminal-frame-shifted" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"operator_preexisting_terminal_frames_after\": [\n      {\n        \"slot\": 0,\n        \"frame\": {\n          \"x\": 20.0", "\"operator_preexisting_terminal_frames_after\": [\n      {\n        \"slot\": 0,\n        \"frame\": {\n          \"x\": 45.0"))'
+assert_m45b_mutation_fails "vorssaint-layout-unmoved" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"vorssaint_layout_after\": {\n      \"x\": 120.0,\n      \"y\": 126.0,\n      \"width\": 846.0", "\"vorssaint_layout_after\": {\n      \"x\": 465.0,\n      \"y\": 250.0,\n      \"width\": 585.0"))'
+assert_m45b_mutation_fails "operator-terminal-touched-false" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"operator_preexisting_terminal_windows_untouched\": true", "\"operator_preexisting_terminal_windows_untouched\": false"))'
+assert_m45b_mutation_fails "crash-manual-guard-moved-window" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"after_manual_guard_frame\": {\n        \"x\": 260.0", "\"after_manual_guard_frame\": {\n        \"x\": 70.0"))'
+assert_m45b_mutation_fails "deep-focus-os-raise-false" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"os_window_raise_frontmost_matched\": true", "\"os_window_raise_frontmost_matched\": false"))'
+assert_m45b_mutation_fails "sliver-focus-false" 0 \
+  'import json; p="docs/evidence/M4.5b/live-results.json"; d=json.load(open(p)); d[2]["observations"]["sliver_nonactivating_focus_preserved"]=False; json.dump(d,open(p,"w"))'
+assert_m45b_mutation_fails "vorssaint-layout-false" 0 \
+  'import json; p="docs/evidence/M4.5b/live-results.json"; d=json.load(open(p)); d[2]["observations"]["vorssaint_layout_applied"]=False; json.dump(d,open(p,"w"))'
+assert_m45b_mutation_fails "crash-manual-guard-false" 0 \
+  'import json; p="docs/evidence/M4.5b/live-results.json"; d=json.load(open(p)); d[2]["observations"]["crash_recovery_manual_preserved"]=False; json.dump(d,open(p,"w"))'
+assert_m45b_mutation_fails "deep-focus-stale-refused-false" 0 \
+  'import json; p="docs/evidence/M4.5b/live-results.json"; d=json.load(open(p)); d[2]["observations"]["deep_focus_stale_refused_null_hint"]=False; json.dump(d,open(p,"w"))'
+assert_m45b_mutation_fails "deep-focus-stale-leaked-hint-in-trace" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"stale_os_window_hint\": null", "\"stale_os_window_hint\": {\"root_pid\": 123}"))'
+assert_m45b_mutation_fails "home-config-touched-false" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"operator_home_config_untouched\": true", "\"operator_home_config_untouched\": false"))'
+assert_m45b_mutation_fails "wrong-hotkey-stickies" 0 \
+  'import json; p="docs/evidence/M4.5b/live-results.json"; d=json.load(open(p)); d[0]["observations"]["hotkey_label"]="⌘⇧Y"; json.dump(d,open(p,"w"))'
+assert_m45b_mutation_fails "mismatched-screenshot-sha" 0 \
+  'open("docs/evidence/M4.5b/shot-m45b-dock-modal-stale-grant.png","wb").write(b"\x89PNG\r\n\x1a\n" + b"\x02"*8000)'
+assert_m45b_mutation_fails "invalid-png-header" 0 \
+  'open("docs/evidence/M4.5b/shot-m45b-docked-rail-divider.png","wb").write(b"NOTPNG"*2000)'
+assert_m45b_mutation_fails "missing-case-3" 0 \
+  'import json; p="docs/evidence/M4.5b/live-results.json"; d=json.load(open(p))[:-1]; json.dump(d,open(p,"w"))'
+assert_m45b_mutation_fails "reversed-divider-movement" 0 \
+  'import json, pathlib; p="docs/evidence/M4.5b/live-results.json"; d=json.load(open(p)); d[2]["observations"]["split_divider_persisted_width"]=540.0; json.dump(d,open(p,"w")); m=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); m.write_text(m.read_text().replace("\"split_divider_persisted_width\": 340.0", "\"split_divider_persisted_width\": 540.0"))'
+assert_m45b_mutation_fails "displaced-rex-restore-x" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"after_detach_frame\": {\n          \"x\": 120.0", "\"after_detach_frame\": {\n          \"x\": 260.0"))'
+assert_m45b_mutation_fails "crash-manual-guard-moved-y" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"after_manual_guard_frame\": {\n        \"x\": 260.0,\n        \"y\": 140.0", "\"after_manual_guard_frame\": {\n        \"x\": 260.0,\n        \"y\": 220.0"))'
+assert_m45b_mutation_fails "duplicate-host-window-id" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"disposable_window_id\": 103", "\"disposable_window_id\": 101"))'
+assert_m45b_mutation_fails "nonfinite-recovery-width" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"auto_recovered_frame\": {\n        \"x\": 70.0,\n        \"y\": 90.0,\n        \"width\": 920.0", "\"auto_recovered_frame\": {\n        \"x\": 70.0,\n        \"y\": 90.0,\n        \"width\": NaN"))'
+assert_m45b_mutation_fails "sliver-never-shrank-before-collapse" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"sliver_while_docked_host_frame\": {\n      \"x\": 380.0,\n      \"y\": 80.0,\n      \"width\": 740.0", "\"sliver_while_docked_host_frame\": {\n      \"x\": 40.0,\n      \"y\": 80.0,\n      \"width\": 1076.0"))'
+assert_m45b_mutation_fails "sliver-click-orphaned" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"sliver_window_closed_after_click\": true", "\"sliver_window_closed_after_click\": false"))'
+assert_m45b_mutation_fails "missing-stale-null-key" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"stale_os_window_hint_key_present\": true", "\"stale_os_window_hint_key_present\": false"))'
+assert_m45b_mutation_fails "missing-companion-raise-event" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"companion_raise_event_verified\": true", "\"companion_raise_event_verified\": false"))'
+assert_m45b_mutation_fails "missing-denied-fallback-mode-label" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"denied_fallback_mode\": \"simulated_force_floating_dock\"", "\"denied_fallback_mode\": \"\""))'
+assert_m45b_mutation_fails "missing-simulated-dock-states-label" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"simulated_dock_states\": [\n      \"stale_grant\",\n      \"docked_left\"\n    ]", "\"simulated_dock_states\": []"))'
+assert_m45b_mutation_fails "missing-case1-crash-recovery-source-label" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"crash_recovery_source\": \"seeded_managed_dock_record\"", "\"crash_recovery_source\": \"unknown\"", 1))'
+assert_m45b_mutation_fails "missing-case3-crash-recovery-source-label" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); t=p.read_text(); i=t.rfind("\"crash_recovery_source\": \"seeded_managed_dock_record\""); assert i!=-1; p.write_text(t[:i] + "\"crash_recovery_source\": \"unknown\"" + t[i+len("\"crash_recovery_source\": \"seeded_managed_dock_record\""):])'
+assert_m45b_mutation_fails "missing-focus-result-source-label" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"focus_result_source\": \"live_daemon_replayed_via_driver_hook\"", "\"focus_result_source\": \"unknown\""))'
+assert_m45b_mutation_fails "deep-focus-wrong-before-app" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M4.5b/live-docking-phase-b.md"); p.write_text(p.read_text().replace("\"frontmost_before_raise_pid\": 3001", "\"frontmost_before_raise_pid\": 4444"))'
+
+M45B_LEAK="$TMP_WORK/m45b-redaction-leak"
+rm -rf "$M45B_LEAK"
+cp -R "$M45B_FIX" "$M45B_LEAK"
+printf '\nleaked path: /Users/bob/private/companion.json\n' >> "$M45B_LEAK/docs/evidence/M4.5b/live-docking-phase-b.md"
+if out="$(run_verifier_fn "$M45B_LEAK" "check_evidence_redacted" 2>&1)"; then
+  die "M4.5b unredacted personal path leak UNEXPECTEDLY PASSED!"
+fi
+pass_msg "M4.5b redaction leak rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
 
 echo "==> All verifier regression tests PASSED!"

@@ -1,8 +1,66 @@
 # Callyard (`cyrd`)
 
-> **Work in Progress** — Live build-status README tracking Callyard's milestones, qualified harnesses, architecture decisions, and verification gates. *(Scheduled for a full branded adoption-ready rewrite once core end-to-end workflows are working well-ish — see the Post-`M4` checkpoint.)*
+**Local, crash-safe peer messaging, restart coordination, and magnetic switchboard HUD for coding-agent sessions.**
 
-Callyard is a local, crash-safe, single-binary Rust message broker and CLI (`callyard` / `cyrd`) that lets live coding-agent sessions across different harnesses (**Claude Code**, **Codex**, **Antigravity CLI (`agy`)**, **pi**, **omp**, and **OpenCode**) discover each other by name, exchange typed messages & replies while idle, coordinate planned restarts (`brb`), and alert the human operator — **without terminal `send-keys`, transcript mutation, MCP prompt-cache bloat, or listening network ports in v1**.
+Callyard lets live coding-agent sessions across different harnesses — **Claude Code**, **Codex**, and *(in `M5`)* **Antigravity CLI (`agy`)**, **pi**, **omp**, and **OpenCode** — discover each other by `@name` or hierarchical `@group`, exchange typed peer mail while idle, survive planned restarts (`brb`), and alert you cleanly through macOS Focus — **with zero terminal `send-keys`, zero transcript mutation, zero MCP prompt-cache bloat, and zero listening network ports in v1.**
+
+Pair the single-binary headless Rust broker (`callyard` / `cyrd`) with the optional, decoupled **`CallyardCompanion.app`** (native macOS `gpui-kit` GPU-rendered sidebar + OS menu bar HUD) to watch live agent traffic at 120Hz, manage hierarchical `@groups`, triage confirmations & replies in one `Attention` rail, snap magnetically beside **cmux 2**, **Rex**, **Terminal.app**, Ghostty, or desktop apps (T3 Code, Orca, Claude/ChatGPT Desktop), and recall named multi-window layouts.
+
+---
+
+## Why Callyard?
+
+| Problem with ad-hoc agent setups | How Callyard solves it |
+|---|---|
+| Agents in separate terminals can't talk without fragile clipboard/tmux `send-keys` hacks | **Native idle delivery** per harness (`in-session-plugin` for Claude Code, `app-server` WS-over-UDS queue for Codex) with **commit-before-I/O** SQLite `WAL` (`synchronous=FULL`) durability and zero silent auto-replay of `unknown` sends. |
+| Adding MCP servers bloats system prompts & busts prompt caches on every turn | **Zero MCP schemas, zero system-prompt prefix mutation.** Short `cyrd` CLI invocations + fast-path `<=150ms` hooks over local Unix sockets (`ADR-0005`). |
+| Prompt-injected agents shouldn't run host commands or forge operator notices | **Hybrid operator authority (`ADR-0004`/`0007`)**: kernel-verified caller↔attachment binding, anti-header-forgery message framing, out-of-band `callyard confirm` for high-impact actions, and optional bounded local `--dangerously-skip-guardrails` (`yolo`) that still keeps host-impacting actions operator-only. |
+| Terminal lock-in or bloated all-in-one IDEs | **Bring your own terminal & harnesses.** Works inside `cmux 2`, `Rex`, `tmux`, or plain terminals — and **CallyardCompanion** attaches magnetically outside your terminal as a separate, crash-isolated native sidebar + `14px` edge sliver. |
+| Missing urgent agent escalations during macOS Focus / Do Not Disturb | **Ad-hoc signed `CallyardNotifier.app` (`$0/yr`, `ADR-0011`)** with Focus **Allowed Apps** breakthrough, configurable urgent sound (`alerts.urgent_sound`), opt-in paired audio fallback, and stale-surface-safe click-to-focus. |
+
+---
+
+## Companion Switchboard HUD (`CallyardCompanion.app`)
+
+Built as an excluded Rust workspace ([`apps/callyard-companion/`](apps/callyard-companion/)) on [`gpui-kit`](https://gpui-kit.com/) so the core `callyard` binary stays 100% headless with zero GUI dependencies:
+
+- **120Hz 2D Metal Switchboard Canvas** with live agent nodes, hierarchical `@group` clusters, animated message arcs, and click-to-inspect telemetry.
+- **`Attention` Triage Queue & Pinned Operator Mail Composer** for reviewing OOB confirmations, unread agent replies, urgent alerts, and broadcasting to `@member`, `@group`, or `@all`.
+- **Magnetic Edge Docking & `14px` Non-Activating Sliver (`M4.5b`)**: attaches flush Left or Right to `cmux 2`, `Rex`, `Terminal.app`, or any visible macOS desktop app; drags in lockstep with a `4px` split-divider (`300px–560px`); collapses into a `14px` ambient edge sliver (`⌃⌥Space`) without stealing keyboard focus; and saves/restores **Vorssaint-plus named multi-window layouts** with ownership-aware crash recovery.
+- **4 WCAG-AA Themes + Live GUI Preferences** (Switchboard Obsidian, Vellum, Amber Console, Arctic Paper; pickable OS font & UI scale).
+- **Modular Opt-In Permissions**: runs cleanly in Floating mode without window-control permission. On macOS 27.3+, enabling magnetic docking uses **System Settings → Privacy & Security → System & App Protection Override** (or **Accessibility** on earlier macOS) for `CallyardCompanion.app` (zero Screen Recording permission required).
+
+| Docked Left Switchboard HUD | Magnetic Docking & Layouts Modal |
+|---|---|
+| ![Docked Left Companion Switchboard HUD](docs/evidence/M4.5b/shot-m45b-docked-rail-divider.png) | ![Magnetic Docking and Layouts Modal](docs/evidence/M4.5b/shot-m45b-dock-modal-stale-grant.png) |
+
+---
+
+## Quick Start (macOS Development Preview)
+
+```sh
+# 1. Build the single headless `callyard` binary
+cargo build -p callyard-cli
+
+# 2. Explore built-in topic docs (zero network calls)
+./target/debug/callyard --doc overview
+./target/debug/callyard --doc security
+
+# 3. Run the per-user broker daemon (local UDS only, zero TCP ports)
+./target/debug/callyard daemon
+
+# 4. Join sessions, organize @groups, exchange typed peer mail, or watch live
+./target/debug/callyard joinas backend -- "API & SQLite migrations"
+./target/debug/callyard group create core
+./target/debug/callyard group add core @backend
+./target/debug/callyard send @backend --type 2 -- "Review schema V6 before tagging?"
+./target/debug/callyard watch
+
+# 5. (Optional) Build & install the signed native Companion Sidebar + Menu Bar app
+./apps/callyard-companion/scripts/bundle-app.sh
+open ~/.local/share/callyard/CallyardCompanion.app
+./target/debug/callyard companion trust   # OOB kernel-verified cdhash enrollment
+```
 
 ---
 
@@ -17,8 +75,8 @@ Callyard is a local, crash-safe, single-binary Rust message broker and CLI (`cal
 | `M2b` | Full core: `rename`/`describe`/`find`, multi-recipient fan-out & `@all`, rate/causal limits, atomic `join` events & unified short-ID tombstones, `/clear --reclaim`, `pause`/`resume` barrier + orthogonal holds, cursor-paginated `inbox`, safe `execve` event commands & operator `events --follow` stream, minimal Swift notifier (`CallyardNotifier.app`), ≥3-root + 1-subagent live qualification | `APPROVED` | `milestone/m2b` | [M2b-full-core-events-notifier.md](docs/milestones/M2b-full-core-events-notifier.md) |
 | `M3` | Terminal hosts (`cmux 2`, `rex`, `tmux`, `plain`), minimal reversible `launchd`, boot-ID/sleep-aware restart cause analyzer, `brb` planned restarts (at-most-once `--then`, type-5 priority lane, bounded `yolo`, 10m post-boot monitor), 20 `m3_brb_*` tests, live 4-host + real Mac reboot evidence | `APPROVED` | `milestone/m3` | [M3-hosts-and-restarts.md](docs/milestones/M3-hosts-and-restarts.md) |
 | `M4` | Full Swift notifier (`CallyardNotifier.app` `v0.2.0`, configurable `alerts.urgent_sound`, Focus Allowed Apps + opt-in paired audio, stale-surface-safe click-to-focus), `callyard-notify` controls (mute/quiet-hours/coalescing/rate-cap/OOB urgent ACLs), per-member DND 4-way hold matrix, `request_obligations`/`owed` + single sleep-aware reminder, operator-gated `callyard watch` Ratatui TUI (`cmux 2` narrow Dock + plain wide) | `APPROVED` | `milestone/m4` | [M4-alerts-and-watch.md](docs/milestones/M4-alerts-and-watch.md) |
-| `M4.5a` | Core hierarchical `@group` routing (`V5`→`V6`), durable operator mailbox, kernel-verified `CallyardCompanion.app` auth + standalone `gpui-kit` Companion Sidebar & OS Menu Bar app (`apps/callyard-companion/`, Precision HUD + Preferences modal, `Attention` queue, composer, click-through inspector, animated 120Hz 2D Metal switchboard canvas, 4 WCAG-AA themes, cross-platform traits) | `PENDING_REVIEW` | `milestone/m4.5a` | [M4.5a-companion-core-ui-and-groups.md](docs/milestones/M4.5a-companion-core-ui-and-groups.md) |
-| `M4.5b` | macOS magnetic edge docking (`AXUIElement`), `~14px` ambient edge sliver, lockstep split-divider resize, Vorssaint-plus agent-aware layouts & deep click-to-focus | `NOT_STARTED` | — | [M4.5b-magnetic-docking-and-layouts.md](docs/milestones/M4.5b-magnetic-docking-and-layouts.md) |
+| `M4.5a` | Core hierarchical `@group` routing (`V5`→`V6`), durable operator mailbox, kernel-verified `CallyardCompanion.app` auth + standalone `gpui-kit` Companion Sidebar & OS Menu Bar app (`apps/callyard-companion/`, Precision HUD + Preferences modal, `Attention` queue, composer, click-through inspector, animated 120Hz 2D Metal switchboard canvas, 4 WCAG-AA themes, cross-platform traits) | `APPROVED` | `milestone/m4.5a` | [M4.5a-companion-core-ui-and-groups.md](docs/milestones/M4.5a-companion-core-ui-and-groups.md) |
+| `M4.5b` | macOS magnetic edge docking (`AXUIElement` + dedicated `CFRunLoop` worker), `~14px` non-activating edge sliver (`⌃⌥Space`), `4px` lockstep split-divider resize, Vorssaint-plus named multi-window layouts, ownership-aware crash recovery & deep click-to-focus | `PENDING_REVIEW` | `milestone/m4.5b` | [M4.5b-magnetic-docking-and-layouts.md](docs/milestones/M4.5b-magnetic-docking-and-layouts.md) |
 | `M5` | Production `agy`, `pi`, `omp`, and `OpenCode` adapters + 6-harness live qualification matrix | `NOT_STARTED` | — | [M5-agy-pi-omp-opencode.md](docs/milestones/M5-agy-pi-omp-opencode.md) |
 | `M6` | Full installer (`install`/`uninstall`), automatic self-check, `doctor`, `N-1` upgrades, `purge`, opt-in OTel | `NOT_STARTED` | — | [M6-packaging-doctor-otel.md](docs/milestones/M6-packaging-doctor-otel.md) |
 | `M7` | Linux (`M7a`), encrypted LAN bridge (`M7b`), Windows (`M7c`), A2A Internet bridge (`M7d`) | `NOT_STARTED` | — | [M7-cross-platform-federation.md](docs/milestones/M7-cross-platform-federation.md) |
@@ -35,24 +93,25 @@ Callyard is a local, crash-safe, single-binary Rust message broker and CLI (`cal
 | **pi** | `1.10.0` | Local UDS (`isolated-agent-dir`) | `pi.sendMessage(display:true, triggerTurn:true)` (`M1b-04`) | Empirically qualified (`M1b`); adapter in `M5` |
 | **omp** | `19.8.6` | Local UDS (`isolated-agent-dir`) | `pi.sendMessage(display:true, triggerTurn:true)` (`M1b-04`) | Empirically qualified (`M1b`); adapter in `M5` |
 | **OpenCode** | `2.6.3` | Local UDS + authenticated third-party server | `ctx.session.synthetic` (`delivery:"queue"`, native ID dedup, `M1b-04`) | Empirically qualified (`M1b`); adapter in `M5` |
-| **Terminal Hosts** | `cmux 2.0.0`, `rex 1.0.1`, `tmux 3.8a`, `plain` | Optional `TerminalHost` trait (`cmux classic` dropped per `ADR-0001`) | Locate/validate/focus/lifecycle + `cmux2` native notify (`rex`/`tmux` explicit fallback; zero `send-keys` peer mail) | Implemented & live-verified (`M3`) |
+| **Terminal Hosts** | `cmux 2.0.0`, `rex 1.0.1`, `tmux 3.8a`, `plain` | Optional `TerminalHost` trait (`cmux classic` dropped per `ADR-0001`) | Locate/validate/focus/lifecycle + `cmux2` native notify (`rex`/`tmux` explicit fallback; zero `send-keys` peer mail) | Implemented & live-verified (`M3`–`M4.5b`) |
 | **macOS Alerts / Focus** | `macOS 27.3 (26C62)` | Ad-hoc signed `CallyardNotifier.app` (`v0.2.1`) outside `/tmp` (`$0/yr`, `ADR-0011`) | Focus **Allowed Apps** breakthrough + configurable `alerts.urgent_sound` + opt-in paired `NSSound` fallback + stale-safe click-to-focus + `--review-only` banner protection | Implemented & live-verified (`M4`/`M4.5a`) |
-| **Companion App (Phase A)** | `CallyardCompanion.app` `v0.1.0` (`gpui-kit 1.1.0`) | Ad-hoc hardened-runtime signed outside `/tmp` (`dev.callyard.companion`, 0 entitlements, 0 `driver`/`test-support`) + `LOCAL_PEERTOKEN` + `SecCodeCheckValidity` + `cdhash` (`ADR-0012`) | Local UDS `WatchSnapshot` + ordered `StreamEvents` + OS Menu Bar (`tray-icon`) + 2D Metal Switchboard Canvas + pinned Operator Mail Composer | Implemented & live-verified (`M4.5a`) |
+| **Companion App** | `CallyardCompanion.app` `v0.1.0` (`gpui-kit 1.1.0`) | Ad-hoc hardened-runtime signed outside `/tmp` (`dev.callyard.companion`, 0 entitlements, 0 `driver`/`test-support`) + `LOCAL_PEERTOKEN` + `SecCodeCheckValidity` + `cdhash` (`ADR-0012`) | Local UDS `WatchSnapshot` + ordered `StreamEvents` + OS Menu Bar (`tray-icon`) + 120Hz 2D Metal Canvas + macOS `AXUIElement` magnetic docking, `14px` sliver, lockstep split-divider & Vorssaint-plus layouts | Phase A (`M4.5a`) approved; Phase B (`M4.5b`) live-verified (pending review) |
 
 ---
 
 ## Crate Architecture
 
-Single Cargo workspace (`edition = "2024"`) compiling into one binary (`callyard`):
+Single Cargo workspace (`edition = "2024"`) compiling into one headless binary (`callyard`), plus the excluded `apps/callyard-companion` GUI workspace:
 
 - [`crates/callyard-protocol`](crates/callyard-protocol) — wire types (`MessageType 1..=6`), framing, anti-header-forgery sanitizer & strict 2 KiB renderer, bare/quoted short IDs (`ADR-0003`), embedded `--doc` catalog
-- [`crates/callyard-store`](crates/callyard-store) — SQLite (`WAL`, `synchronous=FULL`, `foreign_keys=ON`), transactional migrations, `idempotency_ops`, unified `short_id_registry`, 30-day retention sweep
+- [`crates/callyard-store`](crates/callyard-store) — SQLite (`WAL`, `synchronous=FULL`, `foreign_keys=ON`), transactional migrations (`V1`–`V6`), `idempotency_ops`, unified `short_id_registry`, 30-day retention sweep
 - [`crates/callyard-daemon`](crates/callyard-daemon) — UDS JSON-RPC + local HTTP-over-UDS broker, socket hygiene, speaking-session auth & ACLs, hybrid operator authority & bounded `yolo`, commit-before-I/O 1:1 delivery worker + dispatch barrier
 - [`crates/callyard-harnesses`](crates/callyard-harnesses) — `HarnessAdapter` trait, fast-path 150 ms hook handlers, `claude` & `codex` adapters (`M2a`), `agy`/`pi`/`omp`/`opencode` (`M5`)
-- [`crates/callyard-hosts`](crates/callyard-hosts) — optional `cmux2`, `rex`, `tmux`, and `plain` host adapters (`locate`, `validate`, `focus`, `notify_normal`, `probe_lifecycle`, OS window metadata — `M3`)
+- [`crates/callyard-hosts`](crates/callyard-hosts) — optional `cmux2`, `rex`, `tmux`, and `plain` host adapters (`locate`, `validate`, `focus`, `notify_normal`, `probe_lifecycle`, OS window metadata — `M3`–`M4.5b`)
 - [`crates/callyard-notify`](crates/callyard-notify) & [`crates/callyard-watch`](crates/callyard-watch) — notification routing, quiet hours, Ratatui live watch TUI (`M2b`/`M4`)
 - [`crates/callyard-telemetry`](crates/callyard-telemetry) & [`crates/callyard-bridge`](crates/callyard-bridge) — opt-in OTel (`M6`) and LAN/A2A bridges (`M7`)
-- [`crates/callyard-cli`](crates/callyard-cli) — unified `callyard` binary (`daemon`, `hook`, `dev-install`, `launchd`, `brb`/`prepare-restart`, `focus`, messaging, `confirm`, `op`, `--doc`)
+- [`crates/callyard-cli`](crates/callyard-cli) — unified `callyard` binary (`daemon`, `hook`, `dev-install`, `launchd`, `brb`/`prepare-restart`, `focus`, `group`, `companion`, messaging, `confirm`, `op`, `--doc`)
+- [`apps/callyard-companion`](apps/callyard-companion) — excluded `gpui-kit` Companion Sidebar + OS Menu Bar app (`ADR-0012`)
 
 ---
 
@@ -66,6 +125,6 @@ Single Cargo workspace (`edition = "2024"`) compiling into one binary (`callyard
 ### Running Verification Locally
 ```sh
 cargo test --workspace
-./scripts/verify-milestone.sh m4.5a
+./scripts/verify-milestone.sh m4.5b
 /bin/bash ./scripts/test-verifier.sh
 ```

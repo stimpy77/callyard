@@ -17,6 +17,7 @@ use tray_icon::menu::{
 };
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
+use crate::docking::DockMode;
 use crate::theme::ThemeId;
 
 /// Brief summary of an `Attention` item mirrored into the menu bar submenu.
@@ -27,12 +28,23 @@ pub struct TrayAttentionEntry {
     pub is_confirmation: bool,
 }
 
+/// Brief summary of a saved Vorssaint-plus layout mirrored into the OS menu bar (`M4.5b-04`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayLayoutEntry {
+    pub id: String,
+    pub label: String,
+}
+
 /// Actions triggered from the OS menu bar / system tray submenu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
     ToggleSidebar,
     ToggleSliver,
     OpenPreferences,
+    OpenDockingModal,
+    OpenAccessibilitySettings,
+    DetachDock,
+    ApplyLayout(String),
     OpenAttentionItem { id: String, is_confirmation: bool },
     TogglePause,
     ToggleMute,
@@ -56,6 +68,11 @@ pub struct TrayViewModel {
     pub theme: ThemeId,
     pub sidebar_visible: bool,
     pub sliver_visible: bool,
+    pub global_hotkey_label: Option<String>,
+    pub dock_mode: DockMode,
+    pub dock_host_label: Option<String>,
+    pub accessibility_trusted: bool,
+    pub saved_layouts: Vec<TrayLayoutEntry>,
 }
 
 impl Default for TrayViewModel {
@@ -72,6 +89,11 @@ impl Default for TrayViewModel {
             theme: ThemeId::default(),
             sidebar_visible: true,
             sliver_visible: false,
+            global_hotkey_label: Some("⌃⌥Space".to_string()),
+            dock_mode: DockMode::Floating,
+            dock_host_label: None,
+            accessibility_trusted: false,
+            saved_layouts: Vec::new(),
         }
     }
 }
@@ -84,11 +106,15 @@ pub trait SystemTrayBackend {
 const MENU_ID_TOGGLE_SIDEBAR: &str = "callyard.tray.toggle_sidebar";
 const MENU_ID_TOGGLE_SLIVER: &str = "callyard.tray.toggle_sliver";
 const MENU_ID_PREFERENCES: &str = "callyard.tray.preferences";
+const MENU_ID_DOCKING_MODAL: &str = "callyard.tray.docking_modal";
+const MENU_ID_OPEN_ACCESSIBILITY: &str = "callyard.tray.open_accessibility";
+const MENU_ID_DETACH_DOCK: &str = "callyard.tray.detach_dock";
 const MENU_ID_TOGGLE_PAUSE: &str = "callyard.tray.toggle_pause";
 const MENU_ID_TOGGLE_MUTE: &str = "callyard.tray.toggle_mute";
 const MENU_ID_RECONNECT: &str = "callyard.tray.reconnect";
 const MENU_ID_QUIT: &str = "callyard.tray.quit";
 const MENU_PREFIX_THEME: &str = "callyard.tray.theme.";
+const MENU_PREFIX_LAYOUT: &str = "callyard.tray.layout.";
 const MENU_PREFIX_ATTN_CFM: &str = "callyard.tray.attn.cfm.";
 const MENU_PREFIX_ATTN_OTHER: &str = "callyard.tray.attn.item.";
 
@@ -178,12 +204,22 @@ fn parse_theme_menu_id(id: &str) -> Option<ThemeId> {
 #[allow(clippy::too_many_lines)]
 fn build_menu(vm: &TrayViewModel) -> Menu {
     let menu = Menu::new();
-    let toggle_label = if vm.sidebar_visible {
+    let base_toggle = if vm.sidebar_visible {
         "Hide Sidebar"
     } else {
         "Show Sidebar"
     };
-    let sliver_label = if vm.sliver_visible {
+    let toggle_label = match vm.global_hotkey_label.as_deref() {
+        Some(hk) if !hk.is_empty() => format!("{base_toggle} ({hk})"),
+        _ => base_toggle.to_string(),
+    };
+    let sliver_label = if vm.dock_mode.is_docked() {
+        if vm.sliver_visible && !vm.sidebar_visible {
+            "Expand Docked Sidebar"
+        } else {
+            "Collapse to Edge Sliver"
+        }
+    } else if vm.sliver_visible {
         "Hide Edge Sliver"
     } else {
         "Show Edge Sliver"
@@ -199,6 +235,50 @@ fn build_menu(vm: &TrayViewModel) -> Menu {
         MenuItem::with_id(MenuId::new(MENU_ID_TOGGLE_SLIVER), sliver_label, true, None);
     let _ = menu.append(&item_toggle);
     let _ = menu.append(&item_sliver);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+
+    // Docking & Vorssaint-plus Layouts submenu (`M4.5b`).
+    let dock_sub = Submenu::new("Docking & Layouts", true);
+    let dock_status_label = match (vm.dock_mode, vm.dock_host_label.as_deref()) {
+        (DockMode::Floating, _) => "Mode: Floating".to_string(),
+        (mode, Some(host)) => format!("{}: {host}", mode.label()),
+        (mode, None) => format!("Mode: {}", mode.label()),
+    };
+    let _ = dock_sub.append(&MenuItem::new(dock_status_label, false, None));
+    if !vm.accessibility_trusted {
+        let _ = dock_sub.append(&MenuItem::with_id(
+            MenuId::new(MENU_ID_OPEN_ACCESSIBILITY),
+            "Grant Accessibility Permission…",
+            true,
+            None,
+        ));
+    }
+    if vm.dock_mode.is_docked() {
+        let _ = dock_sub.append(&MenuItem::with_id(
+            MenuId::new(MENU_ID_DETACH_DOCK),
+            "Detach to Floating (Restore Host)",
+            true,
+            None,
+        ));
+    }
+    let _ = dock_sub.append(&MenuItem::with_id(
+        MenuId::new(MENU_ID_DOCKING_MODAL),
+        "Docking & Layouts…",
+        true,
+        None,
+    ));
+    if !vm.saved_layouts.is_empty() {
+        let _ = dock_sub.append(&PredefinedMenuItem::separator());
+        for lay in vm.saved_layouts.iter().take(10) {
+            let _ = dock_sub.append(&MenuItem::with_id(
+                MenuId::new(format!("{MENU_PREFIX_LAYOUT}{}", lay.id)),
+                format!("Apply: {}", lay.label),
+                vm.accessibility_trusted,
+                None,
+            ));
+        }
+    }
+    let _ = menu.append(&dock_sub);
     let _ = menu.append(&PredefinedMenuItem::separator());
 
     // `Attention (N)` submenu: clicking any confirmation ALWAYS opens full detail in Sidebar
@@ -346,6 +426,12 @@ impl NativeSystemTray {
                 Some(TrayAction::ToggleSliver)
             } else if id_str == MENU_ID_PREFERENCES {
                 Some(TrayAction::OpenPreferences)
+            } else if id_str == MENU_ID_DOCKING_MODAL {
+                Some(TrayAction::OpenDockingModal)
+            } else if id_str == MENU_ID_OPEN_ACCESSIBILITY {
+                Some(TrayAction::OpenAccessibilitySettings)
+            } else if id_str == MENU_ID_DETACH_DOCK {
+                Some(TrayAction::DetachDock)
             } else if id_str == MENU_ID_TOGGLE_PAUSE {
                 Some(TrayAction::TogglePause)
             } else if id_str == MENU_ID_TOGGLE_MUTE {
@@ -356,6 +442,8 @@ impl NativeSystemTray {
                 Some(TrayAction::QuitCompanion)
             } else if id_str.starts_with(MENU_PREFIX_THEME) {
                 parse_theme_menu_id(id_str).map(TrayAction::SetTheme)
+            } else if let Some(lid) = id_str.strip_prefix(MENU_PREFIX_LAYOUT) {
+                Some(TrayAction::ApplyLayout(lid.to_string()))
             } else if let Some(cid) = id_str.strip_prefix(MENU_PREFIX_ATTN_CFM) {
                 Some(TrayAction::OpenAttentionItem {
                     id: cid.to_string(),

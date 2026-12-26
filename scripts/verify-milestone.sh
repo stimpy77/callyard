@@ -2375,7 +2375,7 @@ validate_m4_live_results_json() {
   local manifest_override="${6:-}"
   validate_live_results_json "$json_path" "$ev_dir" 4
   python3 - "$json_path" "$ev_dir" "$enforce_bin_sha" "$target_ms" "$notifier_bin_arg" "$manifest_override" <<'PY' || fail "M4 typed live-results.json verification failed for $json_path"
-import hashlib, json, os, platform, re, sys
+import hashlib, json, math, os, platform, re, sys
 from pathlib import Path
 
 path, ev_dir_str, enforce_bin_sha, target_ms, notifier_bin_str, manifest_override = sys.argv[1:7]
@@ -2735,7 +2735,7 @@ validate_m45a_live_results_json() {
   local manifest_override="${6:-}"
   validate_live_results_json "$json_path" "$ev_dir" 3
   python3 - "$json_path" "$ev_dir" "$enforce_bin_sha" "$target_ms" "$companion_bin_arg" "$manifest_override" <<'PY' || fail "M4.5a typed live-results.json verification failed for $json_path"
-import hashlib, json, os, platform, re, sys
+import hashlib, json, math, os, platform, re, sys
 from pathlib import Path
 
 path, ev_dir_str, enforce_bin_sha, target_ms, companion_bin_str, manifest_override = sys.argv[1:7]
@@ -3168,10 +3168,540 @@ PY
   check_evidence_redacted
 }
 
+validate_m45b_live_results_json() {
+  local json_path="${1:-docs/evidence/M4.5b/live-results.json}"
+  local ev_dir="${2:-docs/evidence/M4.5b}"
+  local enforce_bin_sha="${3:-1}"
+  local target_ms="${4:-${MILESTONE:-m4.5b}}"
+  local companion_bin_arg="${5:-$HOME/.local/share/callyard/CallyardCompanion.app/Contents/MacOS/callyard-companion}"
+  local manifest_override="${6:-}"
+  validate_live_results_json "$json_path" "$ev_dir" 3
+  python3 - "$json_path" "$ev_dir" "$enforce_bin_sha" "$target_ms" "$companion_bin_arg" "$manifest_override" <<'PY' || fail "M4.5b typed live-results.json verification failed for $json_path"
+import hashlib, json, math, os, platform, re, sys
+from pathlib import Path
+
+path, ev_dir_str, enforce_bin_sha, target_ms, companion_bin_str, manifest_override = sys.argv[1:7]
+ev_dir = Path(ev_dir_str)
+with open(path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+by_id = {rec["case_id"]: rec for rec in data}
+
+required_bool_obs = {
+    "m45b-live-release-bundle-ax-fallback-hotkey-and-enumeration": (
+        "zero_gui_leak",
+        "zero_entitlements",
+        "zero_driver_in_release",
+        "driver_manifest_matches",
+        "lsui_element",
+        "release_live_ax_write_verified",
+        "sliver_nonactivating_accessory_verified",
+        "sidebar_accessory_verified",
+        "accessibility_denied_fallback_verified",
+    ),
+    "m45b-live-driver-dock-modal-split-divider-and-sliver-ui": (
+        "stale_grant_modal_verified",
+        "recovery_banner_verified",
+        "docked_rail_controls_verified",
+    ),
+    "m45b-live-macos-ax-hosts-docking-resize-layout-and-deep-focus": (
+        "ax_trusted",
+        "all_three_hosts_verified",
+        "config_private_mode_0600_verified",
+        "sliver_nonactivating_focus_preserved",
+        "sliver_click_reexpand_verified",
+        "vorssaint_layout_applied",
+        "operator_preexisting_terminal_windows_untouched",
+        "crash_recovery_auto_restored",
+        "crash_recovery_manual_preserved",
+        "deep_focus_hint_verified",
+        "deep_focus_stale_refused_null_hint",
+        "deep_focus_os_window_raise_verified",
+    ),
+}
+
+def die(msg):
+    print(f"FAIL: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+def is_sha256(val):
+    return isinstance(val, str) and len(val) == 64 and all(c in "0123456789abcdef" for c in val)
+
+def is_num(val):
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+if os.environ.get("CALLYARD_SKIP_BIN_SHA_MATCH"):
+    die("CALLYARD_SKIP_BIN_SHA_MATCH env bypass is forbidden")
+
+missing_cases = sorted(set(required_bool_obs) - set(by_id))
+if missing_cases:
+    die(f"missing required M4.5b live cases: {missing_cases}")
+
+for cid, bool_keys in required_bool_obs.items():
+    obs = by_id[cid].get("observations")
+    if not isinstance(obs, dict):
+        die(f"case '{cid}' requires non-empty observations object")
+    for k in bool_keys:
+        if obs.get(k) is not True:
+            die(f"case '{cid}' requires observations.{k} === true (got {obs.get(k)!r})")
+
+c1_obs = by_id["m45b-live-release-bundle-ax-fallback-hotkey-and-enumeration"]["observations"]
+if c1_obs.get("bundle_id") != "dev.callyard.companion":
+    die(f"case 1 bundle_id must be 'dev.callyard.companion' (got {c1_obs.get('bundle_id')!r})")
+if type(c1_obs.get("launchservices_ppid")) is not int or c1_obs.get("launchservices_ppid") != 1:
+    die(f"case 1 launchservices_ppid must be strict int 1 (got {c1_obs.get('launchservices_ppid')!r})")
+for int_k in ("displays_detected", "attachable_windows_detected", "hotkey_registered_count"):
+    v = c1_obs.get(int_k)
+    if type(v) is not int or v < 1:
+        die(f"case 1 requires strict integer observations.{int_k} >= 1 (got {v!r})")
+if c1_obs.get("hotkey_label") != "⌃⌥Space":
+    die(f"case 1 hotkey_label must be '⌃⌥Space' (got {c1_obs.get('hotkey_label')!r})")
+if c1_obs.get("release_trust_observed") != "trusted":
+    die(f"case 1 release_trust_observed must be 'trusted' (got {c1_obs.get('release_trust_observed')!r})")
+
+c2_obs = by_id["m45b-live-driver-dock-modal-split-divider-and-sliver-ui"]["observations"]
+sc = c2_obs.get("screenshots_count")
+if type(sc) is not int or sc < 2:
+    die(f"case 2 requires strict integer observations.screenshots_count >= 2 (got {sc!r})")
+
+c3_obs = by_id["m45b-live-macos-ax-hosts-docking-resize-layout-and-deep-focus"]["observations"]
+if c3_obs.get("hosts_verified") != ["cmux2", "rex", "terminal"]:
+    die(f"case 3 hosts_verified must be ['cmux2', 'rex', 'terminal'] (got {c3_obs.get('hosts_verified')!r})")
+sw_init = c3_obs.get("split_divider_initial_width")
+sw = c3_obs.get("split_divider_persisted_width")
+if not is_num(sw_init) or not (300.0 <= float(sw_init) <= 560.0):
+    die(f"case 3 split_divider_initial_width must be in [300.0, 560.0] (got {sw_init!r})")
+# Astra M3: Require signed narrowing of Companion (`sw <= sw_init - 60.0`), matching host widening!
+if not is_num(sw) or not (300.0 <= float(sw) <= 560.0) or (float(sw_init) - float(sw)) < 60.0:
+    die(f"case 3 split_divider_persisted_width ({sw!r}) must narrow >= 60px from initial ({sw_init!r})")
+rdelta = c3_obs.get("host_restore_width_delta_px")
+if not is_num(rdelta) or not (0.0 <= float(rdelta) <= 32.0):
+    die(f"case 3 host_restore_width_delta_px must be in [0.0, 32.0] (got {rdelta!r})")
+
+prov_keys = (
+    "callyard_bin_sha256",
+    "companion_raw_release_sha256",
+    "companion_signed_installed_sha256",
+    "companion_driver_bin_sha256",
+    "companion_sources_sha256",
+    "probe_script_sha256",
+)
+ref_prov = {}
+for k in prov_keys:
+    val = c1_obs.get(k)
+    if not is_sha256(val):
+        die(f"case 1 requires 64-hex observations.{k} (got {val!r})")
+    ref_prov[k] = val
+
+for cid in required_bool_obs:
+    obs = by_id[cid]["observations"]
+    for k, expected in ref_prov.items():
+        val = obs.get(k)
+        if not is_sha256(val):
+            die(f"{cid} requires 64-hex observations.{k} (got {val!r})")
+        if val != expected:
+            die(f"{cid} observations.{k} ({val}) disagrees with case 1 ({expected}); mixed-build evidence forbidden")
+
+md_path = ev_dir / "live-docking-phase-b.md"
+if not md_path.is_file() or md_path.is_symlink():
+    die(f"missing or symlinked M4.5b evidence report: {md_path}")
+md_text = md_path.read_text(encoding="utf-8", errors="replace")
+md_json_blocks = re.findall(r"```json\s*\n(.*?)\n```", md_text, flags=re.DOTALL)
+if not md_json_blocks:
+    die("live-docking-phase-b.md missing fenced JSON telemetry block")
+try:
+    md_doc = json.loads(md_json_blocks[-1])
+except Exception as exc:
+    die(f"live-docking-phase-b.md fenced JSON telemetry block is invalid JSON: {exc}")
+if not isinstance(md_doc, dict):
+    die("live-docking-phase-b.md telemetry block must be a JSON object")
+if md_doc.get("operator_home_config_untouched") is not True:
+    die("live-docking-phase-b.md must verify operator_home_config_untouched === true")
+if md_doc.get("provenance") != ref_prov:
+    die("live-docking-phase-b.md provenance diverges from live-results.json")
+
+forbidden_feats = {"driver", "driver-in-release", "test-support"}
+c1_trace = md_doc.get("case1_trace") or {}
+if c1_trace.get("gui_hits_in_root_workspace") != []:
+    die(f"case1_trace.gui_hits_in_root_workspace must be empty list (got {c1_trace.get('gui_hits_in_root_workspace')!r})")
+if c1_trace.get("signing_id") != "dev.callyard.companion":
+    die(f"case1_trace.signing_id must be 'dev.callyard.companion' (got {c1_trace.get('signing_id')!r})")
+if c1_trace.get("launchservices_ppid") != 1:
+    die(f"case1_trace.launchservices_ppid must be 1 (got {c1_trace.get('launchservices_ppid')!r})")
+t_feats = c1_trace.get("release_artifact_features")
+if not isinstance(t_feats, dict) or "callyard-companion" not in t_feats or "gpui-kit" not in t_feats:
+    die(f"case1_trace.release_artifact_features must include callyard-companion and gpui-kit (got {t_feats!r})")
+for crate_name, flist in t_feats.items():
+    if not isinstance(flist, list) or (set(flist) & forbidden_feats):
+        die(f"case1_trace.release_artifact_features['{crate_name}'] contains forbidden features: {flist!r}")
+di = c1_trace.get("release_dock_init") or {}
+if (
+    di.get("trust") != "trusted"
+    or type(di.get("displays")) is not int
+    or di.get("displays", 0) < 1
+    or type(di.get("attachable_windows")) is not int
+    or di.get("attachable_windows", 0) < 1
+    or type(di.get("hotkey_registered")) is not int
+    or di.get("hotkey_registered", 0) < 1
+    or di.get("hotkey_label") != "⌃⌥Space"
+):
+    die(f"case1_trace.release_dock_init failed invariants: {di!r}")
+if c1_trace.get("sliver_nonactivating_panel_verified") is not True or c1_trace.get("accessibility_denied_fallback_verified") is not True:
+    die(f"case1_trace failed sliver/fallback invariants: {c1_trace!r}")
+if c1_trace.get("denied_fallback_mode") not in ("simulated_force_floating_dock", "live_os_denied"):
+    die(f"case1_trace.denied_fallback_mode must declare honest simulation/live mode (got {c1_trace.get('denied_fallback_mode')!r})")
+
+c2_trace = md_doc.get("case2_trace") or {}
+sim_states = c2_trace.get("simulated_dock_states")
+if not isinstance(sim_states, list) or not {"stale_grant", "docked_left"}.issubset(set(sim_states)):
+    die(f"case2_trace.simulated_dock_states must explicitly list simulated states ['stale_grant', 'docked_left'] (got {sim_states!r})")
+shot_shas = c2_trace.get("screenshot_sha256")
+if not isinstance(shot_shas, dict):
+    die("case2_trace.screenshot_sha256 missing or non-object")
+for shot_name in (
+    "shot-m45b-dock-modal-stale-grant.png",
+    "shot-m45b-docked-rail-divider.png",
+):
+    shot_p = ev_dir / shot_name
+    if not shot_p.is_file() or shot_p.is_symlink():
+        die(f"missing or symlinked M4.5b screenshot: {shot_p}")
+    raw_bytes = shot_p.read_bytes()
+    if len(raw_bytes) <= 4_000 or not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        die(f"invalid or truncated PNG screenshot: {shot_p} (bytes={len(raw_bytes)})")
+    expected_shot_sha = shot_shas.get(shot_name)
+    actual_shot_sha = hashlib.sha256(raw_bytes).hexdigest()
+    if not is_sha256(expected_shot_sha) or expected_shot_sha != actual_shot_sha:
+        die(f"case2_trace.screenshot_sha256['{shot_name}'] ({expected_shot_sha!r}) disagrees with on-disk PNG ({actual_shot_sha})")
+
+def check_frame(label, obj):
+    if not isinstance(obj, dict):
+        die(f"{label} must be a frame dict (got {obj!r})")
+    for k in ("x", "y", "width", "height"):
+        if not is_num(obj.get(k)):
+            die(f"{label}.{k} must be numeric (got {obj.get(k)!r})")
+    if float(obj["width"]) <= 0.0 or float(obj["height"]) <= 0.0:
+        die(f"{label} must have positive width and height (got {obj!r})")
+    return {k: float(obj[k]) for k in ("x", "y", "width", "height")}
+
+rel_ax = c1_trace.get("release_live_ax_restore") or {}
+if rel_ax.get("crash_recovery_source") not in ("seeded_managed_dock_record", "live_killed_companion"):
+    die(f"case1_trace.release_live_ax_restore.crash_recovery_source must declare honest recovery source (got {rel_ax.get('crash_recovery_source')!r})")
+if rel_ax.get("managed_dock_cleared") is not True:
+    die(f"case1_trace.release_live_ax_restore.managed_dock_cleared must be true (got {rel_ax!r})")
+rel_target = check_frame("case1_trace.release_live_ax_restore.target_original_frame", rel_ax.get("target_original_frame"))
+rel_before = check_frame("case1_trace.release_live_ax_restore.before_frame", rel_ax.get("before_frame"))
+rel_after = check_frame("case1_trace.release_live_ax_restore.after_frame", rel_ax.get("after_frame"))
+if rel_after["width"] - rel_before["width"] < 180.0:
+    die(f"case1_trace.release_live_ax_restore did not restore width >= 180px (before={rel_before['width']}, after={rel_after['width']})")
+for axis in ("x", "y", "width", "height"):
+    if abs(rel_after[axis] - rel_target[axis]) > 32.0:
+        die(f"case1_trace.release_live_ax_restore did not match target {axis} within 32px (target={rel_target}, after={rel_after})")
+
+c3_trace = md_doc.get("case3_trace") or {}
+hv = c3_trace.get("hosts_verified") or {}
+seen_host_wids = set()
+for host_k in ("cmux2", "rex", "terminal"):
+    entry = hv.get(host_k)
+    if (
+        not isinstance(entry, dict)
+        or entry.get("attached_and_detached_ok") is not True
+        or type(entry.get("disposable_window_id")) is not int
+        or entry.get("disposable_window_id", 0) < 1
+        or entry.get("managed_dock_present_while_docked") is not True
+        or entry.get("managed_dock_cleared_after_detach") is not True
+    ):
+        die(f"case3_trace.hosts_verified['{host_k}'] failed invariant: {entry!r}")
+    seen_host_wids.add(entry["disposable_window_id"])
+    f_before = check_frame(f"case3_trace.hosts_verified['{host_k}'].before_attach_frame", entry.get("before_attach_frame"))
+    f_docked = check_frame(f"case3_trace.hosts_verified['{host_k}'].while_docked_frame", entry.get("while_docked_frame"))
+    f_after = check_frame(f"case3_trace.hosts_verified['{host_k}'].after_detach_frame", entry.get("after_detach_frame"))
+    # H10 + Astra M3: Independently recompute host shrink while docked & COMPLETE 4-axis restore!
+    recomp_shrink = f_before["width"] - f_docked["width"]
+    if recomp_shrink < 180.0:
+        die(f"case3_trace.hosts_verified['{host_k}'] did not shrink >= 180px while docked (recomputed={recomp_shrink:.2f}px)")
+    for axis in ("x", "y", "width", "height"):
+        if abs(f_after[axis] - f_before[axis]) > 32.0:
+            die(f"case3_trace.hosts_verified['{host_k}'] did not restore axis '{axis}' within 32px after detach (before={f_before}, after={f_after})")
+if len(seen_host_wids) != 3:
+    die(f"case3_trace.hosts_verified must use 3 distinct disposable_window_id values (got {seen_host_wids!r})")
+
+if c3_trace.get("split_divider_persisted_width") != sw or c3_trace.get("split_divider_initial_width") != sw_init:
+    die(f"case3_trace split divider widths disagree with live-results.json")
+sd_before = check_frame("case3_trace.split_divider_before_drag_host_frame", c3_trace.get("split_divider_before_drag_host_frame"))
+sd_after = check_frame("case3_trace.split_divider_after_drag_host_frame", c3_trace.get("split_divider_after_drag_host_frame"))
+# Astra M3: Require signed lockstep widening of host matching Companion narrowing!
+if (sd_after["width"] - sd_before["width"]) < 50.0:
+    die(f"case3_trace split-divider drag did not widen host window in lockstep >= 50px (before={sd_before['width']}, after={sd_after['width']})")
+
+if c3_trace.get("sliver_panel_nonactivating_verified") is not True:
+    die("case3_trace.sliver_panel_nonactivating_verified must be true")
+if c3_trace.get("sliver_window_closed_after_click") is not True or c3_trace.get("sliver_click_reexpand_verified") is not True:
+    die(f"case3_trace sliver click-to-expand / close check failed: {c3_trace!r}")
+sl_fm = c3_trace.get("sliver_frontmost_pid_after")
+sl_exp = c3_trace.get("sliver_expected_frontmost_pid")
+sl_drv = c3_trace.get("sliver_companion_driver_pid")
+if (
+    type(sl_fm) is not int
+    or type(sl_exp) is not int
+    or type(sl_drv) is not int
+    or sl_fm <= 0
+    or sl_exp <= 0
+    or sl_drv <= 0
+    or sl_fm != sl_exp
+    or sl_fm == sl_drv
+):
+    die(f"case3_trace sliver focus preservation failed (frontmost_after={sl_fm!r}, expected={sl_exp!r}, driver_pid={sl_drv!r})")
+sl_before = check_frame("case3_trace.sliver_before_collapse_host_frame", c3_trace.get("sliver_before_collapse_host_frame"))
+sl_docked = check_frame("case3_trace.sliver_while_docked_host_frame", c3_trace.get("sliver_while_docked_host_frame"))
+sl_after = check_frame("case3_trace.sliver_after_collapse_host_frame", c3_trace.get("sliver_after_collapse_host_frame"))
+sl_reexp = check_frame("case3_trace.sliver_reexpanded_host_frame", c3_trace.get("sliver_reexpanded_host_frame"))
+if (sl_before["width"] - sl_docked["width"]) < 180.0:
+    die(f"case3_trace sliver_while_docked_host_frame did not shrink >= 180px before collapse (before={sl_before}, docked={sl_docked})")
+for axis in ("x", "y", "width", "height"):
+    if abs(sl_after[axis] - sl_before[axis]) > 32.0:
+        die(f"case3_trace sliver collapse did not restore host {axis} within 32px (before={sl_before}, after={sl_after})")
+if (sl_before["width"] - sl_reexp["width"]) < 180.0:
+    die(f"case3_trace sliver_reexpanded_host_frame did not re-shrink >= 180px after clicking sliver (before={sl_before}, reexpanded={sl_reexp})")
+
+vl_hint = c3_trace.get("vorssaint_layout_title_hint")
+if not isinstance(vl_hint, str) or not vl_hint.startswith("CALLYARD-M45B-DISP-"):
+    die(f"case3_trace.vorssaint_layout_title_hint must target disposable unique token (got {vl_hint!r})")
+if c3_trace.get("operator_preexisting_terminal_windows_untouched") is not True:
+    die("case3_trace.operator_preexisting_terminal_windows_untouched must be true")
+pre_b = c3_trace.get("operator_preexisting_terminal_frames_before")
+pre_a = c3_trace.get("operator_preexisting_terminal_frames_after")
+if not isinstance(pre_b, list) or not isinstance(pre_a, list) or len(pre_b) != len(pre_a):
+    die(f"case3_trace preexisting terminal frames before/after missing or length mismatch (before={pre_b!r}, after={pre_a!r})")
+for idx, (eb, ea) in enumerate(zip(pre_b, pre_a)):
+    if not isinstance(eb, dict) or not isinstance(ea, dict) or eb.get("slot") != idx or ea.get("slot") != idx:
+        die(f"case3_trace preexisting terminal slot {idx} malformed: before={eb!r}, after={ea!r}")
+    fb = check_frame(f"operator_preexisting_terminal_frames_before[{idx}]", eb.get("frame"))
+    fa = check_frame(f"operator_preexisting_terminal_frames_after[{idx}]", ea.get("frame"))
+    for axis in ("x", "y", "width", "height"):
+        if abs(fa[axis] - fb[axis]) > 2.0:
+            die(f"case3_trace preexisting terminal window slot {idx} moved on axis '{axis}' (before={fb}, after={fa})")
+vl_before = check_frame("case3_trace.vorssaint_layout_before", c3_trace.get("vorssaint_layout_before"))
+vl_after = check_frame("case3_trace.vorssaint_layout_after", c3_trace.get("vorssaint_layout_after"))
+if abs(vl_after["x"] - vl_before["x"]) <= 40.0 and abs(vl_after["width"] - vl_before["width"]) <= 40.0:
+    die(f"case3_trace Vorssaint layout did not move disposable window > 40px (before={vl_before}, after={vl_after})")
+
+if c3_trace.get("crash_recovery_auto_restored") is not True or c3_trace.get("crash_recovery_manual_preserved") is not True:
+    die(f"case3_trace crash recovery invariants failed: {c3_trace!r}")
+cr_frames = c3_trace.get("crash_recovery_frames") or {}
+if cr_frames.get("crash_recovery_source") not in ("seeded_managed_dock_record", "live_killed_companion"):
+    die(f"case3_trace.crash_recovery_frames.crash_recovery_source must declare honest recovery source (got {cr_frames.get('crash_recovery_source')!r})")
+cr_saved = check_frame("crash_recovery_frames.saved_frame", cr_frames.get("saved_frame"))
+cr_shrunk = check_frame("crash_recovery_frames.shrunk_frame", cr_frames.get("shrunk_frame"))
+cr_auto = check_frame("crash_recovery_frames.auto_recovered_frame", cr_frames.get("auto_recovered_frame"))
+cr_manual = check_frame("crash_recovery_frames.manual_frame", cr_frames.get("manual_frame"))
+cr_after_manual = check_frame("crash_recovery_frames.after_manual_guard_frame", cr_frames.get("after_manual_guard_frame"))
+if abs(cr_shrunk["width"] - cr_saved["width"]) < 40.0:
+    die(f"crash_recovery_frames.shrunk_frame must actually differ from saved_frame (saved={cr_saved}, shrunk={cr_shrunk})")
+for axis in ("x", "y", "width", "height"):
+    if abs(cr_auto[axis] - cr_saved[axis]) > 32.0:
+        die(f"crash_recovery_frames.auto_recovered_frame did not match saved_frame on '{axis}' (saved={cr_saved}, auto={cr_auto})")
+for axis in ("x", "y", "width", "height"):
+    if abs(cr_after_manual[axis] - cr_manual[axis]) > 12.0:
+        die(f"crash_recovery_frames.after_manual_guard_frame moved manually rearranged window on '{axis}' (manual={cr_manual}, after={cr_after_manual})")
+
+dfh = c3_trace.get("deep_focus_hint") or {}
+dfh_before = dfh.get("frontmost_before_raise_pid")
+dfh_away = dfh.get("expected_focus_away_pid")
+dfh_after = dfh.get("frontmost_after_raise_pid")
+dfh_exp = dfh.get("expected_raise_pid")
+if (
+    dfh.get("outcome") != "unsupported_with_hint"
+    or dfh.get("focus_result_source") not in ("live_daemon_replayed_via_driver_hook", "live_daemon_companion_uds")
+    or dfh.get("bundle_id") != "com.apple.Terminal"
+    or dfh.get("root_pid_matched") is not True
+    or dfh.get("resolved_gui_pid_matched_terminal") is not True
+    or dfh.get("companion_raise_event_verified") is not True
+    or dfh.get("companion_raise_os_outcome") not in ("activated_app_only", "raised_app_and_window")
+    or type(dfh_before) is not int
+    or type(dfh_away) is not int
+    or type(dfh_after) is not int
+    or type(dfh_exp) is not int
+    or dfh_before <= 0
+    or dfh_away <= 0
+    or dfh_after <= 0
+    or dfh_exp <= 0
+    or dfh_before != dfh_away
+    or dfh_before == dfh_exp
+    or dfh_after != dfh_exp
+    or dfh.get("os_window_raise_frontmost_matched") is not True
+    or dfh.get("stale_outcome") != "stale_member_identity"
+    or dfh.get("stale_os_window_hint_key_present") is not True
+    or "stale_os_window_hint" not in dfh
+    or dfh.get("stale_os_window_hint") is not None
+):
+    die(f"case3_trace.deep_focus_hint failed positive/raise/stale-negative invariants: {dfh!r}")
+
+if enforce_bin_sha == "1":
+    def compute_companion_sources_sha256(comp_dir: Path) -> str:
+        h = hashlib.sha256()
+        repo_root = comp_dir.resolve().parent.parent
+        entries = []
+        for rel in ("Cargo.toml", "Cargo.lock", "VERSION", "scripts/bundle-app.sh", "scripts/build-driver.sh"):
+            p = comp_dir / rel
+            if p.is_file():
+                entries.append((f"companion/{rel}", p))
+        for sub in ("src", "Resources"):
+            d = comp_dir / sub
+            if d.is_dir():
+                for p in sorted(d.rglob("*")):
+                    if p.is_file() and not p.name.startswith("."):
+                        entries.append((f"companion/{p.relative_to(comp_dir).as_posix()}", p))
+        proto_dir = repo_root / "crates" / "callyard-protocol"
+        if (proto_dir / "Cargo.toml").is_file():
+            entries.append(("callyard-protocol/Cargo.toml", proto_dir / "Cargo.toml"))
+        if (proto_dir / "src").is_dir():
+            for p in sorted((proto_dir / "src").rglob("*")):
+                if p.is_file() and not p.name.startswith("."):
+                    entries.append((f"callyard-protocol/{p.relative_to(proto_dir).as_posix()}", p))
+        entries = sorted(set(entries), key=lambda kv: kv[0])
+        for rel, p in entries:
+            h.update(rel.encode("utf-8"))
+            h.update(b"\x00")
+            h.update(p.read_bytes())
+            h.update(b"\x00")
+        return h.hexdigest()
+
+    bin_path = Path("target/debug/callyard")
+    if not bin_path.is_file():
+        die(f"built binary missing at {bin_path} for M4.5b provenance verification")
+    built_bin_sha = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+    if ref_prov["callyard_bin_sha256"] != built_bin_sha:
+        die(f"observations.callyard_bin_sha256 ({ref_prov['callyard_bin_sha256']}) disagrees with built {bin_path} ({built_bin_sha})")
+
+    probe_path = Path("probes/m45b/live-docking-phase-b.py")
+    if not probe_path.is_file():
+        die(f"missing M4.5b live probe script at {probe_path}")
+    cur_probe_sha = hashlib.sha256(probe_path.read_bytes()).hexdigest()
+    if ref_prov["probe_script_sha256"] != cur_probe_sha:
+        die(f"observations.probe_script_sha256 ({ref_prov['probe_script_sha256']}) disagrees with {probe_path} ({cur_probe_sha})")
+
+    cur_sources_sha = compute_companion_sources_sha256(Path("apps/callyard-companion"))
+    if ref_prov["companion_sources_sha256"] != cur_sources_sha:
+        die(f"observations.companion_sources_sha256 ({ref_prov['companion_sources_sha256']}) disagrees with live apps/callyard-companion sources ({cur_sources_sha}); re-bundle & re-probe required")
+
+    driver_bin = Path("apps/callyard-companion/target/debug/callyard-companion")
+    if not driver_bin.is_file():
+        die(f"missing debug driver Companion executable at {driver_bin}")
+    cur_driver_sha = hashlib.sha256(driver_bin.read_bytes()).hexdigest()
+    if ref_prov["companion_driver_bin_sha256"] != cur_driver_sha:
+        die(f"observations.companion_driver_bin_sha256 ({ref_prov['companion_driver_bin_sha256']}) disagrees with built {driver_bin} ({cur_driver_sha})")
+    driver_manifest = driver_bin.with_suffix(".driver-manifest.json")
+    if not driver_manifest.is_file() or driver_manifest.is_symlink():
+        die(f"missing debug driver build manifest: {driver_manifest}")
+    dm_doc = json.loads(driver_manifest.read_text(encoding="utf-8"))
+    if (
+        dm_doc.get("built_by") != "build-driver.sh"
+        or dm_doc.get("driver_bin_sha256") != cur_driver_sha
+        or dm_doc.get("companion_sources_sha256") != cur_sources_sha
+    ):
+        die(f"driver build manifest disagrees with build-driver.sh / current driver binary / sources: {dm_doc!r}")
+
+    if platform.system() == "Darwin":
+        comp_path = Path(companion_bin_str)
+        if not comp_path.is_file() or comp_path.is_symlink():
+            die(f"installed CallyardCompanion executable missing or symlinked at {comp_path}")
+        installed_sha = hashlib.sha256(comp_path.read_bytes()).hexdigest()
+        if ref_prov["companion_signed_installed_sha256"] != installed_sha:
+            die(f"observations.companion_signed_installed_sha256 ({ref_prov['companion_signed_installed_sha256']}) disagrees with installed binary ({installed_sha})")
+
+        if manifest_override:
+            manifest_path = Path(manifest_override)
+        elif len(comp_path.parents) >= 3 and comp_path.parents[2].name.endswith(".app"):
+            manifest_path = Path(str(comp_path.parents[2]) + ".manifest.json")
+        else:
+            manifest_path = comp_path.parent / "CallyardCompanion.app.manifest.json"
+        if not manifest_path.is_file() or manifest_path.is_symlink():
+            die(f"missing CallyardCompanion build manifest at {manifest_path}")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("bundle_identifier") != "dev.callyard.companion":
+            die(f"companion manifest unexpected bundle_identifier: {manifest.get('bundle_identifier')!r}")
+        if manifest.get("entitlement_bytes") != 0:
+            die(f"companion manifest entitlement_bytes must be 0, got {manifest.get('entitlement_bytes')!r}")
+        if manifest.get("hardened_runtime") is not True:
+            die(f"companion manifest hardened_runtime must be true, got {manifest.get('hardened_runtime')!r}")
+        if manifest.get("companion_sources_sha256") != cur_sources_sha:
+            die("companion manifest companion_sources_sha256 disagrees with live apps/callyard-companion sources")
+        if manifest.get("signed_installed_bin_sha256") != installed_sha:
+            die("companion manifest signed_installed_bin_sha256 disagrees with installed executable")
+        m_feats = manifest.get("release_artifact_features")
+        if not isinstance(m_feats, dict) or "callyard-companion" not in m_feats or "gpui-kit" not in m_feats:
+            die(f"companion manifest release_artifact_features missing callyard-companion/gpui-kit: {m_feats!r}")
+        for crate_name, flist in m_feats.items():
+            if not isinstance(flist, list) or (set(flist) & forbidden_feats):
+                die(f"companion manifest release_artifact_features['{crate_name}'] contains forbidden features: {flist!r}")
+
+        raw_rel = Path("apps/callyard-companion/target/release/callyard-companion")
+        if not raw_rel.is_file():
+            die(f"missing raw Companion release executable at {raw_rel}")
+        raw_sha = hashlib.sha256(raw_rel.read_bytes()).hexdigest()
+        if manifest.get("raw_release_bin_sha256") != raw_sha or ref_prov["companion_raw_release_sha256"] != raw_sha:
+            die("companion raw_release_bin_sha256 diverges from built release executable")
+
+    print(
+        f"    M4.5b live 6-way provenance verified: callyard={built_bin_sha[:12]}.. "
+        f"companion_signed={ref_prov['companion_signed_installed_sha256'][:12]}.. "
+        f"sources={cur_sources_sha[:12]}.. driver={cur_driver_sha[:12]}.. "
+        f"probe={cur_probe_sha[:12]}.."
+    )
+else:
+    print(f"    M4.5b historical live 6-way provenance verified (target={target_ms}; disk binary match enforced on m4.5b only)")
+PY
+}
+
 check_m45b() {
-  echo "==> [M4.5b] Magnetic host docking, ambient edge sliver & Vorssaint-plus layouts"
+  echo "==> [M4.5b] Magnetic host docking, ambient edge sliver, split-divider & Vorssaint-plus layouts"
   require_nonempty_file "docs/milestones/M4.5b-magnetic-docking-and-layouts.md"
-  validate_live_results_json "docs/evidence/M4.5b/live-results.json" "docs/evidence/M4.5b" 2
+  require_nonempty_file "apps/callyard-companion/src/docking.rs"
+  require_nonempty_file "apps/callyard-companion/src/docking_macos.rs"
+  require_nonempty_file "apps/callyard-companion/src/hotkey_macos.rs"
+  require_executable_probes "probes/m45b" live-docking-phase-b.py
+
+  require_executed_tests callyard-hosts "" 10 "callyard-hosts"
+
+  local comp_test_cfg
+  comp_test_cfg="$(mktemp "${TMPDIR:-/tmp}/callyard-m45b-test-cfg.XXXXXX.json")"
+  rm -f "$comp_test_cfg"
+  local comp_out
+  comp_out="$(cd apps/callyard-companion && CALLYARD_COMPANION_CONFIG="$comp_test_cfg" cargo test -q --features test-support m45b_docking_ 2>&1)" || {
+    rm -f "$comp_test_cfg"
+    echo "$comp_out" >&2
+    fail "apps/callyard-companion cargo test --features test-support m45b_docking_ failed"
+  }
+  rm -f "$comp_test_cfg"
+  TEST_OUT="$comp_out" python3 - <<'PY' || fail "apps/callyard-companion m45b_docking_ executed test check failed"
+import os, re, sys
+text = os.environ["TEST_OUT"]
+matches = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", text)
+if not matches:
+    print("FAIL: no cargo test summary found for m45b_docking_ tests", file=sys.stderr)
+    sys.exit(1)
+passed = sum(int(p) for p, _, _ in matches)
+failed = sum(int(f) for _, f, _ in matches)
+ignored = sum(int(i) for _, _, i in matches)
+if failed > 0 or ignored > 0 or passed < 14:
+    print(f"FAIL: m45b_docking_ tests had passed={passed}, failed={failed}, ignored={ignored} (expected >=14 passed, 0 failed, 0 ignored)", file=sys.stderr)
+    sys.exit(1)
+PY
+
+  local enforce_bin_sha="0"
+  if [[ "${MILESTONE:-m4.5b}" == "m4.5b" ]]; then
+    enforce_bin_sha="1"
+    cargo build -q -p callyard-cli
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      local comp_app="${HOME}/.local/share/callyard/CallyardCompanion.app"
+      [[ -d "$comp_app" && ! -L "$comp_app" ]] || fail "missing or symlinked installed CallyardCompanion.app: $comp_app"
+      codesign --verify --deep --strict "$comp_app" || fail "CallyardCompanion.app strict deep codesign failed"
+      local ent_out
+      ent_out="$(codesign -d --entitlements - "$comp_app" 2>/dev/null)" || fail "codesign -d --entitlements failed for $comp_app"
+      [[ -z "$ent_out" ]] || fail "CallyardCompanion.app must have zero entitlements"
+    fi
+  fi
+  validate_m45b_live_results_json "docs/evidence/M4.5b/live-results.json" "docs/evidence/M4.5b" "$enforce_bin_sha" "${MILESTONE:-m4.5b}"
   check_evidence_redacted
 }
 

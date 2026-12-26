@@ -948,6 +948,25 @@ pub enum EventStreamPacket {
     },
 }
 
+/// Resolved OS window & process ancestry hint returned alongside non-refused `FocusMember` /
+/// `FocusAlert` responses so `CallyardCompanion.app` can raise the enclosing GUI window after
+/// stale-safe host selection (`M4.5b-04`, `ADR-0012`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusedWindowHint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_client_pid: Option<u32>,
+}
+
 /// Summary of a member in the yard (`callyard list` / `callyard find`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberSummary {
@@ -1277,6 +1296,8 @@ pub enum RpcResult {
         detail: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume_cmd: Option<String>,
+        #[serde(default)]
+        os_window_hint: Option<FocusedWindowHint>,
     },
     RestartsProbed {
         boot_id: String,
@@ -1307,6 +1328,8 @@ pub enum RpcResult {
         detail: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume_cmd: Option<String>,
+        #[serde(default)]
+        os_window_hint: Option<FocusedWindowHint>,
     },
     MuteStatus {
         muted: bool,

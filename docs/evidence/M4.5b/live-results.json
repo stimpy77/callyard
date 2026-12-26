@@ -1,0 +1,85 @@
+[
+  {
+    "case_id": "m45b-live-release-bundle-ax-fallback-hotkey-and-enumeration",
+    "version": "callyard=0.1.0-dev",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M4.5b/live-docking-phase-b.md",
+    "observations": {
+      "callyard_bin_sha256": "95c5cb3fe40a79f432fc9c47a387ae4ea1dbc75548b804d8fef1e04d94ecaa34",
+      "companion_raw_release_sha256": "153ec6df6c704953cd770d7c617c21b7e78698e41d7711e208c2ca422cf7b96d",
+      "companion_signed_installed_sha256": "57da6b481137e9ce99fa60e97b86720553000a8b4c7b4aaff556c80636862c30",
+      "companion_driver_bin_sha256": "c3cde7a00617146e0478746e9d5a8a94ff3c74e534e80f3e30c76ff1419b44b3",
+      "companion_sources_sha256": "a5349d01e97e992842ebc8787ed8a03cb8a2aaf8e3891cabdc3fd375229f7de6",
+      "probe_script_sha256": "433ef040720e422ee0d7f460c7283f92a01ffff21aa14547b961148e55392c95",
+      "zero_gui_leak": true,
+      "zero_entitlements": true,
+      "zero_driver_in_release": true,
+      "driver_manifest_matches": true,
+      "bundle_id": "dev.callyard.companion",
+      "lsui_element": true,
+      "cdhash": "6fd413c0c77aa63df38d533a9b6c83bf55761aa5",
+      "launchservices_ppid": 1,
+      "release_trust_observed": "trusted",
+      "release_live_ax_write_verified": true,
+      "displays_detected": 1,
+      "attachable_windows_detected": 15,
+      "hotkey_registered_count": 1,
+      "hotkey_label": "\u2303\u2325Space",
+      "sliver_nonactivating_accessory_verified": true,
+      "sidebar_accessory_verified": true,
+      "accessibility_denied_fallback_verified": true
+    }
+  },
+  {
+    "case_id": "m45b-live-driver-dock-modal-split-divider-and-sliver-ui",
+    "version": "callyard=0.1.0-dev",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M4.5b/live-docking-phase-b.md",
+    "observations": {
+      "callyard_bin_sha256": "95c5cb3fe40a79f432fc9c47a387ae4ea1dbc75548b804d8fef1e04d94ecaa34",
+      "companion_raw_release_sha256": "153ec6df6c704953cd770d7c617c21b7e78698e41d7711e208c2ca422cf7b96d",
+      "companion_signed_installed_sha256": "57da6b481137e9ce99fa60e97b86720553000a8b4c7b4aaff556c80636862c30",
+      "companion_driver_bin_sha256": "c3cde7a00617146e0478746e9d5a8a94ff3c74e534e80f3e30c76ff1419b44b3",
+      "companion_sources_sha256": "a5349d01e97e992842ebc8787ed8a03cb8a2aaf8e3891cabdc3fd375229f7de6",
+      "probe_script_sha256": "433ef040720e422ee0d7f460c7283f92a01ffff21aa14547b961148e55392c95",
+      "stale_grant_modal_verified": true,
+      "recovery_banner_verified": true,
+      "docked_rail_controls_verified": true,
+      "screenshots_count": 2
+    }
+  },
+  {
+    "case_id": "m45b-live-macos-ax-hosts-docking-resize-layout-and-deep-focus",
+    "version": "callyard=0.1.0-dev",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M4.5b/live-docking-phase-b.md",
+    "observations": {
+      "callyard_bin_sha256": "95c5cb3fe40a79f432fc9c47a387ae4ea1dbc75548b804d8fef1e04d94ecaa34",
+      "companion_raw_release_sha256": "153ec6df6c704953cd770d7c617c21b7e78698e41d7711e208c2ca422cf7b96d",
+      "companion_signed_installed_sha256": "57da6b481137e9ce99fa60e97b86720553000a8b4c7b4aaff556c80636862c30",
+      "companion_driver_bin_sha256": "c3cde7a00617146e0478746e9d5a8a94ff3c74e534e80f3e30c76ff1419b44b3",
+      "companion_sources_sha256": "a5349d01e97e992842ebc8787ed8a03cb8a2aaf8e3891cabdc3fd375229f7de6",
+      "probe_script_sha256": "433ef040720e422ee0d7f460c7283f92a01ffff21aa14547b961148e55392c95",
+      "ax_trusted": true,
+      "hosts_verified": [
+        "cmux2",
+        "rex",
+        "terminal"
+      ],
+      "all_three_hosts_verified": true,
+      "config_private_mode_0600_verified": true,
+      "split_divider_initial_width": 460.0,
+      "split_divider_persisted_width": 340.0,
+      "sliver_nonactivating_focus_preserved": true,
+      "sliver_click_reexpand_verified": true,
+      "host_restore_width_delta_px": 0.0,
+      "vorssaint_layout_applied": true,
+      "operator_preexisting_terminal_windows_untouched": true,
+      "crash_recovery_auto_restored": true,
+      "crash_recovery_manual_preserved": true,
+      "deep_focus_hint_verified": true,
+      "deep_focus_stale_refused_null_hint": true,
+      "deep_focus_os_window_raise_verified": true
+    }
+  }
+]

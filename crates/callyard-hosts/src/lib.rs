@@ -131,8 +131,11 @@ pub enum FocusOutcome {
     Focused,
     /// Host selected the target pane/session internally, but could not raise an interactive OS
     /// window/client (e.g. detached `tmux` server or headless `rex` session without GUI client) (`I10`).
+    /// When the host switched a specific attached client (e.g. `tmux`), `client_pid` carries that
+    /// exact client's PID atomically so GUI activation never races a second client query (`Astra M2`).
     SelectedWindowNotRaised {
         detail: String,
+        client_pid: Option<u32>,
     },
     StaleSurface {
         reason: String,
@@ -256,6 +259,12 @@ pub trait TerminalHost: Send + Sync {
     /// second validation window between broker ownership verification and focus execution (`H7`).
     fn focus_validated(&self, live: &HostSurfaceLocation) -> Result<FocusOutcome, HostError> {
         self.focus(live)
+    }
+
+    /// Optional attached GUI/client PID lookup for hosts whose server process differs from the
+    /// enclosing terminal client (notably `tmux` client PID vs `tmux` server PID, `M4.5b-01`).
+    fn resolved_client_pid(&self, _live: &HostSurfaceLocation) -> Option<u32> {
+        None
     }
 
     /// Delivers a normal (non-urgent) notification via the host when supported, or explicitly

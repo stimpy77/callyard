@@ -1753,8 +1753,12 @@ fn m45a_groups_stale_safe_focus_member_expected_identity_and_window_not_raised()
         clock.now_secs(),
     );
 
-    // 1. Stale expected_attachment_gen -> refused BEFORE touching host!
-    let RpcResult::MemberFocused { outcome, .. } = call_broker(
+    // 1. Stale expected_attachment_gen -> refused BEFORE touching host (and NEVER leaks os_window_hint)!
+    let RpcResult::MemberFocused {
+        outcome,
+        os_window_hint,
+        ..
+    } = call_broker(
         &broker,
         SocketChannel::Broker,
         OP_PID,
@@ -1767,18 +1771,28 @@ fn m45a_groups_stale_safe_focus_member_expected_identity_and_window_not_raised()
             expected_attachment_gen: Some(att_gen + 99),
         },
     )
-    .expect("stale gen focus") else {
+    .expect("stale gen focus")
+    else {
         panic!("expected MemberFocused");
     };
     assert_eq!(outcome, "stale_member_identity");
+    assert!(
+        os_window_hint.is_none(),
+        "refused focus MUST NOT return os_window_hint"
+    );
     assert_eq!(
         runner.focus_call_count(),
         0,
         "stale focus MUST NOT invoke host CLI"
     );
 
-    // 2. Matching identity on detached tmux server -> honestly reports `selected_window_not_raised`!
-    let RpcResult::MemberFocused { outcome, .. } = call_broker(
+    // 2. Matching identity on detached tmux server -> honestly reports `selected_window_not_raised`
+    //    AND carries root_pid in os_window_hint for deep GUI resolution (`M4.5b-04`).
+    let RpcResult::MemberFocused {
+        outcome,
+        os_window_hint,
+        ..
+    } = call_broker(
         &broker,
         SocketChannel::Broker,
         OP_PID,
@@ -1791,11 +1805,43 @@ fn m45a_groups_stale_safe_focus_member_expected_identity_and_window_not_raised()
             expected_attachment_gen: Some(att_gen),
         },
     )
-    .expect("valid tmux focus") else {
+    .expect("valid tmux focus")
+    else {
         panic!("expected MemberFocused");
     };
     assert_eq!(outcome, "selected_window_not_raised");
+    assert_eq!(
+        os_window_hint.as_ref().and_then(|h| h.root_pid),
+        Some(301),
+        "valid focus must include root_pid hint for GUI ancestry resolution"
+    );
     assert!(runner.focus_call_count() >= 1);
+
+    // Mint a normal alert from `alpha` while live so we can also verify offline `FocusAlert`
+    // omits `os_window_hint` after `SessionEnd` (`L7`)!
+    let alert_req = RpcMethod::SendAlert {
+        urgent: false,
+        message: "offline focus alert check".to_string(),
+    };
+    let alert_claim = mint_call_ticket(
+        &broker,
+        "claude",
+        "sid-tmux-1",
+        301,
+        "tu-offline-alrt-1",
+        &alert_req,
+    );
+    let RpcResult::AlertDispatched { alert_id, .. } = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        301,
+        None,
+        alert_claim,
+        alert_req,
+    )
+    .expect("send alert") else {
+        panic!("expected AlertDispatched");
+    };
 
     // 3. Offline / ended session -> refuses with `session_offline` + `resume_cmd`!
     call_broker(
@@ -1817,6 +1863,7 @@ fn m45a_groups_stale_safe_focus_member_expected_identity_and_window_not_raised()
     let RpcResult::MemberFocused {
         outcome,
         resume_cmd,
+        os_window_hint,
         ..
     } = call_broker(
         &broker,
@@ -1837,6 +1884,34 @@ fn m45a_groups_stale_safe_focus_member_expected_identity_and_window_not_raised()
     };
     assert_eq!(outcome, "session_offline");
     assert!(resume_cmd.is_some());
+    assert!(
+        os_window_hint.is_none(),
+        "offline focus refusal MUST NOT return os_window_hint"
+    );
+    assert_eq!(runner.focus_call_count(), before_offline);
+
+    // 4. L7: Offline / refused `FocusAlert` MUST ALSO omit `os_window_hint`!
+    let RpcResult::AlertFocused {
+        outcome: al_outcome,
+        os_window_hint: al_hint,
+        ..
+    } = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        OP_PID,
+        None,
+        CallerClaim::default(),
+        RpcMethod::FocusAlert { alert_id },
+    )
+    .expect("offline alert focus")
+    else {
+        panic!("expected AlertFocused");
+    };
+    assert_eq!(al_outcome, "session_offline");
+    assert!(
+        al_hint.is_none(),
+        "refused/offline FocusAlert MUST NOT return os_window_hint (L7)"
+    );
     assert_eq!(runner.focus_call_count(), before_offline);
 }
 
@@ -3683,5 +3758,29 @@ fn m45a_groups_h7_m2_m3_m8_m9_enrichment_budget_cross_group_cancel_and_offline_f
                 && e.payload.get("suppressed_reason").and_then(|v| v.as_str()) == Some("muted")
         }),
         "Astra M5: late mute recheck suppression must commit alert_suppressed"
+    );
+}
+
+#[test]
+fn m45b_stale_focus_serializes_explicit_null_os_window_hint() {
+    let refused = RpcResult::MemberFocused {
+        member_name: "beta".to_string(),
+        host_kind: "plain".to_string(),
+        outcome: "stale_member_identity".to_string(),
+        detail: "refused".to_string(),
+        resume_cmd: None,
+        os_window_hint: None,
+    };
+    let v = serde_json::to_value(&refused).expect("serialize MemberFocused");
+    let data = v.get("data").expect("data object");
+    assert!(
+        data.as_object()
+            .expect("obj")
+            .contains_key("os_window_hint"),
+        "Astra M4: wire JSON must include explicit `os_window_hint` key when None"
+    );
+    assert!(
+        data.get("os_window_hint").unwrap().is_null(),
+        "Astra M4: wire JSON `os_window_hint` must be explicit JSON null"
     );
 }

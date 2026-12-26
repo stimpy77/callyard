@@ -1247,6 +1247,7 @@ fn enrich_endpoint_meta_with_host_surface(
         "REX_SERVER",
         "TMUX",
         "TMUX_PANE",
+        "TERM_PROGRAM",
     ] {
         if let Some(val) = env_map.get(key).filter(|s| !s.trim().is_empty()) {
             hints.insert(key.to_string(), serde_json::json!(val));

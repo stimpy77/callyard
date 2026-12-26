@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use callyard_protocol::{
-    ConfirmationDecisionKind, ErrorCode, GuardrailMode, MemberSummary, MessageType, RpcResult,
-    sanitize_inline_text,
+    ConfirmationDecisionKind, ErrorCode, FocusedWindowHint, GuardrailMode, MemberSummary,
+    MessageType, RpcResult, sanitize_inline_text,
 };
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -30,7 +30,12 @@ use uuid::Uuid;
 use crate::canvas::{CanvasHit, render_switchboard_canvas};
 use crate::client::{ClientError, CompanionClient, StreamHandle, now_ms};
 use crate::config::{
-    CompanionConfig, DEFAULT_UI_SCALE, normalize_canvas_fps, sanitize_font_family,
+    CompanionConfig, DEFAULT_UI_SCALE, SYSTEM_UI_FONT_FAMILY, normalize_canvas_fps,
+    sanitize_font_family,
+};
+use crate::docking::{
+    AccessibilityTrust, DEFAULT_GLOBAL_HOTKEY, DockMode, DockSuspendReason, HotkeySpec,
+    SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SPLIT_DIVIDER_PX,
 };
 use crate::state::{
     ActionNotice, ActiveTab, AttentionKind, CompanionState, ComposerMode, ConnectionState,
@@ -181,7 +186,69 @@ pub type TraySyncCallback = Arc<dyn Fn(&CompanionState, &mut App) + Send + Sync>
 /// Callback updating the app-level OS font cache when Preferences refreshes installed fonts (`Astra R6 L1`).
 pub type FontsSyncCallback = Arc<dyn Fn(&[String], &mut App) + Send + Sync>;
 
-/// Interactive GPUI root view for Callyard Companion Phase A.
+/// Commands emitted from `CompanionView` to the app-owned `WindowDockingBackend` & `GlobalHotkeyManager` (`M4.5b`).
+#[derive(Debug, Clone)]
+pub enum DockUiCommand {
+    RefreshWindowsAndTrust,
+    Attach {
+        window_id: u32,
+        side: DockMode,
+        desired_width: Option<f64>,
+    },
+    Detach {
+        restore_frame: bool,
+    },
+    ToggleCollapseToSliver,
+    BeginSplitDrag,
+    EndSplitDrag,
+    SplitResizeDrag {
+        desired_width: f64,
+        commit: bool,
+    },
+    OpenAccessibilitySettings,
+    RestorePendingRecovery,
+    DismissPendingRecovery,
+    SaveCurrentLayout {
+        name: String,
+        hotkey: Option<String>,
+        bound_group_id: Option<String>,
+    },
+    ApplyLayout {
+        layout_id: String,
+    },
+    DeleteLayout {
+        layout_id: String,
+    },
+    UpdateGlobalHotkey {
+        raw: String,
+    },
+    RaiseFocusedWindow {
+        member_name: String,
+        outcome: String,
+        detail: String,
+        resume_cmd: Option<String>,
+        hint: Option<FocusedWindowHint>,
+    },
+}
+
+/// Marker payload for GPUI `on_drag` / `on_drag_move` on `#dock-split-divider` so dragging
+/// continues seamlessly even when widening the sidebar past its current window bounds (`H2`).
+#[derive(Clone, Copy)]
+pub struct SplitDividerDrag;
+
+struct EmptySplitDragView;
+
+impl Render for EmptySplitDragView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().w_0().h_0()
+    }
+}
+
+/// Callback dispatching magnetic docking, layout, hotkey, and OS window-raise commands (`M4.5b`).
+pub type DockingActionCallback = Arc<dyn Fn(DockUiCommand, &mut App) + Send + Sync>;
+
+/// Interactive GPUI root view for Callyard Companion (`M4.5a` + `M4.5b`).
+#[allow(clippy::struct_excessive_bools)]
 pub struct CompanionView {
     pub state: CompanionState,
     pub client: CompanionClient,
@@ -191,16 +258,26 @@ pub struct CompanionView {
     pub confirmation_focus_handle: FocusHandle,
     pub settings_focus_handle: FocusHandle,
     pub palette_focus_handle: FocusHandle,
+    pub dock_focus_handle: FocusHandle,
     pub composer_input: Entity<InputState>,
     pub search_input: Entity<InputState>,
     pub group_name_input: Entity<InputState>,
     pub font_filter_input: Entity<InputState>,
+    pub layout_name_input: Entity<InputState>,
+    pub layout_hotkey_input: Entity<InputState>,
     pub font_filter_query: String,
     pub font_browser_open: bool,
+    pub layout_name_draft: String,
+    pub layout_hotkey_draft: String,
+    pub layout_group_draft: Option<String>,
+    pub split_drag_active: bool,
+    pub split_drag_cancelled: bool,
+    pub split_drag_last_width: f64,
     pub pre_settings_focus: Option<FocusHandle>,
     pub available_fonts: Option<Vec<String>>,
     pub on_tray_sync: Option<TraySyncCallback>,
     pub on_fonts_sync: Option<FontsSyncCallback>,
+    pub on_dock_action: Option<DockingActionCallback>,
     pub burst_ticker_running: bool,
 }
 
@@ -227,6 +304,7 @@ impl CompanionView {
             on_tray_sync,
             None,
             None,
+            None,
             window,
             cx,
         )
@@ -239,6 +317,7 @@ impl CompanionView {
         stream_handle: Option<Arc<StreamHandle>>,
         on_tray_sync: Option<TraySyncCallback>,
         on_fonts_sync: Option<FontsSyncCallback>,
+        on_dock_action: Option<DockingActionCallback>,
         preloaded_fonts: Option<Vec<String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -260,6 +339,10 @@ impl CompanionView {
             cx.new(|cx| InputState::new(window, cx).placeholder("Group name (e.g. backend)"));
         let font_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter system fonts…"));
+        let layout_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Layout name (e.g. Work Pair)"));
+        let layout_hotkey_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional hotkey (ctrl+opt+1)"));
 
         // Seed inputs from restored CompanionState BEFORE subscribing so reopening the sidebar
         // never shows an empty box over a preserved `draft_text` or `stream_search` (`H7`).
@@ -304,6 +387,22 @@ impl CompanionView {
         cx.subscribe(&font_filter_input, |this, entity, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.font_filter_query = entity.read(cx).value().to_string();
+                cx.notify();
+            }
+        })
+        .detach();
+
+        cx.subscribe(&layout_name_input, |this, entity, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.layout_name_draft = entity.read(cx).value().to_string();
+                cx.notify();
+            }
+        })
+        .detach();
+
+        cx.subscribe(&layout_hotkey_input, |this, entity, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.layout_hotkey_draft = entity.read(cx).value().to_string();
                 cx.notify();
             }
         })
@@ -354,16 +453,26 @@ impl CompanionView {
             confirmation_focus_handle: cx.focus_handle(),
             settings_focus_handle: cx.focus_handle(),
             palette_focus_handle: cx.focus_handle(),
+            dock_focus_handle: cx.focus_handle(),
             composer_input,
             search_input,
             group_name_input,
             font_filter_input,
+            layout_name_input,
+            layout_hotkey_input,
             font_filter_query: String::new(),
             font_browser_open: false,
+            layout_name_draft: String::new(),
+            layout_hotkey_draft: String::new(),
+            layout_group_draft: None,
+            split_drag_active: false,
+            split_drag_cancelled: false,
+            split_drag_last_width: 380.0,
             pre_settings_focus: None,
             available_fonts,
             on_tray_sync,
             on_fonts_sync,
+            on_dock_action,
             burst_ticker_running: false,
         };
         view.ensure_burst_ticker(cx);
@@ -427,6 +536,46 @@ impl CompanionView {
             let cb_c = Arc::clone(cb);
             cb_c(&self.state, cx);
         }
+    }
+
+    /// Dispatches docking actions deferred onto `App::defer` (with zero active `CompanionView`
+    /// borrow held) so `handle_dock_ui_command` can safely read/update `sidebar_view` and windows
+    /// without GPUI re-entrant entity borrow panics (`C1`)!
+    pub fn emit_dock_action(&self, cmd: DockUiCommand, cx: &mut Context<Self>) {
+        if let Some(ref cb) = self.on_dock_action {
+            let cb_c = Arc::clone(cb);
+            App::defer(cx, move |cx| cb_c(cmd, cx));
+        }
+    }
+
+    /// Computes desired docked sidebar width from a window-local pointer X (or global macOS
+    /// pointer coordinate when docked so widening past the window edge works smoothly, `H2`).
+    fn compute_split_drag_width(&self, local_x: f64, cur_w: f64) -> f64 {
+        match self.state.dock_status.mode {
+            DockMode::DockedLeft => local_x.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
+            DockMode::DockedRight => (cur_w - local_x).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
+            DockMode::Floating => cur_w,
+        }
+    }
+
+    fn commit_split_drag(&mut self, cx: &mut Context<Self>) {
+        self.split_drag_cancelled = false;
+        if !self.split_drag_active {
+            return;
+        }
+        self.split_drag_active = false;
+        let final_w = self
+            .split_drag_last_width
+            .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+        self.emit_dock_action(
+            DockUiCommand::SplitResizeDrag {
+                desired_width: final_w,
+                commit: true,
+            },
+            cx,
+        );
+        self.emit_dock_action(DockUiCommand::EndSplitDrag, cx);
+        cx.notify();
     }
 
     fn persist_config(&mut self) {
@@ -497,6 +646,8 @@ impl CompanionView {
     fn restore_focus_after_overlay_dismiss(&mut self, window: &mut Window, cx: &mut App) {
         if self.state.active_confirmation_detail.is_some() {
             window.focus(&self.confirmation_focus_handle, cx);
+        } else if self.state.dock_modal_open {
+            window.focus(&self.dock_focus_handle, cx);
         } else if self.state.settings_open {
             window.focus(&self.settings_focus_handle, cx);
         } else if self.state.palette_open {
@@ -523,7 +674,25 @@ impl CompanionView {
         apply_ui_font_to_gpui_theme(&resolved, cx);
         self.state.settings_open = true;
         self.state.palette_open = false;
+        self.state.dock_modal_open = false;
         window.focus(&self.settings_focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn open_dock_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture_pre_overlay_focus(window, cx);
+        self.state.dock_modal_open = true;
+        self.state.settings_open = false;
+        self.state.palette_open = false;
+        self.font_browser_open = false;
+        self.emit_dock_action(DockUiCommand::RefreshWindowsAndTrust, cx);
+        window.focus(&self.dock_focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn close_dock_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.dock_modal_open = false;
+        self.restore_focus_after_overlay_dismiss(window, cx);
         cx.notify();
     }
 
@@ -538,6 +707,7 @@ impl CompanionView {
         self.capture_pre_overlay_focus(window, cx);
         self.state.palette_open = true;
         self.state.settings_open = false;
+        self.state.dock_modal_open = false;
         self.font_browser_open = false;
         window.focus(&self.palette_focus_handle, cx);
         cx.notify();
@@ -1177,6 +1347,7 @@ impl CompanionView {
                         this.state.settings_open = false;
                         this.font_browser_open = false;
                         this.state.palette_open = false;
+                        this.state.dock_modal_open = false;
                         this.state.active_confirmation_detail = Some(detail);
                         this.state.modal_opened_at_ms = now_ms();
                         this.state.modal_obsolete = false;
@@ -1338,7 +1509,17 @@ impl CompanionView {
         cx.spawn(async move |weak, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { client.focus_member(name, conv_id, epoch, att_gen) })
+                .spawn(async move {
+                    #[cfg(feature = "driver")]
+                    if let Ok(path) = std::env::var("CALLYARD_DRIVER_FOCUS_RESULT_JSON")
+                        && !path.trim().is_empty()
+                        && let Ok(raw) = std::fs::read_to_string(&path)
+                        && let Ok(parsed) = serde_json::from_str::<RpcResult>(&raw)
+                    {
+                        return Ok(parsed);
+                    }
+                    client.focus_member(name, conv_id, epoch, att_gen)
+                })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 match res {
@@ -1347,26 +1528,48 @@ impl CompanionView {
                         outcome,
                         detail,
                         resume_cmd,
+                        os_window_hint,
                         ..
                     }) => {
-                        let (level, msg) = match outcome.as_str() {
-                            "focused" => (NoticeLevel::Info, format!("Focused @{member_name}")),
-                            "selected_window_not_raised" => (
-                                NoticeLevel::Warning,
-                                format!(
-                                    "Selected @{member_name} — raise terminal window to view ({detail})"
+                        let allow_os_raise = matches!(
+                            outcome.as_str(),
+                            "focused" | "selected_window_not_raised" | "unsupported_with_hint"
+                        );
+                        if allow_os_raise && this.on_dock_action.is_some() {
+                            this.emit_dock_action(
+                                DockUiCommand::RaiseFocusedWindow {
+                                    member_name,
+                                    outcome,
+                                    detail,
+                                    resume_cmd,
+                                    hint: os_window_hint,
+                                },
+                                cx,
+                            );
+                        } else {
+                            let (level, msg) = match outcome.as_str() {
+                                "focused" => (NoticeLevel::Info, format!("Focused @{member_name}")),
+                                "selected_window_not_raised" => (
+                                    NoticeLevel::Warning,
+                                    format!(
+                                        "Selected @{member_name} — raise terminal window to view ({detail})"
+                                    ),
                                 ),
-                            ),
-                            _ => (
-                                NoticeLevel::Warning,
-                                format!("Could not focus @{member_name} ({outcome}): {detail}"),
-                            ),
-                        };
-                        this.state.notice = Some(ActionNotice {
-                            level,
-                            message: msg,
-                            copyable_cmd: if outcome == "focused" { None } else { resume_cmd },
-                        });
+                                _ => (
+                                    NoticeLevel::Warning,
+                                    format!("Could not focus @{member_name} ({outcome}): {detail}"),
+                                ),
+                            };
+                            this.state.notice = Some(ActionNotice {
+                                level,
+                                message: msg,
+                                copyable_cmd: if outcome == "focused" {
+                                    None
+                                } else {
+                                    resume_cmd
+                                },
+                            });
+                        }
                     }
                     Ok(_) => {}
                     Err(err) => {
@@ -2007,7 +2210,72 @@ impl CompanionView {
             (false, true) => "Light",
             (false, false) => "Dark",
         };
+        let dock_btn_label = match (
+            self.state.dock_status.mode,
+            self.state.dock_status.suspended,
+        ) {
+            (DockMode::Floating, _) => {
+                if compact {
+                    "⊞"
+                } else {
+                    "Dock"
+                }
+            }
+            (_, Some(DockSuspendReason::HostFullScreen)) => "FS",
+            (_, Some(DockSuspendReason::HostHiddenOrStageManaged)) => "Park",
+            (DockMode::DockedLeft, None) => {
+                if compact {
+                    "◀"
+                } else {
+                    "◀ Dock"
+                }
+            }
+            (DockMode::DockedRight, None) => {
+                if compact {
+                    "▶"
+                } else {
+                    "Dock ▶"
+                }
+            }
+        };
+        if self.state.dock_status.mode.is_docked() {
+            let sliver_icon = if self.state.dock_status.mode == DockMode::DockedLeft {
+                "⇤"
+            } else {
+                "⇥"
+            };
+            right = right.child(
+                Button::new("btn-collapse-sliver")
+                    .accessibility_id("btn-collapse-sliver")
+                    .accessibility_label("Collapse docked sidebar to edge sliver")
+                    .ghost()
+                    .xsmall()
+                    .compact()
+                    .tooltip("Collapse to 14px edge sliver")
+                    .label(sliver_icon)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.emit_dock_action(DockUiCommand::ToggleCollapseToSliver, cx);
+                    })),
+            );
+        }
         right = right
+            .child(
+                Button::new("btn-dock-menu")
+                    .accessibility_id("btn-dock-menu")
+                    .accessibility_label("Magnetic Docking & Layouts")
+                    .ghost()
+                    .xsmall()
+                    .compact()
+                    .tooltip("Magnetic Docking, Layouts & Hotkey")
+                    .label(dock_btn_label)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.state.dock_modal_open {
+                            this.close_dock_modal(window, cx);
+                        } else {
+                            this.open_dock_modal(window, cx);
+                        }
+                    })),
+            )
             .child(
                 Button::new("btn-open-settings")
                     .accessibility_id("btn-open-settings")
@@ -2061,6 +2329,70 @@ impl CompanionView {
     #[allow(clippy::too_many_lines)]
     fn render_banners(&self, p: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
         let mut stack = div().w_full().flex().flex_col().gap_1p5();
+
+        if let Some((ref reason, ref rec)) = self.state.pending_recovery {
+            let app_label = rec.app_id.clone();
+            stack = stack.child(
+                div()
+                    .id("banner-dock-recovery")
+                    .mx_2()
+                    .mt_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(ThemePalette::hsla(p.attention, 0.14))
+                    .border_1()
+                    .border_color(rgb(p.attention))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.attention_text))
+                            .child(format!("Window frame recovery available ({app_label})")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.text))
+                            .child(sanitize_inline_text(reason)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1p5()
+                            .child(
+                                Button::new("btn-restore-recovery")
+                                    .accessibility_id("btn-restore-recovery")
+                                    .primary()
+                                    .xsmall()
+                                    .compact()
+                                    .label("Restore Original Frame")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.emit_dock_action(
+                                            DockUiCommand::RestorePendingRecovery,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-dismiss-recovery")
+                                    .accessibility_id("btn-dismiss-recovery")
+                                    .ghost()
+                                    .xsmall()
+                                    .compact()
+                                    .label("Keep Current")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.emit_dock_action(
+                                            DockUiCommand::DismissPendingRecovery,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    ),
+            );
+        }
 
         if self.state.header_overflow_open
             && let Some(ref snap) = self.state.snapshot
@@ -2384,6 +2716,7 @@ impl CompanionView {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             copy_to_clipboard(&cmd);
                                             this.state.notice = None;
+                                            this.sync_tray(cx);
                                             cx.notify();
                                         })),
                                 )
@@ -2395,6 +2728,7 @@ impl CompanionView {
                                     .label("×")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.state.notice = None;
+                                        this.sync_tray(cx);
                                         cx.notify();
                                     })),
                             ),
@@ -2679,20 +3013,40 @@ impl CompanionView {
                                                 outcome,
                                                 detail,
                                                 resume_cmd,
+                                                os_window_hint,
                                                 ..
                                             }) = res
                                             {
-                                                this.state.notice = Some(ActionNotice {
-                                                    level: if outcome == "focused" {
-                                                        NoticeLevel::Info
-                                                    } else {
-                                                        NoticeLevel::Warning
-                                                    },
-                                                    message: format!(
-                                                        "Alert @{member_name} ({outcome}): {detail}"
-                                                    ),
-                                                    copyable_cmd: resume_cmd,
-                                                });
+                                                let allow_os_raise = matches!(
+                                                    outcome.as_str(),
+                                                    "focused"
+                                                        | "selected_window_not_raised"
+                                                        | "unsupported_with_hint"
+                                                );
+                                                if allow_os_raise && this.on_dock_action.is_some() {
+                                                    this.emit_dock_action(
+                                                        DockUiCommand::RaiseFocusedWindow {
+                                                            member_name,
+                                                            outcome,
+                                                            detail,
+                                                            resume_cmd,
+                                                            hint: os_window_hint,
+                                                        },
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    this.state.notice = Some(ActionNotice {
+                                                        level: if outcome == "focused" {
+                                                            NoticeLevel::Info
+                                                        } else {
+                                                            NoticeLevel::Warning
+                                                        },
+                                                        message: format!(
+                                                            "Alert @{member_name} ({outcome}): {detail}"
+                                                        ),
+                                                        copyable_cmd: resume_cmd,
+                                                    });
+                                                }
                                                 cx.notify();
                                             }
                                         });
@@ -5459,6 +5813,726 @@ impl CompanionView {
     }
 
     #[allow(clippy::too_many_lines)]
+    fn render_dock_modal(
+        &self,
+        win_h: f32,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        if !self.state.dock_modal_open {
+            return None;
+        }
+        let trusted = self.state.dock_status.trust.is_trusted();
+        let (trust_badge, trust_color) = match &self.state.dock_status.trust {
+            AccessibilityTrust::Trusted => ("TRUSTED", p.accent_text),
+            AccessibilityTrust::StaleGrant { .. } => ("STALE GRANT", p.urgent_text),
+            AccessibilityTrust::Denied => ("PERMISSION NEEDED", p.attention_text),
+            AccessibilityTrust::UnsupportedPlatform => ("FLOATING ONLY", p.muted),
+        };
+        let guidance = self.state.dock_status.trust.guidance_message();
+        let max_modal_h = (win_h - 40.0).max(240.0);
+
+        let mut win_list = div()
+            .id("dock-win-list")
+            .max_h(px(164.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1();
+        if self.state.attachable_windows.is_empty() {
+            win_list = win_list.child(div().text_xs().text_color(rgb(p.muted)).child(
+                "No visible host windows detected. Click Refresh or open a terminal window.",
+            ));
+        } else {
+            let side = self.state.preferred_dock_side;
+            for win in self.state.attachable_windows.iter().take(20) {
+                let wid = win.window_id;
+                let is_attached = self.state.dock_status.attached_window_id == Some(wid);
+                let kind_tag = if win.is_terminal_host { "TERM" } else { "APP" };
+                let label = sanitize_inline_text(&win.display_label());
+                let mut attach_btn =
+                    Button::new(SharedString::from(format!("btn-attach-win-{wid}")))
+                        .accessibility_id(SharedString::from(format!("btn-attach-win-{wid}")))
+                        .xsmall()
+                        .compact()
+                        .label(if is_attached {
+                            "Attached"
+                        } else if win.is_fullscreen {
+                            "Full Screen"
+                        } else {
+                            "Attach"
+                        });
+                attach_btn = if is_attached {
+                    attach_btn.primary()
+                } else {
+                    attach_btn.outline()
+                };
+                if !trusted || win.is_fullscreen {
+                    attach_btn = attach_btn.disabled(true);
+                } else {
+                    attach_btn = attach_btn.on_click(cx.listener(move |this, _, window, cx| {
+                        this.emit_dock_action(
+                            DockUiCommand::Attach {
+                                window_id: wid,
+                                side,
+                                desired_width: None,
+                            },
+                            cx,
+                        );
+                        this.close_dock_modal(window, cx);
+                    }));
+                }
+
+                win_list = win_list.child(
+                    div()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(rgb(p.surface_elevated))
+                        .border_1()
+                        .border_color(rgb(if is_attached { p.accent } else { p.border }))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(rgb(p.surface))
+                                        .text_xs()
+                                        .text_color(rgb(if win.is_terminal_host {
+                                            p.accent_text
+                                        } else {
+                                            p.muted
+                                        }))
+                                        .child(kind_tag),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(rgb(p.text))
+                                        .child(label),
+                                ),
+                        )
+                        .child(attach_btn),
+                );
+            }
+        }
+
+        // Vorssaint-plus saved multi-window layouts list (`M4.5b-04`).
+        let mut layouts_list = div().flex().flex_col().gap_1();
+        if self.state.saved_layouts.is_empty() {
+            layouts_list = layouts_list.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child("No saved layouts yet. Arrange windows and save a named layout below."),
+            );
+        } else {
+            let group_names: std::collections::HashMap<&str, &str> = self
+                .state
+                .snapshot
+                .as_ref()
+                .map(|s| {
+                    s.groups
+                        .iter()
+                        .map(|g| (g.group_id.as_str(), g.name.as_str()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for lay in &self.state.saved_layouts {
+                let lid = lay.id.clone();
+                let lid_del = lay.id.clone();
+                let hk_str = lay
+                    .hotkey
+                    .as_deref()
+                    .and_then(|h| HotkeySpec::parse(h).ok())
+                    .map(|sp| format!(" · {}", sp.mac_display_label()))
+                    .unwrap_or_default();
+                let grp_str = lay
+                    .bound_group_id
+                    .as_deref()
+                    .and_then(|gid| group_names.get(gid))
+                    .map(|gn| format!(" · @{gn}"))
+                    .unwrap_or_default();
+                let meta = format!("{} win(s){hk_str}{grp_str}", lay.slots.len());
+
+                let mut apply_btn =
+                    Button::new(SharedString::from(format!("btn-apply-layout-{}", lay.id)))
+                        .accessibility_id(SharedString::from(format!(
+                            "btn-apply-layout-{}",
+                            lay.id
+                        )))
+                        .primary()
+                        .xsmall()
+                        .compact()
+                        .label("Apply");
+                if trusted {
+                    apply_btn = apply_btn.on_click(cx.listener(move |this, _, window, cx| {
+                        this.emit_dock_action(
+                            DockUiCommand::ApplyLayout {
+                                layout_id: lid.clone(),
+                            },
+                            cx,
+                        );
+                        this.close_dock_modal(window, cx);
+                    }));
+                } else {
+                    apply_btn = apply_btn.disabled(true);
+                }
+
+                layouts_list =
+                    layouts_list.child(
+                        div()
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(rgb(p.surface_elevated))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(p.text))
+                                            .truncate()
+                                            .child(sanitize_inline_text(&lay.name)),
+                                    )
+                                    .child(div().text_xs().text_color(rgb(p.muted)).child(meta)),
+                            )
+                            .child(
+                                div().flex().items_center().gap_1().child(apply_btn).child(
+                                    Button::new(SharedString::from(format!(
+                                        "btn-del-layout-{}",
+                                        lay.id
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .compact()
+                                    .label("✕")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.emit_dock_action(
+                                            DockUiCommand::DeleteLayout {
+                                                layout_id: lid_del.clone(),
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                                ),
+                            ),
+                    );
+            }
+        }
+
+        // Optional Callyard group binding selector for new layout.
+        let group_options: Vec<(Option<String>, String)> = {
+            let mut opts = vec![(None, "No Group".to_string())];
+            if let Some(ref snap) = self.state.snapshot {
+                for g in &snap.groups {
+                    opts.push((Some(g.group_id.clone()), format!("@{}", g.name)));
+                }
+            }
+            opts
+        };
+        let cur_group_label = group_options
+            .iter()
+            .find(|(gid, _)| *gid == self.layout_group_draft)
+            .map_or_else(|| "No Group".to_string(), |(_, lbl)| lbl.clone());
+        let next_group_id = {
+            let cur_idx = group_options
+                .iter()
+                .position(|(gid, _)| *gid == self.layout_group_draft)
+                .unwrap_or(0);
+            group_options[(cur_idx + 1) % group_options.len()].0.clone()
+        };
+
+        // Global toggle hotkey preset pills (`M4.5b-02`, default `⌃⌥Space`, avoiding Stickies `⌘⇧Y`).
+        let mut hk_row = div().flex().flex_wrap().gap_1();
+        for (raw, label) in [
+            (DEFAULT_GLOBAL_HOTKEY, "⌃⌥Space"),
+            ("ctrl+opt+c", "⌃⌥C"),
+            ("cmd+opt+space", "⌥⌘Space"),
+            ("none", "Off"),
+        ] {
+            let active = self
+                .state
+                .global_hotkey
+                .as_deref()
+                .unwrap_or(DEFAULT_GLOBAL_HOTKEY)
+                .eq_ignore_ascii_case(raw);
+            let mut b = Button::new(SharedString::from(format!("btn-hk-{raw}")))
+                .accessibility_id(SharedString::from(format!("btn-hk-{raw}")))
+                .xsmall()
+                .compact()
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.emit_dock_action(
+                        DockUiCommand::UpdateGlobalHotkey {
+                            raw: raw.to_string(),
+                        },
+                        cx,
+                    );
+                }));
+            b = if active { b.primary() } else { b.outline() };
+            hk_row = hk_row.child(b);
+        }
+
+        let mut left_btn = Button::new("btn-dock-side-left")
+            .accessibility_id("btn-dock-side-left")
+            .xsmall()
+            .compact()
+            .label("◀ Left")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.preferred_dock_side = DockMode::DockedLeft;
+                let mut cfg = CompanionConfig::load();
+                cfg.preferred_dock_side = DockMode::DockedLeft;
+                let _ = cfg.save();
+                cx.notify();
+            }));
+        left_btn = if self.state.preferred_dock_side == DockMode::DockedLeft {
+            left_btn.primary()
+        } else {
+            left_btn.outline()
+        };
+        let mut right_btn = Button::new("btn-dock-side-right")
+            .accessibility_id("btn-dock-side-right")
+            .xsmall()
+            .compact()
+            .label("Right ▶")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.preferred_dock_side = DockMode::DockedRight;
+                let mut cfg = CompanionConfig::load();
+                cfg.preferred_dock_side = DockMode::DockedRight;
+                let _ = cfg.save();
+                cx.notify();
+            }));
+        right_btn = if self.state.preferred_dock_side == DockMode::DockedRight {
+            right_btn.primary()
+        } else {
+            right_btn.outline()
+        };
+
+        Some(
+            div()
+                .id("docking-layouts-modal")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .font_family(SYSTEM_UI_FONT_FAMILY)
+                .bg(ThemePalette::hsla(p.bg, 0.84))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_3()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(396.0))
+                        .max_h(px(max_modal_h))
+                        .p_3()
+                        .rounded_lg()
+                        .bg(rgb(p.surface))
+                        .border_1()
+                        .border_color(rgb(p.accent))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.text))
+                                        .child("Magnetic Docking & Layouts"),
+                                )
+                                .child(
+                                    Button::new("btn-close-dock-modal")
+                                        .accessibility_id("btn-close-dock-modal")
+                                        .ghost()
+                                        .xsmall()
+                                        .compact()
+                                        .label("Esc")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_dock_modal(window, cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("dock-modal-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap_2p5()
+                                // Section 1: Accessibility status & 1-click System Settings jump
+                                .child(
+                                    div()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(rgb(p.surface_elevated))
+                                        .border_1()
+                                        .border_color(rgb(if trusted {
+                                            p.border
+                                        } else {
+                                            p.attention
+                                        }))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(p.text))
+                                                        .child("macOS Window Control"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(trust_color))
+                                                        .child(trust_badge),
+                                                ),
+                                        )
+                                        .when_some(guidance, |el, msg| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(p.muted))
+                                                    .child(msg),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_1p5()
+                                                .when(!trusted, |el| {
+                                                    el.child(
+                                                        Button::new("btn-open-ax-settings")
+                                                            .accessibility_id("btn-open-ax-settings")
+                                                            .primary()
+                                                            .xsmall()
+                                                            .compact()
+                                                            .label("Open Accessibility Settings")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.emit_dock_action(
+                                                                        DockUiCommand::OpenAccessibilitySettings,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new("btn-recheck-ax")
+                                                        .accessibility_id("btn-recheck-ax")
+                                                        .outline()
+                                                        .xsmall()
+                                                        .compact()
+                                                        .label("Refresh Windows & Trust")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.emit_dock_action(
+                                                                DockUiCommand::RefreshWindowsAndTrust,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                ),
+                                        ),
+                                )
+                                // Section 2: Magnetic Host Attachment
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(p.muted))
+                                                        .child("MAGNETIC ATTACHMENT"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .gap_1()
+                                                        .child(left_btn)
+                                                        .child(right_btn),
+                                                ),
+                                        )
+                                        .when(self.state.dock_status.mode.is_docked(), |el| {
+                                            let attached_lbl = self
+                                                .state
+                                                .dock_status
+                                                .attached_host_label
+                                                .clone()
+                                                .unwrap_or_else(|| "Host window".to_string());
+                                            el.child(
+                                                div()
+                                                    .p_1p5()
+                                                    .rounded_sm()
+                                                    .bg(ThemePalette::hsla(p.accent, 0.12))
+                                                    .border_1()
+                                                    .border_color(rgb(p.accent))
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(p.text))
+                                                            .child(format!(
+                                                                "{}: {}",
+                                                                self.state.dock_status.mode.label(),
+                                                                sanitize_inline_text(&attached_lbl)
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .gap_1()
+                                                            .child(
+                                                                Button::new("btn-modal-sliver")
+                                                                    .outline()
+                                                                    .xsmall()
+                                                                    .compact()
+                                                                    .label("Sliver")
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, window, cx| {
+                                                                            this.close_dock_modal(
+                                                                                window, cx,
+                                                                            );
+                                                                            this.emit_dock_action(
+                                                                                DockUiCommand::ToggleCollapseToSliver,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                Button::new("btn-modal-detach")
+                                                                    .accessibility_id(
+                                                                        "btn-modal-detach",
+                                                                    )
+                                                                    .outline()
+                                                                    .xsmall()
+                                                                    .compact()
+                                                                    .label("Detach")
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.emit_dock_action(
+                                                                                DockUiCommand::Detach {
+                                                                                    restore_frame: true,
+                                                                                },
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            ),
+                                                    ),
+                                            )
+                                        })
+                                        .child(win_list),
+                                )
+                                // Section 3: Vorssaint-Plus Named Multi-Window Layouts
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(p.muted))
+                                                .child("VORSSAINT-PLUS NAMED LAYOUTS"),
+                                        )
+                                        .child(layouts_list)
+                                        .child(
+                                            div()
+                                                .pt_1()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(Input::new(&self.layout_name_input).xsmall())
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .child(
+                                                                    Input::new(
+                                                                        &self.layout_hotkey_input,
+                                                                    )
+                                                                    .xsmall(),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            Button::new("btn-layout-group-cycle")
+                                                                .outline()
+                                                                .xsmall()
+                                                                .compact()
+                                                                .label(cur_group_label)
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.layout_group_draft
+                                                                            .clone_from(&next_group_id);
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    Button::new("btn-save-layout")
+                                                        .accessibility_id("btn-save-layout")
+                                                        .primary()
+                                                        .xsmall()
+                                                        .compact()
+                                                        .label("Save Current Window Layout")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                let name = this
+                                                                    .layout_name_draft
+                                                                    .trim()
+                                                                    .to_string();
+                                                                if name.is_empty() {
+                                                                    this.state.notice =
+                                                                        Some(ActionNotice {
+                                                                            level: NoticeLevel::Warning,
+                                                                            message: "Enter a layout name first.".to_string(),
+                                                                            copyable_cmd: None,
+                                                                        });
+                                                                    cx.notify();
+                                                                    return;
+                                                                }
+                                                                let hk = {
+                                                                    let raw = this
+                                                                        .layout_hotkey_draft
+                                                                        .trim();
+                                                                    if raw.is_empty() {
+                                                                        None
+                                                                    } else {
+                                                                        Some(raw.to_string())
+                                                                    }
+                                                                };
+                                                                let grp =
+                                                                    this.layout_group_draft.clone();
+                                                                this.emit_dock_action(
+                                                                    DockUiCommand::SaveCurrentLayout {
+                                                                        name,
+                                                                        hotkey: hk,
+                                                                        bound_group_id: grp,
+                                                                    },
+                                                                    cx,
+                                                                );
+                                                                this.layout_name_draft.clear();
+                                                                this.layout_hotkey_draft.clear();
+                                                                this.layout_name_input.update(
+                                                                    cx,
+                                                                    |inp, cx| {
+                                                                        inp.set_value("", window, cx);
+                                                                    },
+                                                                );
+                                                                this.layout_hotkey_input.update(
+                                                                    cx,
+                                                                    |inp, cx| {
+                                                                        inp.set_value("", window, cx);
+                                                                    },
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                // Section 4: Global Toggle Hotkey
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(p.muted))
+                                                .child(format!(
+                                                    "GLOBAL TOGGLE HOTKEY · {}",
+                                                    self.state
+                                                        .global_hotkey_label
+                                                        .as_deref()
+                                                        .unwrap_or("Off")
+                                                )),
+                                        )
+                                        .child(hk_row)
+                                        .when(!self.state.hotkey_errors.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(p.urgent_text))
+                                                    .child(self.state.hotkey_errors.join("; ")),
+                                            )
+                                        }),
+                                ),
+                        ),
+                )
+                .focus_trap("docking-layouts-modal", &self.dock_focus_handle),
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn render_palette_overlay(
         &self,
         p: ThemePalette,
@@ -5472,6 +6546,42 @@ impl CompanionView {
 
         let mut list = div().flex().flex_col().gap_0p5();
         list = list
+            .child(
+                Button::new("pal-open-docking")
+                    .ghost()
+                    .small()
+                    .label("Magnetic Docking & Layouts…")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_dock_modal(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("pal-toggle-sliver")
+                    .ghost()
+                    .small()
+                    .label("Toggle 14px Edge Sliver")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_palette(window, cx);
+                        this.emit_dock_action(DockUiCommand::ToggleCollapseToSliver, cx);
+                    })),
+            )
+            .when(self.state.dock_status.mode.is_docked(), |el| {
+                el.child(
+                    Button::new("pal-detach-dock")
+                        .ghost()
+                        .small()
+                        .label("Detach Docked Sidebar (Restore Host)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_palette(window, cx);
+                            this.emit_dock_action(
+                                DockUiCommand::Detach {
+                                    restore_frame: true,
+                                },
+                                cx,
+                            );
+                        })),
+                )
+            })
             .child(
                 Button::new("pal-open-settings")
                     .ghost()
@@ -5616,6 +6726,21 @@ impl Render for CompanionView {
                 self.capture_pre_overlay_focus(window, cx);
                 window.focus(&self.confirmation_focus_handle, cx);
             }
+        } else if self.state.dock_modal_open {
+            let name_focused = self
+                .layout_name_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+            let hk_focused = self
+                .layout_hotkey_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+            if !name_focused && !hk_focused && !self.dock_focus_handle.contains_focused(window, cx)
+            {
+                window.focus(&self.dock_focus_handle, cx);
+            }
         } else if self.state.settings_open {
             let filter_focused = self
                 .font_filter_input
@@ -5645,6 +6770,7 @@ impl Render for CompanionView {
             .on_action(cx.listener(|this, _: &TabRoster, _, cx| {
                 if this.state.active_confirmation_detail.is_some()
                     || this.state.settings_open
+                    || this.state.dock_modal_open
                     || this.state.palette_open
                 {
                     return;
@@ -5655,6 +6781,7 @@ impl Render for CompanionView {
             .on_action(cx.listener(|this, _: &TabStream, _, cx| {
                 if this.state.active_confirmation_detail.is_some()
                     || this.state.settings_open
+                    || this.state.dock_modal_open
                     || this.state.palette_open
                 {
                     return;
@@ -5665,6 +6792,7 @@ impl Render for CompanionView {
             .on_action(cx.listener(|this, _: &TabGraph, _, cx| {
                 if this.state.active_confirmation_detail.is_some()
                     || this.state.settings_open
+                    || this.state.dock_modal_open
                     || this.state.palette_open
                 {
                     return;
@@ -5704,11 +6832,12 @@ impl Render for CompanionView {
                 this.set_ui_scale(DEFAULT_UI_SCALE, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| {
-                // Never steal focus back to Composer while a confirmation modal, settings, palette,
-                // or inline group dialog is active (`M8`).
+                // Never steal focus back to Composer while a confirmation modal, settings, docking,
+                // palette, or inline group dialog is active (`M8`).
                 if this.state.active_confirmation_detail.is_some()
                     || this.state.palette_open
                     || this.state.settings_open
+                    || this.state.dock_modal_open
                     || this.state.group_dialog.is_some()
                 {
                     return;
@@ -5717,10 +6846,11 @@ impl Render for CompanionView {
                     .update(cx, |inp, cx| inp.focus(window, cx));
             }))
             .on_action(cx.listener(|this, _: &SubmitComposer, window, cx| {
-                // Never fire Composer/Roster shortcuts while a modal, settings, or palette overlay is open (`R2-Low2`)!
+                // Never fire Composer/Roster shortcuts while a modal, settings, docking, or palette overlay is open (`R2-Low2`)!
                 if this.state.active_confirmation_detail.is_some()
                     || this.state.palette_open
                     || this.state.settings_open
+                    || this.state.dock_modal_open
                     || this.state.group_dialog.is_some()
                 {
                     return;
@@ -5731,6 +6861,7 @@ impl Render for CompanionView {
                 if this.state.active_confirmation_detail.is_some()
                     || this.state.palette_open
                     || this.state.settings_open
+                    || this.state.dock_modal_open
                     || this.state.group_dialog.is_some()
                 {
                     return;
@@ -5743,6 +6874,7 @@ impl Render for CompanionView {
                 if this.state.active_confirmation_detail.is_some()
                     || this.state.palette_open
                     || this.state.settings_open
+                    || this.state.dock_modal_open
                     || this.state.group_dialog.is_some()
                 {
                     return;
@@ -5752,8 +6884,17 @@ impl Render for CompanionView {
                 }
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
+                if this.split_drag_active {
+                    this.split_drag_active = false;
+                    // Claude L5: Prevent subsequent `on_drag_move` events of the same pointer drag
+                    // from restarting split-divider resizing after Escape cancelled it!
+                    this.split_drag_cancelled = true;
+                    this.emit_dock_action(DockUiCommand::EndSplitDrag, cx);
+                }
                 if this.state.active_confirmation_detail.is_some() {
                     this.close_confirmation_modal(window, cx);
+                } else if this.state.dock_modal_open {
+                    this.close_dock_modal(window, cx);
                 } else if this.state.palette_open {
                     this.close_palette(window, cx);
                 } else if this.state.settings_open {
@@ -5766,6 +6907,69 @@ impl Render for CompanionView {
                     cx.notify();
                 }
             }))
+            // H2: `on_drag_move::<SplitDividerDrag>` runs in Capture phase for ALL move events,
+            // including when the pointer moves OUTSIDE the window to widen the docked sidebar!
+            .on_drag_move::<SplitDividerDrag>(cx.listener(
+                |this, ev: &gpui_kit::DragMoveEvent<SplitDividerDrag>, window, cx| {
+                    if !this.state.dock_status.mode.is_docked() || this.split_drag_cancelled {
+                        return;
+                    }
+                    if !this.split_drag_active {
+                        this.split_drag_cancelled = false;
+                        this.split_drag_active = true;
+                        this.emit_dock_action(DockUiCommand::BeginSplitDrag, cx);
+                    }
+                    let local_x = f64::from(f32::from(ev.event.position.x));
+                    let cur_w = f64::from(f32::from(window.viewport_size().width));
+                    let desired = this.compute_split_drag_width(local_x, cur_w);
+                    if (desired - this.split_drag_last_width).abs() >= 1.0 {
+                        this.split_drag_last_width = desired;
+                        this.emit_dock_action(
+                            DockUiCommand::SplitResizeDrag {
+                                desired_width: desired,
+                                commit: false,
+                            },
+                            cx,
+                        );
+                    }
+                },
+            ))
+            .on_mouse_move(
+                cx.listener(|this, ev: &gpui_kit::MouseMoveEvent, window, cx| {
+                    if !this.split_drag_active || !this.state.dock_status.mode.is_docked() {
+                        return;
+                    }
+                    if ev.pressed_button != Some(gpui_kit::MouseButton::Left) {
+                        this.commit_split_drag(cx);
+                        return;
+                    }
+                    let local_x = f64::from(f32::from(ev.position.x));
+                    let cur_w = f64::from(f32::from(window.viewport_size().width));
+                    let desired = this.compute_split_drag_width(local_x, cur_w);
+                    if (desired - this.split_drag_last_width).abs() >= 1.0 {
+                        this.split_drag_last_width = desired;
+                        this.emit_dock_action(
+                            DockUiCommand::SplitResizeDrag {
+                                desired_width: desired,
+                                commit: false,
+                            },
+                            cx,
+                        );
+                    }
+                }),
+            )
+            .on_mouse_up(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _ev: &gpui_kit::MouseUpEvent, _window, cx| {
+                    this.commit_split_drag(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _ev: &gpui_kit::MouseUpEvent, _window, cx| {
+                    this.commit_split_drag(cx);
+                }),
+            )
             .relative()
             .size_full()
             .font_family(active_ui_font)
@@ -5922,8 +7126,58 @@ impl Render for CompanionView {
             root = root.child(body).child(self.render_composer(p, cx));
         }
 
-        // Render Confirmation Modal LAST (highest z-order) so Preferences or Command Palette can
-        // NEVER visually obscure an active security confirmation (`M8`).
+        // Interactive lockstep split-divider handle along the host-facing edge (`M4.5b-03`, `H2`).
+        // Uses `on_drag(SplitDividerDrag)` so widening drags beyond the window edge continue
+        // firing `on_drag_move::<SplitDividerDrag>` on the root without losing hover!
+        if self.state.dock_status.mode.is_docked() {
+            let is_left = self.state.dock_status.mode == DockMode::DockedLeft;
+            let divider_bg = if self.split_drag_active {
+                ThemePalette::hsla(p.accent, 1.0)
+            } else {
+                ThemePalette::hsla(p.accent, 0.32)
+            };
+            let mut handle = div()
+                .id("dock-split-divider")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(SPLIT_DIVIDER_PX + 2.0))
+                .cursor_col_resize()
+                .flex()
+                .flex_row()
+                .when(is_left, gpui_kit::Styled::justify_end)
+                .child(div().w(px(SPLIT_DIVIDER_PX)).h_full().bg(divider_bg))
+                .hover(|s| s.bg(ThemePalette::hsla(p.accent, 0.45)))
+                .on_mouse_down(
+                    gpui_kit::MouseButton::Left,
+                    cx.listener(|this, _ev: &gpui_kit::MouseDownEvent, window, cx| {
+                        // Do NOT call `cx.stop_propagation()` here: GPUI's `.on_drag(...)`
+                        // registers its `pending_mouse_down` listener after `mouse_down_listeners`
+                        // on the same element (`H2`).
+                        this.split_drag_cancelled = false;
+                        this.split_drag_active = true;
+                        this.split_drag_last_width =
+                            f64::from(f32::from(window.viewport_size().width));
+                        this.emit_dock_action(DockUiCommand::BeginSplitDrag, cx);
+                        cx.notify();
+                    }),
+                )
+                .on_drag(SplitDividerDrag, |_, _, _, cx| {
+                    cx.new(|_| EmptySplitDragView)
+                });
+            handle = if is_left {
+                handle.right_0()
+            } else {
+                handle.left_0()
+            };
+            root = root.child(handle);
+        }
+
+        // Render Confirmation Modal LAST (highest z-order) so Preferences, Docking, or Command
+        // Palette can NEVER visually obscure an active security confirmation (`M8`).
+        if let Some(dock_modal) = self.render_dock_modal(win_h, p, cx) {
+            root = root.child(dock_modal);
+        }
         if let Some(settings) = self.render_settings_modal(win_h, p, cx) {
             root = root.child(settings);
         }

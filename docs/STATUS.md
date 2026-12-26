@@ -4,10 +4,10 @@
 
 ## Resume Pointer
 
-- **Active Milestone:** `M4.5a` — `PENDING_REVIEW` (Core Hierarchical Groups `V5`→`V6`, Durable Operator Mailbox, Hardened Confirmations, Ordered Event Publisher, Kernel-Verified `CallyardCompanion.app` Auth & `gpui-kit` Phase A Precision HUD Sidebar + Preferences + 120Hz Switchboard Canvas + OS Menu Bar)
-- **Milestone Tag:** `milestone/m4.5a` (`PENDING_REVIEW`; awaiting operator sign-off before starting `M4.5b`)
+- **Active Milestone:** `M4.5b` — `PENDING_REVIEW` (Magnetic Host Docking, `~14px` Edge Sliver, Lockstep Split-Divider, Vorssaint-Plus Layouts & Deep Focus — Phase B of [`ADR-0012`](adr/0012-companion-sidebar-menubar-and-groups.md))
+- **Milestone Tag:** `milestone/m4.5b` (`PENDING_REVIEW`; awaiting operator sign-off before starting `M5`)
 - **Branch:** `main`
-- **Next Concrete Action:** Operator reviews [`docs/milestones/M4.5a-companion-core-ui-and-groups.md`](milestones/M4.5a-companion-core-ui-and-groups.md) Review Packet and signs off on `milestone/m4.5a`; once approved, begin `M4.5b` (macOS magnetic edge docking, ambient sliver, lockstep split-divider & Vorssaint-plus layouts).
+- **Next Concrete Action:** Operator review & sign-off on `milestone/m4.5b` (`git diff milestone/m4.5a..milestone/m4.5b` + Review Packet in [`docs/milestones/M4.5b-magnetic-docking-and-layouts.md`](milestones/M4.5b-magnetic-docking-and-layouts.md)) before starting `M5` (`agy`, `pi`, `omp`, `OpenCode` adapters).
 - **Open Blockers:** None.
 
 ## Open Operator Items
@@ -29,8 +29,8 @@
 | `M3` | Step 3 | Terminal Hosts (`cmux 2`, `rex`, `tmux`, plain), Minimal `launchd` & Restarts/`brb` | `APPROVED` | `milestone/m3` | `milestone/m2b`..`milestone/m3` | [M3-hosts-and-restarts.md](milestones/M3-hosts-and-restarts.md) |
 | `M4` | Step 4 | Full Alerts, Swift Notifier, `watch`, DND Overlap & Open Requests (`owed`) | `APPROVED` | `milestone/m4` | `milestone/m3`..`milestone/m4` | [M4-alerts-and-watch.md](milestones/M4-alerts-and-watch.md) |
 | *Checkpoint* | *Post-`M4` Aside* | *Formal Midpoint Review resolved: Companion Sidebar + Menu Bar formalized in [`ADR-0012`](adr/0012-companion-sidebar-menubar-and-groups.md) & [`SIDEBAR_DESIGN_SPEC.md`](SIDEBAR_DESIGN_SPEC.md) (`M4.5a`/`M4.5b`)* | `COMPLETED` | — | — | [SIDEBAR_DESIGN_SPEC.md](SIDEBAR_DESIGN_SPEC.md) |
-| `M4.5a` | Step 4.5a | Core Hierarchical Groups (`V5`→`V6`), Operator Mailbox & Companion Sidebar / OS Menu Bar App (Phase A: `gpui-kit` Precision HUD UI, GUI Preferences, `Attention`, Composer, Inspector, 120Hz 2D Metal Traffic Canvas) | `PENDING_REVIEW` | `milestone/m4.5a` | `milestone/m4`..`milestone/m4.5a` | [M4.5a-companion-core-ui-and-groups.md](milestones/M4.5a-companion-core-ui-and-groups.md) |
-| `M4.5b` | Step 4.5b | Magnetic Host Docking, `~14px` Edge Sliver, Lockstep Split-Divider, Vorssaint-Plus Layouts & Deep Focus (Phase B) | `NOT_STARTED` | — | — | [M4.5b-magnetic-docking-and-layouts.md](milestones/M4.5b-magnetic-docking-and-layouts.md) |
+| `M4.5a` | Step 4.5a | Core Hierarchical Groups (`V5`→`V6`), Operator Mailbox & Companion Sidebar / OS Menu Bar App (Phase A: `gpui-kit` Precision HUD UI, GUI Preferences, `Attention`, Composer, Inspector, 120Hz 2D Metal Traffic Canvas) | `APPROVED` | `milestone/m4.5a` | `milestone/m4`..`milestone/m4.5a` | [M4.5a-companion-core-ui-and-groups.md](milestones/M4.5a-companion-core-ui-and-groups.md) |
+| `M4.5b` | Step 4.5b | Magnetic Host Docking, `~14px` Edge Sliver, Lockstep Split-Divider, Vorssaint-Plus Layouts & Deep Focus (Phase B) | `PENDING_REVIEW` | `milestone/m4.5b` | `milestone/m4.5a`..`milestone/m4.5b` | [M4.5b-magnetic-docking-and-layouts.md](milestones/M4.5b-magnetic-docking-and-layouts.md) |
 | `M5` | Step 5 | `agy`, `pi`, `omp` & OpenCode Adapters (Full Matrix + `tsc`) | `NOT_STARTED` | — | — | [M5-agy-pi-omp-opencode.md](milestones/M5-agy-pi-omp-opencode.md) |
 | `M6` | Step 6 | Full Installer, Self-Check, `doctor`, Upgrades, Retention & OTel | `NOT_STARTED` | — | — | [M6-packaging-doctor-otel.md](milestones/M6-packaging-doctor-otel.md) |
 | `M7` | Step 7 | Linux (`M7a`), LAN Bridge (`M7b`), Windows (`M7c`) & A2A Bridge (`M7d`) | `NOT_STARTED` | — | — | [M7-cross-platform-federation.md](milestones/M7-cross-platform-federation.md) |

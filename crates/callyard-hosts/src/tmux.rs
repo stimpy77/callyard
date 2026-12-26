@@ -296,15 +296,16 @@ impl TerminalHost for TmuxHost {
             });
         }
 
-        // Inspect attached interactive clients cleanly (`I10`): never discard `switch-client`
-        // failure or falsely claim `Focused` when 0 clients are attached!
+        // Inspect attached interactive clients cleanly in a SINGLE query (`I10`, `Astra M2`):
+        // capture `client_name`, `client_activity`, AND `client_pid` together so GUI activation
+        // targets the exact switched client rather than racing a second `list-clients` call!
         let mut lc_args = Self::base_args(live.socket_path.as_deref());
         lc_args.extend([
             "list-clients".to_string(),
             "-F".to_string(),
-            "#{client_name}\t#{client_activity}".to_string(),
+            "#{client_name}\t#{client_activity}\t#{client_pid}".to_string(),
         ]);
-        let clients: Vec<(String, i64)> =
+        let clients: Vec<(String, i64, Option<u32>)> =
             match self
                 .runner
                 .run(&bin, &lc_args, &[], DEFAULT_HOST_CMD_TIMEOUT)
@@ -322,7 +323,11 @@ impl TerminalHost for TmuxHost {
                             .next()
                             .and_then(|s| s.trim().parse::<i64>().ok())
                             .unwrap_or(0);
-                        Some((name.to_string(), activity))
+                        let pid = parts
+                            .next()
+                            .and_then(|s| s.trim().parse::<u32>().ok())
+                            .filter(|&p| p > 0);
+                        Some((name.to_string(), activity, pid))
                     })
                     .collect(),
                 _ => Vec::new(),
@@ -334,18 +339,19 @@ impl TerminalHost for TmuxHost {
                     "selected tmux pane `{}` in detached server (no interactive tmux client attached)",
                     live.surface_id
                 ),
+                client_pid: None,
             });
         }
 
+        // Select the single attached client, or the most recently active client when multiple exist.
+        let selected_client = clients.iter().max_by_key(|(_, act, _)| *act);
+        let selected_client_name = selected_client.map(|(name, _, _)| name.as_str());
+        let selected_client_pid = selected_client.and_then(|(_, _, pid)| *pid);
+
         if let Some(ref ws) = live.workspace_id {
-            // Switch the single attached client, or the most recently active client when multiple exist.
-            let target_client = clients
-                .iter()
-                .max_by_key(|(_, act)| *act)
-                .map(|(name, _)| name.as_str());
             let mut sw_args = Self::base_args(live.socket_path.as_deref());
             sw_args.push("switch-client".to_string());
-            if let Some(cname) = target_client {
+            if let Some(cname) = selected_client_name {
                 sw_args.push("-c".to_string());
                 sw_args.push(cname.to_string());
             }
@@ -362,6 +368,7 @@ impl TerminalHost for TmuxHost {
                                 "switched most recent tmux client to `{ws}` ({} clients attached); terminal window may still need manual raise",
                                 clients.len()
                             ),
+                            client_pid: selected_client_pid,
                         });
                     }
                 }
@@ -372,6 +379,7 @@ impl TerminalHost for TmuxHost {
                             live.surface_id,
                             sw_out.stderr.trim()
                         ),
+                        client_pid: selected_client_pid,
                     });
                 }
                 Err(err) => {
@@ -380,6 +388,7 @@ impl TerminalHost for TmuxHost {
                             "selected tmux pane `{}`, but switch-client errored: {err}",
                             live.surface_id
                         ),
+                        client_pid: selected_client_pid,
                     });
                 }
             }
@@ -390,7 +399,45 @@ impl TerminalHost for TmuxHost {
                 "switched tmux client to pane `{}` (tmux cannot raise the enclosing OS terminal window)",
                 live.surface_id
             ),
+            client_pid: selected_client_pid,
         })
+    }
+
+    fn resolved_client_pid(&self, live: &HostSurfaceLocation) -> Option<u32> {
+        let bin = self.resolve_bin();
+        let mut lc_args = Self::base_args(live.socket_path.as_deref());
+        lc_args.extend([
+            "list-clients".to_string(),
+            "-F".to_string(),
+            "#{client_name}\t#{client_activity}\t#{client_pid}".to_string(),
+        ]);
+        let out = self
+            .runner
+            .run(&bin, &lc_args, &[], DEFAULT_HOST_CMD_TIMEOUT)
+            .ok()?;
+        if out.exit_code != 0 {
+            return None;
+        }
+        out.stdout
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split('\t');
+                let name = parts.next()?.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                let activity = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .unwrap_or(0);
+                let pid = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .filter(|&p| p > 0)?;
+                Some((activity, pid))
+            })
+            .max_by_key(|(act, _)| *act)
+            .map(|(_, pid)| pid)
     }
 
     fn notify_normal(
@@ -573,5 +620,69 @@ mod tests {
             calls.iter().all(|c| !c.iter().any(|a| a == "list-panes")),
             "M9: tmux focus_validated must NOT re-run validate (list-panes); calls={calls:?}"
         );
+    }
+
+    #[test]
+    fn tmux_resolved_client_pid_picks_most_recent_client_and_handles_two_col_output() {
+        struct MultiClientRunner {
+            stdout: String,
+        }
+        impl CommandRunner for MultiClientRunner {
+            fn run(
+                &self,
+                _program: &Path,
+                _args: &[String],
+                _env_overrides: &[(&str, &str)],
+                _timeout: Duration,
+            ) -> Result<CmdOutput, HostError> {
+                Ok(CmdOutput {
+                    exit_code: 0,
+                    stdout: self.stdout.clone(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let live = HostSurfaceLocation {
+            host_kind: TerminalHostKind::Tmux,
+            host_instance: "/tmp/tmux.sock:900".to_string(),
+            surface_id: "%1".to_string(),
+            socket_path: Some("/tmp/tmux.sock".to_string()),
+            workspace_id: Some("$1".to_string()),
+            tab_id: Some("@1".to_string()),
+            pane_id: Some("%1".to_string()),
+            tty: None,
+            cwd: None,
+            os_window: OsWindowMeta {
+                app_pid: Some(900),
+                ..OsWindowMeta::default()
+            },
+            resume_cmd: None,
+        };
+
+        let host_3col = TmuxHost::with_runner(Arc::new(MultiClientRunner {
+            stdout: "/dev/ttys001\t1000\t4401\n/dev/ttys002\t2500\t4402\n".to_string(),
+        }));
+        assert_eq!(host_3col.resolved_client_pid(&live), Some(4402));
+
+        // Legacy 2-column output degrades cleanly to None without error.
+        let host_2col = TmuxHost::with_runner(Arc::new(MultiClientRunner {
+            stdout: "/dev/ttys001\t1000\n".to_string(),
+        }));
+        assert_eq!(host_2col.resolved_client_pid(&live), None);
+
+        // Astra M2: `focus_validated` captures client_pid from the SAME `list-clients` query
+        // used to pick `-c <client_name>` for `switch-client`!
+        let focus_out = host_3col.focus_validated(&live).expect("focus_validated");
+        match focus_out {
+            FocusOutcome::SelectedWindowNotRaised { client_pid, .. } => {
+                assert_eq!(
+                    client_pid,
+                    Some(4402),
+                    "focus_validated must return the exact selected client_pid atomically"
+                );
+            }
+            other => panic!("expected SelectedWindowNotRaised, got {other:?}"),
+        }
     }
 }

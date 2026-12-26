@@ -24,8 +24,12 @@ use crate::client::SnapshotSyncMode;
 use crate::config::{
     CompanionConfig, DEFAULT_UI_SCALE, normalize_canvas_fps, sanitize_font_family,
 };
+use crate::docking::{
+    AttachableWindow, DEFAULT_GLOBAL_HOTKEY, DockMode, DockStatus, HotkeySpec, ManagedDockRecord,
+    SavedLayout,
+};
 use crate::theme::ThemeId;
-use crate::tray::{TrayAttentionEntry, TrayViewModel};
+use crate::tray::{TrayAttentionEntry, TrayLayoutEntry, TrayViewModel};
 
 /// Maximum live events retained in the Companion stream ring buffer.
 pub const MAX_STREAM_EVENTS: usize = 512;
@@ -369,7 +373,18 @@ pub struct CompanionState {
     pub header_overflow_open: bool,
     pub palette_open: bool,
     pub settings_open: bool,
+    pub dock_modal_open: bool,
     pub collapsed_groups: HashSet<String>,
+
+    // Magnetic host docking, Vorssaint-plus layouts, global hotkey & crash recovery (`M4.5b`)
+    pub dock_status: DockStatus,
+    pub preferred_dock_side: DockMode,
+    pub attachable_windows: Vec<AttachableWindow>,
+    pub saved_layouts: Vec<SavedLayout>,
+    pub global_hotkey: Option<String>,
+    pub global_hotkey_label: Option<String>,
+    pub hotkey_errors: Vec<String>,
+    pub pending_recovery: Option<(String, ManagedDockRecord)>,
 
     // Anti-misclick Attention engine (`M1`: freeze on hover OR keyboard focus, 400ms modal disarm & obsolescence)
     pub attention_rows: Vec<AttentionRow>,
@@ -450,7 +465,18 @@ impl CompanionState {
             header_overflow_open: false,
             palette_open: false,
             settings_open: false,
+            dock_modal_open: false,
             collapsed_groups: HashSet::new(),
+            dock_status: DockStatus::default(),
+            preferred_dock_side: DockMode::DockedLeft,
+            attachable_windows: Vec::new(),
+            saved_layouts: Vec::new(),
+            global_hotkey: Some(DEFAULT_GLOBAL_HOTKEY.to_string()),
+            global_hotkey_label: HotkeySpec::parse(DEFAULT_GLOBAL_HOTKEY)
+                .ok()
+                .map(|s| s.mac_display_label()),
+            hotkey_errors: Vec::new(),
+            pending_recovery: None,
             attention_rows: Vec::new(),
             attention_first_seen: HashMap::new(),
             attention_hovered: false,
@@ -520,6 +546,19 @@ impl CompanionState {
         self.reduce_motion_override = cfg.reduce_motion_override;
         self.canvas_collapsed = cfg.canvas_collapsed;
         self.attention_collapsed = cfg.attention_collapsed;
+        self.preferred_dock_side = if cfg.preferred_dock_side.is_docked() {
+            cfg.preferred_dock_side
+        } else {
+            DockMode::DockedLeft
+        };
+        self.saved_layouts.clone_from(&cfg.saved_layouts);
+        self.global_hotkey.clone_from(&cfg.global_hotkey);
+        self.global_hotkey_label = cfg
+            .global_hotkey
+            .as_deref()
+            .filter(|s| !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("off"))
+            .and_then(|s| HotkeySpec::parse(s).ok())
+            .map(|sp| sp.mac_display_label());
         let eff = self.reduce_motion_override.unwrap_or(self.os_reduce_motion);
         self.set_reduce_motion(eff, now_ms);
     }
@@ -1606,6 +1645,26 @@ impl CompanionState {
             theme: self.theme,
             sidebar_visible,
             sliver_visible,
+            global_hotkey_label: self.global_hotkey_label.clone(),
+            dock_mode: self.dock_status.mode,
+            dock_host_label: self.dock_status.attached_host_label.clone(),
+            accessibility_trusted: self.dock_status.trust.is_trusted(),
+            saved_layouts: self
+                .saved_layouts
+                .iter()
+                .map(|l| {
+                    let hk = l
+                        .hotkey
+                        .as_deref()
+                        .and_then(|h| HotkeySpec::parse(h).ok())
+                        .map(|sp| format!(" ({})", sp.mac_display_label()))
+                        .unwrap_or_default();
+                    TrayLayoutEntry {
+                        id: l.id.clone(),
+                        label: format!("{}{hk}", l.name),
+                    }
+                })
+                .collect(),
         }
     }
 }

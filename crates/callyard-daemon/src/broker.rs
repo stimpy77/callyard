@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use callyard_harnesses::STANDING_GUIDANCE;
 use callyard_hosts::{
-    CommandRunner, FocusOutcome, OsCommandRunner, SurfaceValidity, host_for_kind_with_runner,
+    CommandRunner, FocusOutcome, HostSurfaceLocation, OsCommandRunner, SurfaceValidity,
+    TerminalHost, host_for_kind_with_runner,
 };
 use callyard_notify::{
     AlertSoundPolicy, AlertUrgency, ConfirmationNotice, NoopNotifier, NotifierBackend,
@@ -20,7 +21,7 @@ use callyard_notify::{
 };
 use callyard_protocol::{
     BrbInitiatorKind, CompanionTrustView, ConfirmationDecisionKind, ErrorCode, EventCmdPolicy,
-    GuardrailMode, PROTOCOL_VERSION, RecipientPreviewView, RecipientTarget,
+    FocusedWindowHint, GuardrailMode, PROTOCOL_VERSION, RecipientPreviewView, RecipientTarget,
     ResolvedRecipientSummary, RpcError, RpcMethod, RpcRequest, RpcResponse, RpcResult,
     WatchSnapshot, canonical_request_digest, classify_isolation, parse_recipient_token,
     parse_short_id, sanitize_inline_text, sha256_hex, validate_group_name, validate_member_name,
@@ -5541,6 +5542,40 @@ impl Broker {
         })
     }
 
+    fn build_focused_window_hint(
+        live_surface: &HostSurfaceLocation,
+        root_pid: u32,
+        host: &dyn TerminalHost,
+        selected_client_pid: Option<u32>,
+    ) -> Option<FocusedWindowHint> {
+        let tmux_client_pid = selected_client_pid.or_else(|| {
+            if live_surface.host_kind == callyard_hosts::TerminalHostKind::Tmux {
+                None
+            } else {
+                host.resolved_client_pid(live_surface)
+            }
+        });
+        let hint = FocusedWindowHint {
+            bundle_id: live_surface.os_window.bundle_id.clone(),
+            app_pid: live_surface.os_window.app_pid,
+            window_id: live_surface.os_window.window_id.clone(),
+            title: live_surface.os_window.title.clone(),
+            root_pid: (root_pid > 0).then_some(root_pid),
+            tmux_client_pid,
+        };
+        if hint.bundle_id.is_none()
+            && hint.app_pid.is_none()
+            && hint.window_id.is_none()
+            && hint.title.is_none()
+            && hint.root_pid.is_none()
+            && hint.tmux_client_pid.is_none()
+        {
+            None
+        } else {
+            Some(hint)
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn handle_focus_member(
         &self,
@@ -5587,6 +5622,7 @@ impl Broker {
                         "refused focus: member `@{clean}` changed identity since snapshot; refresh roster"
                     ),
                     resume_cmd,
+                    os_window_hint: None,
                 }));
             }
 
@@ -5599,6 +5635,7 @@ impl Broker {
                         "session `@{clean}` is offline or detached; use resume command instead"
                     ),
                     resume_cmd,
+                    os_window_hint: None,
                 }));
             }
 
@@ -5613,6 +5650,7 @@ impl Broker {
                         "refused focus: member `@{clean}` changed attachment generation since snapshot; refresh roster"
                     ),
                     resume_cmd,
+                    os_window_hint: None,
                 }));
             }
 
@@ -5633,6 +5671,7 @@ impl Broker {
                         "refused focus: surface `{hs}` is now owned by different session {owner_label}; use resume command instead"
                     ),
                     resume_cmd,
+                    os_window_hint: None,
                 }));
             }
 
@@ -5647,6 +5686,7 @@ impl Broker {
                             att.root_pid
                         ),
                         resume_cmd,
+                        os_window_hint: None,
                     }));
                 }
                 if let (Some(recorded_start), Some(live_start)) = (
@@ -5663,6 +5703,7 @@ impl Broker {
                             att.root_pid
                         ),
                         resume_cmd,
+                        os_window_hint: None,
                     }));
                 }
             }
@@ -5723,6 +5764,7 @@ impl Broker {
                             "refused focus: member surface kept changing while acquiring surface lock"
                                 .to_string(),
                         resume_cmd: att_peek.resume_cmd,
+                        os_window_hint: None,
                     });
                 };
                 triple
@@ -5742,6 +5784,7 @@ impl Broker {
                         outcome: "stale_surface".to_string(),
                         detail: reason,
                         resume_cmd: effective_resume,
+                        os_window_hint: None,
                     });
                 }
                 Ok(SurfaceValidity::HostUnavailable { reason }) => {
@@ -5751,6 +5794,7 @@ impl Broker {
                         outcome: "host_unavailable".to_string(),
                         detail: reason,
                         resume_cmd: effective_resume,
+                        os_window_hint: None,
                     });
                 }
                 Err(err) => {
@@ -5760,6 +5804,7 @@ impl Broker {
                         outcome: "failed".to_string(),
                         detail: err.to_string(),
                         resume_cmd: effective_resume,
+                        os_window_hint: None,
                     });
                 }
             };
@@ -5800,40 +5845,66 @@ impl Broker {
                             detail: "refused focus: member attachment changed during validation"
                                 .to_string(),
                             resume_cmd: effective_resume,
+                            os_window_hint: None,
                         });
                     }
                 }
                 Err(refused) => return Ok(refused),
             }
 
-            let (outcome_label, detail, resume_cmd) = match host.focus_validated(&live_surface) {
-                Ok(FocusOutcome::Focused) => (
-                    "focused".to_string(),
-                    format!(
-                        "focused {} surface {}",
-                        live_surface.host_kind, live_surface.surface_id
+            let (outcome_label, detail, resume_cmd, allow_window_raise, selected_client_pid) =
+                match host.focus_validated(&live_surface) {
+                    Ok(FocusOutcome::Focused) => (
+                        "focused".to_string(),
+                        format!(
+                            "focused {} surface {}",
+                            live_surface.host_kind, live_surface.surface_id
+                        ),
+                        effective_resume,
+                        true,
+                        None,
                     ),
-                    effective_resume,
-                ),
-                Ok(FocusOutcome::SelectedWindowNotRaised { detail }) => (
-                    "selected_window_not_raised".to_string(),
-                    detail,
-                    effective_resume,
-                ),
-                Ok(FocusOutcome::UnsupportedWithHint {
-                    location_summary,
-                    resume_cmd,
-                }) => (
-                    "unsupported_with_hint".to_string(),
-                    location_summary,
-                    resume_cmd.or(effective_resume),
-                ),
-                Ok(FocusOutcome::StaleSurface { reason, resume_cmd }) => (
-                    "stale_surface".to_string(),
-                    reason,
-                    resume_cmd.or(effective_resume),
-                ),
-                Err(err) => ("failed".to_string(), err.to_string(), effective_resume),
+                    Ok(FocusOutcome::SelectedWindowNotRaised { detail, client_pid }) => (
+                        "selected_window_not_raised".to_string(),
+                        detail,
+                        effective_resume,
+                        true,
+                        client_pid,
+                    ),
+                    Ok(FocusOutcome::UnsupportedWithHint {
+                        location_summary,
+                        resume_cmd,
+                    }) => (
+                        "unsupported_with_hint".to_string(),
+                        location_summary,
+                        resume_cmd.or(effective_resume),
+                        true,
+                        None,
+                    ),
+                    Ok(FocusOutcome::StaleSurface { reason, resume_cmd }) => (
+                        "stale_surface".to_string(),
+                        reason,
+                        resume_cmd.or(effective_resume),
+                        false,
+                        None,
+                    ),
+                    Err(err) => (
+                        "failed".to_string(),
+                        err.to_string(),
+                        effective_resume,
+                        false,
+                        None,
+                    ),
+                };
+            let os_window_hint = if allow_window_raise {
+                Self::build_focused_window_hint(
+                    &live_surface,
+                    att.root_pid,
+                    host.as_ref(),
+                    selected_client_pid,
+                )
+            } else {
+                None
             };
             return Ok(RpcResult::MemberFocused {
                 member_name,
@@ -5841,6 +5912,7 @@ impl Broker {
                 outcome: outcome_label,
                 detail,
                 resume_cmd,
+                os_window_hint,
             });
         }
         unreachable!("MAX_FOCUS_LOCK_ATTEMPTS >= 1 always returns")
@@ -6032,6 +6104,7 @@ impl Broker {
                 outcome: "no_target_session".to_string(),
                 detail: "alert was sent by operator without a target session surface".to_string(),
                 resume_cmd: fallback_resume,
+                os_window_hint: None,
             });
         };
 
@@ -6058,6 +6131,7 @@ impl Broker {
                             "refused focus: surface `{hs}` on {hk} is now owned by different session {owner_label}; use resume command instead"
                         ),
                         resume_cmd: fallback_resume.clone(),
+                        os_window_hint: None,
                     }));
                 }
 
@@ -6078,6 +6152,7 @@ impl Broker {
                         outcome: "session_offline".to_string(),
                         detail,
                         resume_cmd: fallback_resume.clone(),
+                        os_window_hint: None,
                     }));
                 };
 
@@ -6097,6 +6172,7 @@ impl Broker {
                             outcome: "session_offline".to_string(),
                             detail,
                             resume_cmd: effective_resume,
+                            os_window_hint: None,
                         }));
                     }
                     if let (Some(recorded_start), Some(live_start)) = (
@@ -6115,6 +6191,7 @@ impl Broker {
                             outcome: "session_offline".to_string(),
                             detail,
                             resume_cmd: effective_resume,
+                            os_window_hint: None,
                         }));
                     }
                 }
@@ -6138,6 +6215,7 @@ impl Broker {
                         detail: "alert references a superseded attachment or moved surface"
                             .to_string(),
                         resume_cmd: effective_resume,
+                        os_window_hint: None,
                     }));
                 }
 
@@ -6187,6 +6265,7 @@ impl Broker {
                     outcome: "stale_surface".to_string(),
                     detail: "refused focus: alert surface changed while acquiring lock".to_string(),
                     resume_cmd: fallback_resume,
+                    os_window_hint: None,
                 });
             };
             pair
@@ -6206,6 +6285,7 @@ impl Broker {
                     outcome: "stale_surface".to_string(),
                     detail: reason,
                     resume_cmd: effective_resume,
+                    os_window_hint: None,
                 });
             }
             Ok(SurfaceValidity::HostUnavailable { reason }) => {
@@ -6216,6 +6296,7 @@ impl Broker {
                     outcome: "host_unavailable".to_string(),
                     detail: reason,
                     resume_cmd: effective_resume,
+                    os_window_hint: None,
                 });
             }
             Err(err) => {
@@ -6226,6 +6307,7 @@ impl Broker {
                     outcome: "failed".to_string(),
                     detail: err.to_string(),
                     resume_cmd: effective_resume,
+                    os_window_hint: None,
                 });
             }
         };
@@ -6263,40 +6345,66 @@ impl Broker {
                         detail: "refused focus: alert surface changed during validation"
                             .to_string(),
                         resume_cmd: effective_resume,
+                        os_window_hint: None,
                     });
                 }
             }
             Err(refused) => return Ok(refused),
         }
 
-        let (outcome, detail, resume_cmd) = match host.focus_validated(&live_surface) {
-            Ok(FocusOutcome::Focused) => (
-                "focused".to_string(),
-                format!(
-                    "focused {} surface {}",
-                    live_surface.host_kind, live_surface.surface_id
+        let (outcome, detail, resume_cmd, allow_window_raise, selected_client_pid) =
+            match host.focus_validated(&live_surface) {
+                Ok(FocusOutcome::Focused) => (
+                    "focused".to_string(),
+                    format!(
+                        "focused {} surface {}",
+                        live_surface.host_kind, live_surface.surface_id
+                    ),
+                    effective_resume,
+                    true,
+                    None,
                 ),
-                effective_resume,
-            ),
-            Ok(FocusOutcome::SelectedWindowNotRaised { detail }) => (
-                "selected_window_not_raised".to_string(),
-                detail,
-                effective_resume,
-            ),
-            Ok(FocusOutcome::UnsupportedWithHint {
-                location_summary,
-                resume_cmd,
-            }) => (
-                "unsupported_with_hint".to_string(),
-                location_summary,
-                resume_cmd.or(effective_resume),
-            ),
-            Ok(FocusOutcome::StaleSurface { reason, resume_cmd }) => (
-                "stale_surface".to_string(),
-                reason,
-                resume_cmd.or(effective_resume),
-            ),
-            Err(err) => ("failed".to_string(), err.to_string(), effective_resume),
+                Ok(FocusOutcome::SelectedWindowNotRaised { detail, client_pid }) => (
+                    "selected_window_not_raised".to_string(),
+                    detail,
+                    effective_resume,
+                    true,
+                    client_pid,
+                ),
+                Ok(FocusOutcome::UnsupportedWithHint {
+                    location_summary,
+                    resume_cmd,
+                }) => (
+                    "unsupported_with_hint".to_string(),
+                    location_summary,
+                    resume_cmd.or(effective_resume),
+                    true,
+                    None,
+                ),
+                Ok(FocusOutcome::StaleSurface { reason, resume_cmd }) => (
+                    "stale_surface".to_string(),
+                    reason,
+                    resume_cmd.or(effective_resume),
+                    false,
+                    None,
+                ),
+                Err(err) => (
+                    "failed".to_string(),
+                    err.to_string(),
+                    effective_resume,
+                    false,
+                    None,
+                ),
+            };
+        let os_window_hint = if allow_window_raise {
+            Self::build_focused_window_hint(
+                &live_surface,
+                att.root_pid,
+                host.as_ref(),
+                selected_client_pid,
+            )
+        } else {
+            None
         };
 
         Ok(RpcResult::AlertFocused {
@@ -6306,6 +6414,7 @@ impl Broker {
             outcome,
             detail,
             resume_cmd,
+            os_window_hint,
         })
     }
 
@@ -7187,6 +7296,7 @@ impl Broker {
             "REX_SERVER",
             "TMUX",
             "TMUX_PANE",
+            "TERM_PROGRAM",
         ];
         let Some(hints_obj) = endpoint_meta
             .get("host_env_hints")

@@ -14,7 +14,93 @@ use std::path::PathBuf;
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
+use crate::docking::{
+    DEFAULT_GLOBAL_HOTKEY, DockMode, HotkeySpec, MAX_SAVED_LAYOUTS, MAX_SLOTS_PER_LAYOUT,
+    ManagedDockRecord, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SavedLayout, sanitize_layout_text,
+};
 use crate::theme::ThemeId;
+
+/// Leniently deserializes an optional string field so malformed non-string JSON never wipes
+/// unrelated preferences (`Astra L2`).
+fn deserialize_lenient_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        _ => None,
+    })
+}
+
+/// Leniently deserializes `preferred_dock_side` so an unknown string in a hand-edited
+/// `companion.json` degrades cleanly to `DockedLeft` without wiping `managed_dock` (`L5`).
+fn deserialize_lenient_dock_mode<'de, D>(deserializer: D) -> Result<DockMode, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(val
+        .and_then(|v| serde_json::from_value::<DockMode>(v).ok())
+        .unwrap_or(DockMode::DockedLeft))
+}
+
+/// Leniently deserializes `managed_dock` so a malformed legacy record degrades safely to `None`.
+fn deserialize_lenient_managed_dock<'de, D>(
+    deserializer: D,
+) -> Result<Option<ManagedDockRecord>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(val.and_then(|v| serde_json::from_value::<ManagedDockRecord>(v).ok()))
+}
+
+/// Leniently deserializes `saved_layouts`, dropping individual malformed entries and bounding size.
+fn deserialize_lenient_layouts<'de, D>(deserializer: D) -> Result<Vec<SavedLayout>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(serde_json::Value::Array(items)) = val else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in items.into_iter().take(MAX_SAVED_LAYOUTS) {
+        if let Ok(mut layout) = serde_json::from_value::<SavedLayout>(item) {
+            layout.name = sanitize_layout_text(&layout.name, 48);
+            layout.id = sanitize_layout_text(&layout.id, 64);
+            if layout.name.is_empty() || layout.id.is_empty() {
+                continue;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                layout.companion_width = if layout.companion_width.is_finite() {
+                    layout
+                        .companion_width
+                        .clamp(SIDEBAR_MIN_WIDTH as f32, SIDEBAR_MAX_WIDTH as f32)
+                } else {
+                    380.0
+                };
+            }
+            layout.hotkey = layout
+                .hotkey
+                .as_deref()
+                .and_then(|h| HotkeySpec::parse(h).ok())
+                .map(|s| s.canonical_string());
+            layout.slots.truncate(MAX_SLOTS_PER_LAYOUT);
+            out.push(layout);
+        }
+    }
+    Ok(out)
+}
 
 /// Deserializes `ui_font_family` leniently so a malformed non-string value (e.g. number, array,
 /// or object in a hand-edited `companion.json`) degrades to `None` without wiping unrelated
@@ -111,6 +197,51 @@ pub struct CompanionConfig {
     pub canvas_collapsed: bool,
     #[serde(default)]
     pub attention_collapsed: bool,
+    /// Preferred docking edge when attaching to a host window (`M4.5b-02`).
+    #[serde(
+        default = "default_preferred_dock_side",
+        deserialize_with = "deserialize_lenient_dock_mode"
+    )]
+    pub preferred_dock_side: DockMode,
+    /// Global toggle hotkey (`"ctrl+opt+space"` default, `"none"` to disable, `M4.5b-02`).
+    #[serde(
+        default = "default_global_hotkey",
+        deserialize_with = "deserialize_lenient_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub global_hotkey: Option<String>,
+    /// Binary stamp recorded the last time macOS Accessibility was granted (detects stale TCC
+    /// grants after ad-hoc rebuilds, `M4.5b-01`).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_trusted_binary_stamp: Option<String>,
+    /// Ownership-aware crash-safe frame recovery record persisted atomically BEFORE shrinking a
+    /// docked host window (`M4.5b-02`).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_managed_dock",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub managed_dock: Option<ManagedDockRecord>,
+    /// Vorssaint-plus named multi-window layouts with optional hotkeys & group bindings (`M4.5b-04`).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_layouts",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub saved_layouts: Vec<SavedLayout>,
+}
+
+const fn default_preferred_dock_side() -> DockMode {
+    DockMode::DockedLeft
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn default_global_hotkey() -> Option<String> {
+    Some(DEFAULT_GLOBAL_HOTKEY.to_string())
 }
 
 pub const DEFAULT_UI_SCALE: f32 = 0.78;
@@ -158,6 +289,11 @@ impl Default for CompanionConfig {
             window_height: default_window_height(),
             canvas_collapsed: false,
             attention_collapsed: false,
+            preferred_dock_side: default_preferred_dock_side(),
+            global_hotkey: default_global_hotkey(),
+            last_trusted_binary_stamp: None,
+            managed_dock: None,
+            saved_layouts: Vec::new(),
         }
     }
 }
@@ -189,7 +325,11 @@ impl CompanionConfig {
         let Some(path) = Self::config_path() else {
             return Self::default();
         };
-        let Ok(raw) = fs::read_to_string(&path) else {
+        Self::load_from_path(&path)
+    }
+
+    pub fn load_from_path(path: &std::path::Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
         let mut cfg = serde_json::from_str::<Self>(&raw).unwrap_or_default();
@@ -202,6 +342,16 @@ impl CompanionConfig {
         cfg.canvas_fps = normalize_canvas_fps(cfg.canvas_fps);
         cfg.window_width = cfg.window_width.clamp(300.0, 1600.0);
         cfg.window_height = cfg.window_height.clamp(420.0, 1400.0);
+        cfg.global_hotkey = match cfg.global_hotkey.as_deref() {
+            Some(raw) if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("off") => {
+                Some("none".to_string())
+            }
+            Some(raw) => HotkeySpec::parse(raw)
+                .ok()
+                .map(|s| s.canonical_string())
+                .or_else(default_global_hotkey),
+            None => default_global_hotkey(),
+        };
         cfg
     }
 
@@ -300,6 +450,11 @@ mod tests {
             window_height: 840.0,
             canvas_collapsed: true,
             attention_collapsed: false,
+            preferred_dock_side: DockMode::DockedRight,
+            global_hotkey: Some("ctrl+opt+space".to_string()),
+            last_trusted_binary_stamp: Some("stamp-abc123".to_string()),
+            managed_dock: None,
+            saved_layouts: Vec::new(),
         };
         let json = serde_json::to_string(&cfg).expect("ser");
         let parsed: CompanionConfig = serde_json::from_str(&json).expect("de");
@@ -360,5 +515,97 @@ mod tests {
         assert_eq!(normalize_canvas_fps(144), 120);
         assert_eq!(normalize_canvas_fps(60), 60);
         assert_eq!(normalize_canvas_fps(24), 30);
+    }
+
+    #[test]
+    fn m45b_docking_config_persists_managed_dock_layouts_and_hotkey_leniently() {
+        use crate::docking::{LayoutWindowSlot, ScreenRect};
+
+        let cfg = CompanionConfig {
+            preferred_dock_side: DockMode::DockedRight,
+            global_hotkey: Some("ctrl+opt+c".to_string()),
+            last_trusted_binary_stamp: Some("sha256-deadbeef".to_string()),
+            managed_dock: Some(ManagedDockRecord {
+                app_id: "com.cmuxterm.app".to_string(),
+                pid: 9999,
+                pid_start_time: 1_700_000_000,
+                window_id: 42,
+                display_id: 1,
+                side: DockMode::DockedRight,
+                original_frame: ScreenRect::new(0.0, 38.0, 1512.0, 884.0),
+                last_applied_frame: ScreenRect::new(0.0, 38.0, 1132.0, 884.0),
+                last_observed_frame: ScreenRect::new(0.0, 38.0, 1128.0, 880.0),
+                docking_gen: 3,
+                collapsed: false,
+                user_repositioned: false,
+            }),
+            saved_layouts: vec![SavedLayout {
+                id: "work-1".to_string(),
+                name: "Work Pair".to_string(),
+                slots: vec![LayoutWindowSlot {
+                    app_id: "com.cmuxterm.app".to_string(),
+                    app_name: "cmux".to_string(),
+                    title_hint: Some("callyard".to_string()),
+                    strict_title_match: false,
+                    display_id: 1,
+                    norm_x: 0.0,
+                    norm_y: 0.0,
+                    norm_w: 0.5,
+                    norm_h: 1.0,
+                }],
+                companion_side: DockMode::DockedRight,
+                companion_width: 400.0,
+                dock_target_app_id: Some("com.cmuxterm.app".to_string()),
+                dock_target_slot_index: Some(0),
+                hotkey: Some("ctrl+opt+1".to_string()),
+                bound_group_id: Some("grp-be".to_string()),
+            }],
+            ..CompanionConfig::default()
+        };
+
+        let tmp_dir = env::temp_dir().join(format!(
+            "callyard-m45b-cfg-test-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let tmp_cfg = tmp_dir.join("companion.json");
+        cfg.save_to_path(&tmp_cfg).expect("save m45b config");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&tmp_cfg).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "companion.json with managed_dock must be 0600");
+        }
+        let raw = fs::read_to_string(&tmp_cfg).expect("read");
+        let parsed: CompanionConfig = serde_json::from_str(&raw).expect("round-trip");
+        assert_eq!(parsed.managed_dock, cfg.managed_dock);
+        assert_eq!(parsed.saved_layouts, cfg.saved_layouts);
+        assert_eq!(parsed.global_hotkey.as_deref(), Some("ctrl+opt+c"));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // Lenient deserialization drops bad layouts/managed_dock/preferred_dock_side without wiping
+        // unrelated theme, scale, or valid recovery records (`L5`)!
+        let corrupted: CompanionConfig = serde_json::from_str(
+            r#"{
+                "theme": "amber_constellation",
+                "ui_scale": 0.85,
+                "preferred_dock_side": "docked_top_invalid",
+                "managed_dock": "not-an-object",
+                "saved_layouts": [
+                    {"id": "", "name": "invalid-empty-id"},
+                    {"id": "ok-1", "name": "Good", "slots": [], "hotkey": "cmd+shift+y"}
+                ]
+            }"#,
+        )
+        .expect("lenient de");
+        assert_eq!(corrupted.theme, ThemeId::AmberConstellation);
+        assert_eq!(corrupted.preferred_dock_side, DockMode::DockedLeft);
+        assert!((corrupted.ui_scale - 0.85).abs() < f32::EPSILON);
+        assert!(corrupted.managed_dock.is_none());
+        assert_eq!(corrupted.saved_layouts.len(), 1);
+        assert_eq!(
+            corrupted.saved_layouts[0].hotkey, None,
+            "Stickies conflict cmd+shift+y must be stripped on load"
+        );
     }
 }

@@ -9,6 +9,8 @@ mod canvas;
 mod client;
 mod config;
 mod docking;
+mod docking_macos;
+mod hotkey_macos;
 mod panel_macos;
 mod state;
 mod theme;
@@ -25,33 +27,48 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use client::SnapshotSyncMode;
 use client::{CompanionClient, DaemonUpdate, StreamHandle, now_ms, spawn_daemon_stream};
 use config::CompanionConfig;
-use docking::{FloatingNoopBackend, WindowDockingBackend};
+use docking::{
+    DisplayInfo, DockEvent, DockMode, HotkeySpec, LayoutWindowSlot, MAX_SAVED_LAYOUTS,
+    OsRaiseOutcome, RestoreOutcome, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SavedLayout, ScreenRect,
+    WindowDockingBackend, compute_sliver_frame, sanitize_layout_text,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, App, Bounds, Entity, Focusable, Global, Size, Window, WindowBounds,
     WindowKind, WindowOptions, div, px, rgb,
 };
-use state::CompanionState;
-use theme::{ThemeId, enumerate_user_font_families, resolve_active_ui_font};
+use hotkey_macos::{GlobalHotkeyManager, HotkeyAction};
+use state::{ActionNotice, CompanionState, ConnectionState, NoticeLevel};
+use theme::{ThemeId, ThemePalette, enumerate_user_font_families, resolve_active_ui_font};
 use tray::{NativeSystemTray, SystemTrayBackend, TrayAction, TrayViewModel};
-use ui::{CompanionView, register_keybindings};
+use ui::{CompanionView, DockUiCommand, register_keybindings};
 
-/// App-owned system tray, docking backend, stream handle, and window handles retained at `App`
-/// global scope so closing the sidebar window NEVER removes the macOS menu bar icon (`N3`).
+/// App-owned system tray, docking backend, global hotkey manager, stream handle, and window
+/// handles retained at `App` global scope so closing the sidebar window NEVER removes the macOS
+/// menu bar icon (`N3`, `M4.5b`).
+#[allow(clippy::struct_excessive_bools)]
 struct CompanionAppState {
     tray: Option<NativeSystemTray>,
     vm: TrayViewModel,
-    _docking: Box<dyn WindowDockingBackend>,
+    docking: Box<dyn WindowDockingBackend>,
+    hotkeys: GlobalHotkeyManager,
+    displays: Vec<DisplayInfo>,
     stream_handle: Arc<StreamHandle>,
     client: CompanionClient,
     sidebar_window: Option<AnyWindowHandle>,
     sidebar_view: Option<Entity<CompanionView>>,
     sidebar_opening: bool,
     sliver_window: Option<AnyWindowHandle>,
+    sliver_view: Option<Entity<SliverView>>,
+    sliver_opening: bool,
     pending_confirmation_detail_id: Option<String>,
     pending_open_preferences: bool,
+    pending_open_dock_modal: bool,
+    pending_sidebar_rect: Option<ScreenRect>,
     cached_fonts: Option<Vec<String>>,
     last_state: CompanionState,
+    #[cfg(test)]
+    config_override_path: Option<std::path::PathBuf>,
 }
 
 impl Global for CompanionAppState {}
@@ -82,33 +99,1135 @@ fn install_sigusr1_toggle_handler() {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct SliverView {
     attention_count: usize,
+    has_urgent: bool,
+    connected: bool,
     theme: ThemeId,
+    traffic_ticks: [u8; 8],
+    dock_mode: DockMode,
+    host_label: Option<String>,
+}
+
+impl SliverView {
+    fn from_state(state: &CompanionState) -> Self {
+        let connected = matches!(state.connection, ConnectionState::Connected);
+        let attention_count = state.attention_total_count();
+        let has_urgent = connected
+            && state
+                .attention_rows
+                .iter()
+                .any(|r| !r.obsolete && r.is_urgent);
+        let mut traffic_ticks = [0u8; 8];
+        if connected && !state.traffic_pulses.is_empty() {
+            let now = now_ms();
+            for (idx, pulse) in state.traffic_pulses.iter().rev().take(8).enumerate() {
+                let age = now.saturating_sub(pulse.started_at_ms);
+                let dur = pulse.duration_ms.max(350);
+                let active_ms = if state.reduce_motion { dur } else { dur + 600 };
+                if age <= active_ms {
+                    let level = if age <= dur / 2 {
+                        4
+                    } else if age <= dur {
+                        3
+                    } else {
+                        2
+                    };
+                    traffic_ticks[idx] = level;
+                }
+            }
+        }
+        Self {
+            attention_count,
+            has_urgent,
+            connected,
+            theme: state.theme,
+            traffic_ticks,
+            dock_mode: state.dock_status.mode,
+            host_label: state.dock_status.attached_host_label.clone(),
+        }
+    }
 }
 
 impl Render for SliverView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.theme.palette();
-        let beacon = if self.attention_count > 0 {
+        let beacon = if !self.connected {
+            p.muted
+        } else if self.has_urgent {
+            p.urgent
+        } else if self.attention_count > 0 {
             p.attention
         } else {
             p.accent
         };
+        let expand_chevron = match self.dock_mode {
+            DockMode::DockedRight => "‹",
+            DockMode::DockedLeft | DockMode::Floating => "›",
+        };
+        let mut ticks = div()
+            .flex_1()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(4.0));
+        for level in self.traffic_ticks {
+            let bar_w = match level {
+                4 => 8.0,
+                3 => 6.0,
+                2 => 4.0,
+                _ => 2.0,
+            };
+            let bar_col = if level > 0 {
+                ThemePalette::hsla(p.accent, 1.0)
+            } else {
+                ThemePalette::hsla(p.border, 0.55)
+            };
+            ticks = ticks.child(div().w(px(bar_w)).h(px(3.0)).rounded_sm().bg(bar_col));
+        }
+
+        let _ = &self.host_label;
         div()
             .id("callyard-sliver-rail")
             .size_full()
             .bg(rgb(p.surface))
             .border_1()
             .border_color(rgb(beacon))
+            .hover(|s| s.bg(rgb(p.surface_elevated)))
             .flex()
             .flex_col()
             .items_center()
-            .pt_2()
+            .justify_between()
+            .py_2()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                open_or_show_sidebar_window(cx, true);
+                // Astra H2: Defer expansion until after mouse dispatch returns the sliver window
+                // handle to GPUI's window map so `close_sliver_window` cleanly removes it without
+                // orphaning the native panel!
+                cx.defer(|cx| {
+                    expand_from_sliver_or_open_sidebar(cx);
+                });
             })
-            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(beacon)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(3.0))
+                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(rgb(beacon)))
+                    .when(self.attention_count > 0, |el| {
+                        let count_lbl = if self.attention_count > 9 {
+                            "9+".to_string()
+                        } else {
+                            self.attention_count.to_string()
+                        };
+                        el.child(
+                            div()
+                                .text_size(px(9.0))
+                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                .text_color(rgb(beacon))
+                                .child(count_lbl),
+                        )
+                    }),
+            )
+            .child(ticks)
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(p.muted))
+                    .child(expand_chevron),
+            )
+    }
+}
+
+fn sync_sliver_view(cx: &mut App) {
+    if !cx.has_global::<CompanionAppState>() {
+        return;
+    }
+    let (sliver_opt, state_snap) = {
+        let st = cx.global::<CompanionAppState>();
+        (st.sliver_view.clone(), st.last_state.clone())
+    };
+    if let Some(sv) = sliver_opt {
+        sv.update(cx, |this, cx| {
+            *this = SliverView::from_state(&state_snap);
+            cx.notify();
+        });
+    }
+}
+
+fn sync_dock_state_to_ui(cx: &mut App) {
+    if !cx.has_global::<CompanionAppState>() {
+        return;
+    }
+    let (status, view_opt) = {
+        let st = cx.global_mut::<CompanionAppState>();
+        let status = st.docking.status();
+        st.last_state.dock_status = status.clone();
+        let vm = st
+            .last_state
+            .to_tray_view_model(st.sidebar_window.is_some(), st.sliver_window.is_some());
+        st.vm = vm.clone();
+        if let Some(t) = st.tray.as_mut() {
+            t.update(&vm);
+        }
+        (status, st.sidebar_view.clone())
+    };
+    if let Some(view) = view_opt {
+        let (windows, layouts, hk_label, hk_errs, pending_rec) = {
+            let st = cx.global::<CompanionAppState>();
+            (
+                st.last_state.attachable_windows.clone(),
+                st.last_state.saved_layouts.clone(),
+                st.last_state.global_hotkey_label.clone(),
+                st.last_state.hotkey_errors.clone(),
+                st.last_state.pending_recovery.clone(),
+            )
+        };
+        view.update(cx, |this, cx| {
+            this.state.dock_status = status;
+            this.state.attachable_windows = windows;
+            this.state.saved_layouts = layouts;
+            this.state.global_hotkey_label = hk_label;
+            this.state.hotkey_errors = hk_errs;
+            this.state.pending_recovery = pending_rec;
+            cx.notify();
+        });
+    }
+    sync_sliver_view(cx);
+}
+
+fn set_notice_and_sync(
+    level: NoticeLevel,
+    message: String,
+    copyable_cmd: Option<String>,
+    cx: &mut App,
+) {
+    if !cx.has_global::<CompanionAppState>() {
+        return;
+    }
+    let notice = ActionNotice {
+        level,
+        message,
+        copyable_cmd,
+    };
+    let view_opt = {
+        let st = cx.global_mut::<CompanionAppState>();
+        st.last_state.notice = Some(notice.clone());
+        st.sidebar_view.clone()
+    };
+    if let Some(view) = view_opt {
+        view.update(cx, |this, cx| {
+            this.state.notice = Some(notice);
+            cx.notify();
+        });
+    }
+}
+
+/// Applies a native `NSWindow` frame move/resize on the sidebar AND notifies GPUI via deferred
+/// `window.bounds_changed(cx)` so GPUI layout, `viewport_size()`, and `#dock-split-divider`
+/// never lag behind native frames (`H1`)!
+fn apply_sidebar_frame_and_sync_bounds(rect: ScreenRect, primary_h: f64, cx: &mut App) -> bool {
+    let moved = panel_macos::set_sidebar_window_frame_top_left(rect, primary_h);
+    if moved
+        && cx.has_global::<CompanionAppState>()
+        && let Some(handle) = cx.global::<CompanionAppState>().sidebar_window
+    {
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                window.bounds_changed(cx);
+            });
+        });
+    }
+    moved
+}
+
+/// Applies a native `GPUIPanel` frame move/resize on the sliver AND notifies GPUI via deferred
+/// `window.bounds_changed(cx)` (`H1`).
+fn apply_sliver_frame_and_sync_bounds(rect: ScreenRect, primary_h: f64, cx: &mut App) -> bool {
+    let moved = panel_macos::set_sliver_window_frame_top_left(rect, primary_h);
+    if moved
+        && cx.has_global::<CompanionAppState>()
+        && let Some(handle) = cx.global::<CompanionAppState>().sliver_window
+    {
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                window.bounds_changed(cx);
+            });
+        });
+    }
+    moved
+}
+
+fn load_companion_config_for_app(cx: &App) -> CompanionConfig {
+    #[cfg(test)]
+    if cx.has_global::<CompanionAppState>()
+        && let Some(ref path) = cx.global::<CompanionAppState>().config_override_path
+    {
+        return CompanionConfig::load_from_path(path);
+    }
+    let _ = cx;
+    CompanionConfig::load()
+}
+
+fn save_companion_config_for_app(cfg: &CompanionConfig, cx: &App) -> Result<(), String> {
+    #[cfg(test)]
+    if cx.has_global::<CompanionAppState>()
+        && let Some(ref path) = cx.global::<CompanionAppState>().config_override_path
+    {
+        return cfg.save_to_path(path);
+    }
+    let _ = cx;
+    cfg.save()
+}
+
+fn persist_managed_dock_record_for_app(
+    record: Option<docking::ManagedDockRecord>,
+    cx: &App,
+) -> Result<(), String> {
+    let mut cfg = load_companion_config_for_app(cx);
+    cfg.managed_dock = record;
+    save_companion_config_for_app(&cfg, cx)
+}
+
+/// Clears `managed_dock` on disk ONLY if it matches `(window_id, pid, pid_start_time)` of
+/// `expected`, preventing pending-recovery dismissal/restore for window A from wiping a live
+/// dock record for window B (`R3-E`).
+fn clear_managed_dock_if_matches(
+    expected: &docking::ManagedDockRecord,
+    cx: &App,
+) -> Result<(), String> {
+    let mut cfg = load_companion_config_for_app(cx);
+    if let Some(ref cur) = cfg.managed_dock
+        && cur.window_id == expected.window_id
+        && cur.pid == expected.pid
+        && (cur.pid_start_time - expected.pid_start_time).abs() <= 2
+    {
+        cfg.managed_dock = None;
+        return save_companion_config_for_app(&cfg, cx);
+    }
+    Ok(())
+}
+
+/// Clears `pending_recovery` ONLY when its record belongs to `target_window_id` so acting on
+/// window B NEVER erases a preserved recovery banner belonging to window A (`R3-M2`).
+fn clear_pending_recovery_for_window(target_window_id: Option<u32>, cx: &mut App) {
+    let Some(wid) = target_window_id else {
+        return;
+    };
+    let st = cx.global_mut::<CompanionAppState>();
+    if st
+        .last_state
+        .pending_recovery
+        .as_ref()
+        .is_some_and(|(_, rec)| rec.window_id == wid)
+    {
+        st.last_state.pending_recovery = None;
+    }
+}
+
+fn persist_managed_dock_record(record: Option<docking::ManagedDockRecord>) -> Result<(), String> {
+    let mut cfg = CompanionConfig::load();
+    cfg.managed_dock = record;
+    cfg.save()
+}
+
+fn expand_from_sliver_or_open_sidebar(cx: &mut App) {
+    if !cx.has_global::<CompanionAppState>() {
+        return;
+    }
+    let is_docked_collapsed = {
+        let st = cx.global::<CompanionAppState>();
+        st.docking.status().mode.is_docked() && st.docking.status().collapsed_to_sliver
+    };
+    if is_docked_collapsed {
+        handle_dock_ui_command(DockUiCommand::ToggleCollapseToSliver, cx);
+    } else {
+        open_or_show_sidebar_window(cx, true);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_dock_ui_command(cmd: DockUiCommand, cx: &mut App) {
+    if !cx.has_global::<CompanionAppState>() {
+        return;
+    }
+    match cmd {
+        DockUiCommand::RefreshWindowsAndTrust => {
+            let displays = panel_macos::current_displays();
+            let mut cfg = CompanionConfig::load();
+            let last_stamp = cfg.last_trusted_binary_stamp.clone();
+            let (trust, windows) = {
+                let st = cx.global_mut::<CompanionAppState>();
+                st.displays.clone_from(&displays);
+                st.docking.update_displays(displays);
+                let trust = st.docking.refresh_trust(last_stamp.as_deref());
+                let windows = st.docking.enumerate_windows();
+                st.last_state.attachable_windows.clone_from(&windows);
+                (trust, windows)
+            };
+            if trust.is_trusted()
+                && let Some(stamp) = panel_macos::current_binary_stamp()
+                && cfg.last_trusted_binary_stamp.as_deref() != Some(stamp.as_str())
+            {
+                cfg.last_trusted_binary_stamp = Some(stamp);
+                let _ = cfg.save();
+            }
+            let _ = windows;
+            sync_dock_state_to_ui(cx);
+        }
+        DockUiCommand::Attach {
+            window_id,
+            side,
+            desired_width,
+        } => {
+            let displays = panel_macos::current_displays();
+            let primary_h = panel_macos::primary_display_height(&displays);
+            let cfg = load_companion_config_for_app(cx);
+            let prev_rec = cfg.managed_dock.clone();
+            let prev_status = cx.global::<CompanionAppState>().docking.status();
+            let recovery_hint = cx
+                .global::<CompanionAppState>()
+                .last_state
+                .pending_recovery
+                .as_ref()
+                .map(|(_, r)| r.clone());
+            #[cfg(test)]
+            let cfg_override = cx
+                .global::<CompanionAppState>()
+                .config_override_path
+                .clone();
+            let desired_w = desired_width
+                .unwrap_or_else(|| f64::from(cfg.window_width))
+                .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+            let attach_res = {
+                let st = cx.global_mut::<CompanionAppState>();
+                st.displays.clone_from(&displays);
+                st.docking.update_displays(displays);
+                st.docking.attach(
+                    window_id,
+                    side,
+                    desired_w,
+                    recovery_hint.as_ref(),
+                    &mut |rec| {
+                        #[cfg(test)]
+                        if let Some(ref p) = cfg_override {
+                            let mut c = CompanionConfig::load_from_path(p);
+                            c.managed_dock = Some(rec.clone());
+                            return c.save_to_path(p);
+                        }
+                        persist_managed_dock_record(Some(rec.clone()))
+                    },
+                )
+            };
+            match attach_res {
+                Ok(plan) => {
+                    // R3-E: If we just attached to the window that had pending recovery, clear its
+                    // recovery banner (its `original_frame` was carried forward); if we attached to
+                    // a DIFFERENT window B, keep A's pending recovery banner intact!
+                    if let Some(ref rh) = recovery_hint
+                        && rh.window_id == window_id
+                    {
+                        cx.global_mut::<CompanionAppState>()
+                            .last_state
+                            .pending_recovery = None;
+                    }
+                    // Hide any standalone sliver while expanded docked sidebar is showing, and
+                    // disable native AppKit edge-resize while docked so `#dock-split-divider`
+                    // cleanly owns the host-facing edge (`H2`).
+                    close_sliver_window(cx);
+                    panel_macos::set_sidebar_window_resizable(!side.is_docked());
+                    if !apply_sidebar_frame_and_sync_bounds(plan.companion_frame, primary_h, cx) {
+                        cx.global_mut::<CompanionAppState>().pending_sidebar_rect =
+                            Some(plan.companion_frame);
+                        open_or_show_sidebar_window(cx, true);
+                    }
+                    let mut cfg2 = load_companion_config_for_app(cx);
+                    cfg2.preferred_dock_side = side;
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        cfg2.window_width =
+                            (plan.effective_sidebar_width as f32).clamp(300.0, 560.0);
+                    }
+                    let _ = save_companion_config_for_app(&cfg2, cx);
+                    let label = cx
+                        .global::<CompanionAppState>()
+                        .docking
+                        .status()
+                        .attached_host_label
+                        .unwrap_or_else(|| "host window".to_string());
+                    set_notice_and_sync(
+                        NoticeLevel::Info,
+                        format!("{} to {label}", side.label()),
+                        None,
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    // R3-B + R4-M2 + R3-M1: On clean attach failure (host untouched or verified
+                    // rolled back), restore `prev_rec` to disk UNLESS `prev_rec` was a live docked
+                    // host that `attach` already detached & restored while switching windows! On
+                    // unverified failure (including `R3-M1` when switching away from a full-screen
+                    // / hidden host), preserve disk `managed_dock` and surface its recovery banner.
+                    let st_after = cx.global::<CompanionAppState>().docking.status();
+                    if !st_after.mode.is_docked() {
+                        close_sliver_window(cx);
+                        panel_macos::set_sidebar_window_resizable(true);
+                    }
+                    if err.host_untouched_or_rolled_back {
+                        let prev_was_detached_live_dock = prev_rec.as_ref().is_some_and(|pr| {
+                            prev_status.attached_window_id == Some(pr.window_id)
+                                && prev_status.attached_window_id != Some(window_id)
+                                && st_after.attached_window_id != Some(pr.window_id)
+                        });
+                        if prev_was_detached_live_dock {
+                            let _ = persist_managed_dock_record_for_app(None, cx);
+                        } else {
+                            let _ = persist_managed_dock_record_for_app(prev_rec, cx);
+                        }
+                    } else if let Some(disk_rec) = load_companion_config_for_app(cx).managed_dock {
+                        cx.global_mut::<CompanionAppState>()
+                            .last_state
+                            .pending_recovery = Some((err.message.clone(), disk_rec));
+                    }
+                    set_notice_and_sync(NoticeLevel::Warning, err.message, None, cx);
+                }
+            }
+            sync_dock_state_to_ui(cx);
+        }
+        DockUiCommand::Detach { restore_frame } => {
+            let prev_window_id = cx
+                .global::<CompanionAppState>()
+                .docking
+                .status()
+                .attached_window_id;
+            let prev_rec = load_companion_config_for_app(cx).managed_dock;
+            let res = cx
+                .global_mut::<CompanionAppState>()
+                .docking
+                .detach_and_restore(restore_frame);
+            close_sliver_window(cx);
+            panel_macos::set_sidebar_window_resizable(true);
+            open_or_show_sidebar_window(cx, true);
+            match res {
+                Ok(RestoreOutcome::Restored) => {
+                    clear_pending_recovery_for_window(prev_window_id, cx);
+                    let _ = persist_managed_dock_record_for_app(None, cx);
+                    set_notice_and_sync(
+                        NoticeLevel::Info,
+                        "Detached to Floating mode and restored host window frame.".to_string(),
+                        None,
+                        cx,
+                    );
+                }
+                Ok(RestoreOutcome::SkippedUserMoved) => {
+                    clear_pending_recovery_for_window(prev_window_id, cx);
+                    let _ = persist_managed_dock_record_for_app(None, cx);
+                    set_notice_and_sync(
+                        NoticeLevel::Info,
+                        "Detached to Floating mode (preserved manual host placement).".to_string(),
+                        None,
+                        cx,
+                    );
+                }
+                Ok(RestoreOutcome::DeferredNotRestorableNow) => {
+                    // R2-M1: Host is full-screen, minimized, or on another Space — keep
+                    // `managed_dock` on disk and show explicit non-destructive recovery banner!
+                    let msg = "Detached while host is full-screen or hidden; original frame preserved for manual recovery once it returns.".to_string();
+                    if let Some(rec) = prev_rec {
+                        cx.global_mut::<CompanionAppState>()
+                            .last_state
+                            .pending_recovery = Some((msg.clone(), rec));
+                    }
+                    set_notice_and_sync(NoticeLevel::Warning, msg, None, cx);
+                }
+                Ok(RestoreOutcome::WindowGone) => {
+                    clear_pending_recovery_for_window(prev_window_id, cx);
+                    let _ = persist_managed_dock_record_for_app(None, cx);
+                    set_notice_and_sync(
+                        NoticeLevel::Info,
+                        "Detached to Floating mode.".to_string(),
+                        None,
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    // R2-H2: Preserve `managed_dock` on disk & surface explicit recovery banner!
+                    if let Some(rec) = prev_rec {
+                        cx.global_mut::<CompanionAppState>()
+                            .last_state
+                            .pending_recovery = Some((err.clone(), rec));
+                    }
+                    set_notice_and_sync(NoticeLevel::Warning, err, None, cx);
+                }
+            }
+            sync_dock_state_to_ui(cx);
+        }
+        DockUiCommand::ToggleCollapseToSliver => {
+            let displays = panel_macos::current_displays();
+            let primary_h = panel_macos::primary_display_height(&displays);
+            #[cfg(test)]
+            let cfg_override = cx
+                .global::<CompanionAppState>()
+                .config_override_path
+                .clone();
+            let status = {
+                let st = cx.global_mut::<CompanionAppState>();
+                st.displays.clone_from(&displays);
+                st.docking.update_displays(displays.clone());
+                st.docking.status()
+            };
+            if !status.mode.is_docked() {
+                toggle_sliver_window(cx, None);
+                sync_dock_state_to_ui(cx);
+                return;
+            }
+            if status.collapsed_to_sliver {
+                // Re-expand: hide sliver, persist fresh original_frame + collapsed=false BEFORE
+                // shrinking host (`H7`), and open Sidebar flush with synced GPUI bounds (`H1`)!
+                close_sliver_window(cx);
+                match cx.global_mut::<CompanionAppState>().docking.set_collapsed(
+                    false,
+                    &mut |rec| {
+                        #[cfg(test)]
+                        if let Some(ref p) = cfg_override {
+                            let mut c = CompanionConfig::load_from_path(p);
+                            c.managed_dock = Some(rec.clone());
+                            return c.save_to_path(p);
+                        }
+                        persist_managed_dock_record(Some(rec.clone()))
+                    },
+                ) {
+                    Ok(comp_rect) => {
+                        clear_pending_recovery_for_window(status.attached_window_id, cx);
+                        cx.global_mut::<CompanionAppState>().pending_sidebar_rect = Some(comp_rect);
+                        open_or_show_sidebar_window(cx, true);
+                        panel_macos::set_sidebar_window_resizable(false);
+                        let _ = apply_sidebar_frame_and_sync_bounds(comp_rect, primary_h, cx);
+                    }
+                    Err(err) => {
+                        // R2-H1: NEVER call `open_or_show_sidebar_window(cx, true)` here (it would
+                        // recurse back into `ToggleCollapseToSliver` when still docked & collapsed!).
+                        // Reopen/keep the sliver cleanly, surface warning notice, and return!
+                        let disp = displays
+                            .iter()
+                            .find(|d| status.display_id == Some(d.display_id))
+                            .or_else(|| displays.first())
+                            .cloned()
+                            .unwrap_or_else(DisplayInfo::fallback_primary);
+                        let sliver_rect =
+                            compute_sliver_frame(status.attached_host_frame, status.mode, &disp);
+                        open_or_position_sliver_window(cx, sliver_rect);
+                        set_notice_and_sync(NoticeLevel::Warning, err, None, cx);
+                    }
+                }
+            } else {
+                // Collapse to 14px sliver: close Sidebar ONLY after `set_collapsed(true)` succeeds
+                // (`R2-L2`) so a failed AX restore never leaves the host shrunk behind a sliver!
+                match cx
+                    .global_mut::<CompanionAppState>()
+                    .docking
+                    .set_collapsed(true, &mut |rec| {
+                        #[cfg(test)]
+                        if let Some(ref p) = cfg_override {
+                            let mut c = CompanionConfig::load_from_path(p);
+                            c.managed_dock = Some(rec.clone());
+                            return c.save_to_path(p);
+                        }
+                        persist_managed_dock_record(Some(rec.clone()))
+                    }) {
+                    Ok(sliver_rect) => {
+                        clear_pending_recovery_for_window(status.attached_window_id, cx);
+                        if cx.global::<CompanionAppState>().sidebar_window.is_some() {
+                            close_sidebar_window_without_dock_hook(cx);
+                        }
+                        open_or_position_sliver_window(cx, sliver_rect);
+                    }
+                    Err(err) => {
+                        // R3-L2: If collapse was triggered by the red close button (so sidebar
+                        // window is already closed) and collapse failed, reopen the sidebar so
+                        // Companion NEVER ends up with zero visible windows!
+                        if cx.global::<CompanionAppState>().sidebar_window.is_none() {
+                            open_or_show_sidebar_window(cx, true);
+                        }
+                        set_notice_and_sync(NoticeLevel::Warning, err, None, cx);
+                    }
+                }
+            }
+            sync_dock_state_to_ui(cx);
+        }
+        DockUiCommand::BeginSplitDrag => {
+            cx.global_mut::<CompanionAppState>()
+                .docking
+                .begin_split_drag();
+            // Astra H3 + R3-L2: Persist unobserved marker BEFORE any intermediate drag frame
+            // mutates the host window — UNLESS the user already manually moved the host!
+            let mut cfg = load_companion_config_for_app(cx);
+            if let Some(ref mut rec) = cfg.managed_dock
+                && !rec.user_repositioned
+            {
+                rec.last_observed_frame = ScreenRect::new(0.0, 0.0, 0.0, 0.0);
+                let _ = save_companion_config_for_app(&cfg, cx);
+            }
+        }
+        DockUiCommand::EndSplitDrag => {
+            cx.global_mut::<CompanionAppState>()
+                .docking
+                .end_split_drag();
+        }
+        DockUiCommand::SplitResizeDrag {
+            desired_width,
+            commit,
+        } => {
+            let displays = panel_macos::current_displays();
+            let primary_h = panel_macos::primary_display_height(&displays);
+            let res = {
+                let st = cx.global_mut::<CompanionAppState>();
+                st.displays.clone_from(&displays);
+                st.docking.update_displays(displays);
+                st.docking.request_split_resize(desired_width)
+            };
+            if let Ok(plan) = res {
+                let _ = apply_sidebar_frame_and_sync_bounds(plan.companion_frame, primary_h, cx);
+                let mut cfg = load_companion_config_for_app(cx);
+                let needs_stage_save = commit
+                    || cfg.managed_dock.as_ref().is_some_and(|rec| {
+                        !rec.user_repositioned
+                            && (rec.last_observed_frame.is_valid()
+                                || (rec.last_applied_frame.width - plan.host_frame.width).abs()
+                                    >= 20.0
+                                || (rec.last_applied_frame.x - plan.host_frame.x).abs() >= 20.0)
+                    });
+                if needs_stage_save {
+                    if commit {
+                        #[allow(clippy::cast_possible_truncation)]
+                        {
+                            cfg.window_width =
+                                (plan.effective_sidebar_width as f32).clamp(300.0, 560.0);
+                        }
+                    }
+                    let st_now = cx.global::<CompanionAppState>().docking.status();
+                    if let Some(ref mut rec) = cfg.managed_dock {
+                        rec.last_applied_frame = plan.host_frame;
+                        // Astra H3 + R3-L2: Keep `last_observed_frame` invalid until
+                        // `DockEvent::ResizeApplied` delivers post-snap AX readback, EXCEPT when
+                        // `rec.user_repositioned` is already true!
+                        if !rec.user_repositioned {
+                            rec.last_observed_frame = ScreenRect::new(0.0, 0.0, 0.0, 0.0);
+                        }
+                        rec.docking_gen = st_now.docking_gen;
+                    }
+                    let _ = save_companion_config_for_app(&cfg, cx);
+                }
+            }
+        }
+        DockUiCommand::OpenAccessibilitySettings => {
+            if let Err(err) = cx
+                .global::<CompanionAppState>()
+                .docking
+                .open_accessibility_settings()
+            {
+                set_notice_and_sync(NoticeLevel::Warning, err, None, cx);
+            }
+        }
+        DockUiCommand::RestorePendingRecovery => {
+            // H6 + R2-H2: NEVER clear `pending_recovery` or delete `managed_dock` on `Err(...)`!
+            let rec_opt = cx
+                .global::<CompanionAppState>()
+                .last_state
+                .pending_recovery
+                .as_ref()
+                .map(|(_, r)| r.clone());
+            if let Some(rec) = rec_opt {
+                let res = cx
+                    .global_mut::<CompanionAppState>()
+                    .docking
+                    .restore_managed_record(&rec, true);
+                match res {
+                    Ok(RestoreOutcome::Restored) => {
+                        cx.global_mut::<CompanionAppState>()
+                            .last_state
+                            .pending_recovery = None;
+                        let _ = clear_managed_dock_if_matches(&rec, cx);
+                        set_notice_and_sync(
+                            NoticeLevel::Info,
+                            format!("Restored previous frame for {}.", rec.app_id),
+                            None,
+                            cx,
+                        );
+                    }
+                    Ok(RestoreOutcome::WindowGone) => {
+                        cx.global_mut::<CompanionAppState>()
+                            .last_state
+                            .pending_recovery = None;
+                        let _ = clear_managed_dock_if_matches(&rec, cx);
+                        set_notice_and_sync(
+                            NoticeLevel::Warning,
+                            format!("Window for {} is no longer open.", rec.app_id),
+                            None,
+                            cx,
+                        );
+                    }
+                    Ok(
+                        RestoreOutcome::SkippedUserMoved | RestoreOutcome::DeferredNotRestorableNow,
+                    ) => {
+                        set_notice_and_sync(
+                            NoticeLevel::Warning,
+                            format!(
+                                "Skipped automatic frame move for {}; recovery record preserved.",
+                                rec.app_id
+                            ),
+                            None,
+                            cx,
+                        );
+                    }
+                    Err(err) => set_notice_and_sync(NoticeLevel::Warning, err, None, cx),
+                }
+            }
+            sync_dock_state_to_ui(cx);
+        }
+        DockUiCommand::DismissPendingRecovery => {
+            let rec_opt = cx
+                .global_mut::<CompanionAppState>()
+                .last_state
+                .pending_recovery
+                .take()
+                .map(|(_, r)| r);
+            if let Some(rec) = rec_opt {
+                let _ = clear_managed_dock_if_matches(&rec, cx);
+            }
+            sync_dock_state_to_ui(cx);
+        }
+        DockUiCommand::SaveCurrentLayout {
+            name,
+            hotkey,
+            bound_group_id,
+        } => {
+            let clean_name = sanitize_layout_text(&name, 48);
+            if clean_name.is_empty() {
+                set_notice_and_sync(
+                    NoticeLevel::Warning,
+                    "Layout name cannot be empty.".to_string(),
+                    None,
+                    cx,
+                );
+                return;
+            }
+            let validated_hk = if let Some(ref raw_hk) = hotkey {
+                match HotkeySpec::parse(raw_hk) {
+                    Ok(sp) => Some(sp.canonical_string()),
+                    Err(err) => {
+                        set_notice_and_sync(NoticeLevel::Warning, err, None, cx);
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let displays = panel_macos::current_displays();
+            let (windows, status) = {
+                let st = cx.global_mut::<CompanionAppState>();
+                st.displays.clone_from(&displays);
+                st.docking.update_displays(displays.clone());
+                let w = st.docking.enumerate_windows();
+                st.last_state.attachable_windows.clone_from(&w);
+                (w, st.docking.status())
+            };
+            let eligible_wins: Vec<&docking::AttachableWindow> = windows
+                .iter()
+                .filter(|w| !w.is_fullscreen && !w.is_minimized)
+                .take(docking::MAX_SLOTS_PER_LAYOUT)
+                .collect();
+            let slots: Vec<LayoutWindowSlot> = eligible_wins
+                .iter()
+                .map(|w| LayoutWindowSlot::from_window(w, &displays))
+                .collect();
+            let dock_target_slot_index = status
+                .attached_window_id
+                .and_then(|wid| eligible_wins.iter().position(|w| w.window_id == wid));
+            let dock_target_app_id = status.attached_window_id.and_then(|wid| {
+                windows
+                    .iter()
+                    .find(|w| w.window_id == wid)
+                    .map(|w| w.bundle_id.clone())
+            });
+            let mut cfg = CompanionConfig::load();
+            let slug = clean_name
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>();
+            let id = format!(
+                "{}-{}",
+                slug.trim_matches('-'),
+                &uuid::Uuid::new_v4().simple().to_string()[..6]
+            );
+            let layout = SavedLayout {
+                id,
+                name: clean_name.clone(),
+                slots: slots.clone(),
+                companion_side: status.mode,
+                companion_width: cfg.window_width.clamp(300.0, 560.0),
+                dock_target_app_id,
+                dock_target_slot_index,
+                hotkey: validated_hk,
+                bound_group_id,
+            };
+            cfg.saved_layouts
+                .retain(|l| !l.name.eq_ignore_ascii_case(&clean_name));
+            if cfg.saved_layouts.len() >= MAX_SAVED_LAYOUTS {
+                cfg.saved_layouts.remove(0);
+            }
+            cfg.saved_layouts.push(layout);
+            if let Err(err) = cfg.save() {
+                set_notice_and_sync(NoticeLevel::Error, err, None, cx);
+                return;
+            }
+            let summary = {
+                let st = cx.global_mut::<CompanionAppState>();
+                st.last_state.saved_layouts.clone_from(&cfg.saved_layouts);
+                let sum = st
+                    .hotkeys
+                    .sync_hotkeys(cfg.global_hotkey.as_deref(), &cfg.saved_layouts);
+                st.last_state
+                    .global_hotkey_label
+                    .clone_from(&sum.toggle_label);
+                st.last_state.hotkey_errors.clone_from(&sum.errors);
+                sum
+            };
+            let _ = summary;
+            set_notice_and_sync(
+                NoticeLevel::Info,
+                format!("Saved layout \"{clean_name}\" ({} window(s)).", slots.len()),
+                None,
+                cx,
+            );
+            sync_dock_state_to_ui(cx);
+        }
+        DockUiCommand::ApplyLayout { layout_id } => {
+            let layout_opt = cx
+                .global::<CompanionAppState>()
+                .last_state
+                .saved_layouts
+                .iter()
+                .find(|l| l.id == layout_id)
+                .cloned();
+            let Some(layout) = layout_opt else {
+                set_notice_and_sync(
+                    NoticeLevel::Warning,
+                    "Saved layout no longer exists.".to_string(),
+                    None,
+                    cx,
+                );
+                return;
+            };
+            let displays = panel_macos::current_displays();
+            let res = {
+                let st = cx.global_mut::<CompanionAppState>();
+                st.displays.clone_from(&displays);
+                st.docking.update_displays(displays);
+                st.docking.apply_layout(&layout)
+            };
+            match res {
+                Ok(plan) => {
+                    let mut attach_warning: Option<String> = None;
+                    if layout.companion_side.is_docked()
+                        && let Some(target_wid) = plan.dock_target_window_id
+                    {
+                        handle_dock_ui_command(
+                            DockUiCommand::Attach {
+                                window_id: target_wid,
+                                side: layout.companion_side,
+                                desired_width: Some(f64::from(layout.companion_width)),
+                            },
+                            cx,
+                        );
+                        let st_now = cx.global::<CompanionAppState>().docking.status();
+                        if st_now.mode != layout.companion_side
+                            || st_now.attached_window_id != Some(target_wid)
+                        {
+                            attach_warning = cx
+                                .global::<CompanionAppState>()
+                                .last_state
+                                .notice
+                                .as_ref()
+                                .map(|n| n.message.clone());
+                        }
+                    }
+                    if let Some(ref gid) = layout.bound_group_id {
+                        let view_opt = cx.global::<CompanionAppState>().sidebar_view.clone();
+                        if let Some(view) = view_opt {
+                            view.update(cx, |this, cx| {
+                                if let Some(grp) = this
+                                    .state
+                                    .snapshot
+                                    .as_ref()
+                                    .and_then(|s| s.groups.iter().find(|g| g.group_id == *gid))
+                                    .cloned()
+                                {
+                                    this.state.select_group_target(&grp);
+                                    this.refresh_recipient_preview(cx);
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }
+                    let unmatched_note = if plan.unmatched_slots.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({} not open)", plan.unmatched_slots.join(", "))
+                    };
+                    if let Some(warn) = attach_warning {
+                        // R2-L-b: Preserve attach warning instead of clobbering with Info!
+                        set_notice_and_sync(
+                            NoticeLevel::Warning,
+                            format!(
+                                "Applied \"{}\" ({}/{} windows placed){unmatched_note}, but docking failed: {warn}",
+                                layout.name,
+                                plan.placed_count,
+                                layout.slots.len()
+                            ),
+                            None,
+                            cx,
+                        );
+                    } else {
+                        set_notice_and_sync(
+                            NoticeLevel::Info,
+                            format!(
+                                "Applied \"{}\" ({}/{} windows placed){unmatched_note}.",
+                                layout.name,
+                                plan.placed_count,
+                                layout.slots.len()
+                            ),
+                            None,
+                            cx,
+                        );
+                    }
+                }
+                Err(err) => set_notice_and_sync(NoticeLevel::Warning, err, None, cx),
+            }
+            sync_dock_state_to_ui(cx);
+        }
+        DockUiCommand::DeleteLayout { layout_id } => {
+            let mut cfg = CompanionConfig::load();
+            cfg.saved_layouts.retain(|l| l.id != layout_id);
+            let _ = cfg.save();
+            {
+                let st = cx.global_mut::<CompanionAppState>();
+                st.last_state.saved_layouts.clone_from(&cfg.saved_layouts);
+                let sum = st
+                    .hotkeys
+                    .sync_hotkeys(cfg.global_hotkey.as_deref(), &cfg.saved_layouts);
+                st.last_state.global_hotkey_label = sum.toggle_label;
+                st.last_state.hotkey_errors = sum.errors;
+            }
+            sync_dock_state_to_ui(cx);
+        }
+        DockUiCommand::UpdateGlobalHotkey { raw } => {
+            let mut cfg = CompanionConfig::load();
+            if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("off") {
+                cfg.global_hotkey = Some("none".to_string());
+            } else {
+                match HotkeySpec::parse(&raw) {
+                    Ok(sp) => cfg.global_hotkey = Some(sp.canonical_string()),
+                    Err(err) => {
+                        set_notice_and_sync(NoticeLevel::Warning, err, None, cx);
+                        return;
+                    }
+                }
+            }
+            if let Err(err) = cfg.save() {
+                set_notice_and_sync(NoticeLevel::Error, err, None, cx);
+                return;
+            }
+            {
+                let st = cx.global_mut::<CompanionAppState>();
+                st.last_state.global_hotkey.clone_from(&cfg.global_hotkey);
+                let sum = st
+                    .hotkeys
+                    .sync_hotkeys(cfg.global_hotkey.as_deref(), &cfg.saved_layouts);
+                st.last_state.global_hotkey_label = sum.toggle_label;
+                st.last_state.hotkey_errors = sum.errors;
+            }
+            sync_dock_state_to_ui(cx);
+        }
+        DockUiCommand::RaiseFocusedWindow {
+            member_name,
+            outcome,
+            detail,
+            resume_cmd,
+            hint,
+        } => {
+            let raise_outcome = hint.as_ref().map_or_else(
+                || OsRaiseOutcome::NoGuiWindow {
+                    reason: "No OS window metadata returned for session".to_string(),
+                },
+                |h| {
+                    cx.global_mut::<CompanionAppState>()
+                        .docking
+                        .raise_host_window(h)
+                },
+            );
+            let (os_lbl, os_pid) = match &raise_outcome {
+                OsRaiseOutcome::RaisedAppAndWindow { pid, .. } => ("raised_app_and_window", *pid),
+                OsRaiseOutcome::ActivatedAppOnly { pid, .. } => ("activated_app_only", *pid),
+                OsRaiseOutcome::NoGuiWindow { .. } => ("no_gui_window", 0),
+            };
+            eprintln!(
+                "companion_lifecycle: event=deep_focus_raised member={member_name} rpc_outcome={outcome} os_outcome={os_lbl} pid={os_pid}"
+            );
+            let (level, msg, copy_cmd) = match (outcome.as_str(), raise_outcome) {
+                ("focused", OsRaiseOutcome::RaisedAppAndWindow { app_name, .. }) => (
+                    NoticeLevel::Info,
+                    format!("Focused @{member_name} ({app_name} raised)"),
+                    None,
+                ),
+                ("focused", _) => (NoticeLevel::Info, format!("Focused @{member_name}"), None),
+                (
+                    "selected_window_not_raised",
+                    OsRaiseOutcome::RaisedAppAndWindow { app_name, .. },
+                ) => (
+                    NoticeLevel::Info,
+                    format!("Focused @{member_name} (raised {app_name})"),
+                    None,
+                ),
+                (
+                    "selected_window_not_raised",
+                    OsRaiseOutcome::ActivatedAppOnly { app_name, .. },
+                ) => (
+                    // H9: Preserve warning + detail when only app was activated without exact
+                    // window raise or host switch confirmation!
+                    NoticeLevel::Warning,
+                    format!("Activated {app_name} for @{member_name} — {detail}"),
+                    resume_cmd,
+                ),
+                ("selected_window_not_raised", OsRaiseOutcome::NoGuiWindow { .. }) => (
+                    NoticeLevel::Warning,
+                    format!("Selected @{member_name} — raise terminal window to view ({detail})"),
+                    resume_cmd,
+                ),
+                (
+                    "unsupported_with_hint",
+                    OsRaiseOutcome::RaisedAppAndWindow { app_name, .. }
+                    | OsRaiseOutcome::ActivatedAppOnly { app_name, .. },
+                ) => (
+                    NoticeLevel::Info,
+                    format!(
+                        "Raised {app_name} for @{member_name} (plain terminal — tab focus unsupported)"
+                    ),
+                    resume_cmd,
+                ),
+                _ => (
+                    NoticeLevel::Warning,
+                    format!("Could not focus @{member_name} ({outcome}): {detail}"),
+                    resume_cmd,
+                ),
+            };
+            set_notice_and_sync(level, msg, copy_cmd, cx);
+        }
     }
 }
 
@@ -142,10 +1261,75 @@ fn sync_tray_from_state(state: &CompanionState, cx: &mut App) {
     if let Some(t) = app_state.tray.as_mut() {
         t.update(&vm);
     }
+    sync_sliver_view(cx);
+}
+
+/// Closes the floating sidebar window cleanly without re-triggering dock collapse (used when
+/// collapsing to sliver already restored the host frame, `M1`).
+fn close_sidebar_window_without_dock_hook(cx: &mut App) {
+    if !cx.has_global::<CompanionAppState>() {
+        return;
+    }
+    let view_opt = cx.global::<CompanionAppState>().sidebar_view.clone();
+    if let Some(view) = view_opt {
+        let mut saved = view.read(cx).state.clone();
+        saved.sanitize_for_window_hide(now_ms());
+        cx.global_mut::<CompanionAppState>().last_state = saved;
+    }
+    let existing = {
+        let st = cx.global_mut::<CompanionAppState>();
+        st.sidebar_view = None;
+        st.sidebar_window.take()
+    };
+    if let Some(win) = existing {
+        let _ = win.update(cx, |_, window, _| {
+            window.remove_window();
+        });
+        let tray_alive = {
+            let st = cx.global_mut::<CompanionAppState>();
+            st.vm.sidebar_visible = false;
+            let vm = st.vm.clone();
+            if let Some(t) = st.tray.as_mut() {
+                t.update(&vm);
+                true
+            } else {
+                false
+            }
+        };
+        panel_macos::enforce_accessory_policy(cx);
+        eprintln!(
+            "companion_lifecycle: event=sidebar_closed via=programmatic_toggle policy={} tray_alive={tray_alive}",
+            panel_macos::live_activation_policy_name().unwrap_or("unknown")
+        );
+    }
 }
 
 #[allow(clippy::too_many_lines)]
 fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
+    // M1: When closing/hiding a docked expanded sidebar, collapse to sliver (restoring the host
+    // frame cleanly!) rather than leaving the host window shrunk; when reopening while docked &
+    // collapsed, re-expand in lockstep!
+    if cx.has_global::<CompanionAppState>() {
+        let st = cx.global::<CompanionAppState>();
+        let dock_st = st.docking.status();
+        if !force_open
+            && st.sidebar_window.is_some()
+            && dock_st.mode.is_docked()
+            && !dock_st.collapsed_to_sliver
+        {
+            handle_dock_ui_command(DockUiCommand::ToggleCollapseToSliver, cx);
+            return;
+        }
+        if st.sidebar_window.is_none()
+            && dock_st.mode.is_docked()
+            && dock_st.collapsed_to_sliver
+            && st.pending_sidebar_rect.is_none()
+        {
+            handle_dock_ui_command(DockUiCommand::ToggleCollapseToSliver, cx);
+            return;
+        }
+    }
+
     let existing = if cx.has_global::<CompanionAppState>() {
         if force_open {
             if cx.global::<CompanionAppState>().sidebar_opening {
@@ -262,6 +1446,7 @@ fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
 
     let tray_cb: ui::TraySyncCallback = Arc::new(sync_tray_from_state);
     let fonts_cb: ui::FontsSyncCallback = Arc::new(sync_fonts_cache);
+    let dock_cb: ui::DockingActionCallback = Arc::new(handle_dock_ui_command);
 
     let task = gpui_kit::open_window(opts, cx, move |window, cx| {
         let view = cx.new(|cx| {
@@ -271,6 +1456,7 @@ fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
                 Some(stream_handle),
                 Some(tray_cb),
                 Some(fonts_cb),
+                Some(dock_cb),
                 preloaded_fonts,
                 window,
                 cx,
@@ -288,25 +1474,37 @@ fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
                 if is_current {
                     let mut saved = view_close.read(cx).state.clone();
                     saved.sanitize_for_window_hide(now_ms());
-                    let st = cx.global_mut::<CompanionAppState>();
-                    st.last_state = saved;
-                    st.sidebar_window = None;
-                    st.sidebar_view = None;
-                    let vm = st
-                        .last_state
-                        .to_tray_view_model(false, st.sliver_window.is_some());
-                    st.vm = vm.clone();
-                    let tray_alive = if let Some(t) = st.tray.as_mut() {
-                        t.update(&vm);
-                        true
-                    } else {
-                        false
+                    let docked_expanded = {
+                        let st = cx.global_mut::<CompanionAppState>();
+                        st.last_state = saved;
+                        st.sidebar_window = None;
+                        st.sidebar_view = None;
+                        let vm = st
+                            .last_state
+                            .to_tray_view_model(false, st.sliver_window.is_some());
+                        st.vm = vm.clone();
+                        let tray_alive = if let Some(t) = st.tray.as_mut() {
+                            t.update(&vm);
+                            true
+                        } else {
+                            false
+                        };
+                        let d = st.docking.status();
+                        let docked = d.mode.is_docked() && !d.collapsed_to_sliver;
+                        eprintln!(
+                            "companion_lifecycle: event=sidebar_closed via=native_should_close policy={} tray_alive={tray_alive}",
+                            panel_macos::live_activation_policy_name().unwrap_or("unknown")
+                        );
+                        docked
                     };
                     panel_macos::enforce_accessory_policy(cx);
-                    eprintln!(
-                        "companion_lifecycle: event=sidebar_closed via=native_should_close policy={} tray_alive={tray_alive}",
-                        panel_macos::live_activation_policy_name().unwrap_or("unknown")
-                    );
+                    // M1: Closing a docked sidebar via red close button cleanly collapses to sliver
+                    // and restores the host window frame (deferred outside close callback!).
+                    if docked_expanded {
+                        cx.defer(|cx| {
+                            handle_dock_ui_command(DockUiCommand::ToggleCollapseToSliver, cx);
+                        });
+                    }
                 }
             }
             true
@@ -321,8 +1519,14 @@ fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
                 cx.global_mut::<CompanionAppState>().sidebar_opening = false;
             }
             if let Ok((handle, view_entity)) = opened {
-                let (latest_state, pending_cfm, pending_prefs, tray_alive) =
-                    if cx.has_global::<CompanionAppState>() {
+                let (
+                    latest_state,
+                    pending_cfm,
+                    pending_prefs,
+                    pending_dock,
+                    pending_rect,
+                    tray_alive,
+                ) = if cx.has_global::<CompanionAppState>() {
                     let st = cx.global_mut::<CompanionAppState>();
                     st.sidebar_window = Some(handle);
                     st.sidebar_view = Some(view_entity.clone());
@@ -364,14 +1568,19 @@ fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
                     }
                     let open_prefs = st.pending_open_preferences;
                     st.pending_open_preferences = false;
+                    let open_dock = st.pending_open_dock_modal;
+                    st.pending_open_dock_modal = false;
+                    let rect = st.pending_sidebar_rect.take();
                     (
                         Some(latest),
                         st.pending_confirmation_detail_id.take(),
                         open_prefs,
+                        open_dock,
+                        rect,
                         tray_alive,
                     )
                 } else {
-                    (None, None, false, false)
+                    (None, None, false, false, None, false)
                 };
                 if let Some(latest) = latest_state {
                     let reply_refresh_sid = match &latest.composer_mode {
@@ -407,6 +1616,14 @@ fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
                     });
                 }
                 panel_macos::configure_active_sidebar_panel_from_appkit();
+                let is_docked = cx.has_global::<CompanionAppState>()
+                    && cx.global::<CompanionAppState>().docking.status().mode.is_docked();
+                panel_macos::set_sidebar_window_resizable(!is_docked);
+                if let Some(rect) = pending_rect {
+                    let displays = panel_macos::current_displays();
+                    let ph = panel_macos::primary_display_height(&displays);
+                    let _ = apply_sidebar_frame_and_sync_bounds(rect, ph, cx);
+                }
                 panel_macos::enforce_accessory_policy(cx);
                 // Report GPUI internal input focus handle attachment and OS key-window active state
                 // honestly as separate signals without overclaiming OS key focus or IME (`Opus M-1`).
@@ -423,6 +1640,10 @@ fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
                             view_entity.update(cx, |this, cx| {
                                 this.open_settings(window, cx);
                             });
+                        } else if pending_dock {
+                            view_entity.update(cx, |this, cx| {
+                                this.open_dock_modal(window, cx);
+                            });
                         }
                         (attached, window.is_window_active())
                     })
@@ -437,9 +1658,66 @@ fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
     .detach();
 }
 
-fn toggle_sliver_window(cx: &mut App) {
+fn close_sliver_window(cx: &mut App) {
     let existing = if cx.has_global::<CompanionAppState>() {
-        cx.global_mut::<CompanionAppState>().sliver_window.take()
+        let st = cx.global_mut::<CompanionAppState>();
+        st.sliver_view = None;
+        st.sliver_window.take()
+    } else {
+        None
+    };
+    if let Some(win) = existing {
+        // Astra H2: If `win.update` fails because this window is currently executing an event
+        // handler (temporarily removed from GPUI's window map), defer removal onto the next tick
+        // instead of discarding the error and orphaning the native window!
+        if win
+            .update(cx, |_, window, _| {
+                window.remove_window();
+            })
+            .is_err()
+        {
+            cx.defer(move |cx| {
+                let _ = win.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+                eprintln!("companion_lifecycle: event=sliver_closed via=deferred");
+            });
+        } else {
+            eprintln!("companion_lifecycle: event=sliver_closed via=direct");
+        }
+        if cx.has_global::<CompanionAppState>() {
+            let st = cx.global_mut::<CompanionAppState>();
+            st.vm.sliver_visible = false;
+            let vm = st.vm.clone();
+            if let Some(t) = st.tray.as_mut() {
+                t.update(&vm);
+            }
+        }
+    }
+}
+
+fn open_or_position_sliver_window(cx: &mut App, target_rect: ScreenRect) {
+    let displays = panel_macos::current_displays();
+    let ph = panel_macos::primary_display_height(&displays);
+    if cx.has_global::<CompanionAppState>()
+        && cx.global::<CompanionAppState>().sliver_window.is_some()
+    {
+        let _ = apply_sliver_frame_and_sync_bounds(target_rect, ph, cx);
+        sync_sliver_view(cx);
+        return;
+    }
+    toggle_sliver_window(cx, Some(target_rect));
+}
+
+#[allow(clippy::too_many_lines)]
+fn toggle_sliver_window(cx: &mut App, target_rect: Option<ScreenRect>) {
+    if cx.has_global::<CompanionAppState>() && cx.global::<CompanionAppState>().sliver_opening {
+        return;
+    }
+    let existing = if cx.has_global::<CompanionAppState>() {
+        let st = cx.global_mut::<CompanionAppState>();
+        st.sliver_view = None;
+        st.sliver_window.take()
     } else {
         None
     };
@@ -458,15 +1736,26 @@ fn toggle_sliver_window(cx: &mut App) {
         return;
     }
 
-    let (attn, theme) = if cx.has_global::<CompanionAppState>() {
-        let st = cx.global::<CompanionAppState>();
-        (st.last_state.attention_total_count(), st.last_state.theme)
+    if cx.has_global::<CompanionAppState>() {
+        cx.global_mut::<CompanionAppState>().sliver_opening = true;
+    }
+    let sliver_init = if cx.has_global::<CompanionAppState>() {
+        SliverView::from_state(&cx.global::<CompanionAppState>().last_state)
     } else {
-        (0, ThemeId::default())
+        SliverView::from_state(&CompanionState::default())
     };
+    let rect = target_rect.unwrap_or_else(|| {
+        let displays = panel_macos::current_displays();
+        let disp = displays
+            .first()
+            .cloned()
+            .unwrap_or_else(DisplayInfo::fallback_primary);
+        compute_sliver_frame(None, DockMode::Floating, &disp)
+    });
+    #[allow(clippy::cast_possible_truncation)]
     let bounds = Bounds::new(
-        gpui_kit::Point::new(px(16.0), px(120.0)),
-        Size::new(px(14.0), px(420.0)),
+        gpui_kit::Point::new(px(rect.x as f32), px(rect.y as f32)),
+        Size::new(px(rect.width as f32), px(rect.height as f32)),
     );
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -483,6 +1772,7 @@ fn toggle_sliver_window(cx: &mut App) {
             if cx.has_global::<CompanionAppState>() {
                 let st = cx.global_mut::<CompanionAppState>();
                 st.sliver_window = None;
+                st.sliver_view = None;
                 st.vm.sliver_visible = false;
                 let vm = st.vm.clone();
                 if let Some(t) = st.tray.as_mut() {
@@ -491,18 +1781,22 @@ fn toggle_sliver_window(cx: &mut App) {
             }
             true
         });
-        cx.new(|_| SliverView {
-            attention_count: attn,
-            theme,
-        })
+        cx.new(|_| sliver_init)
     });
     cx.spawn(async move |cx| {
-        if let Ok((handle, _)) = task.await {
-            cx.update(|cx| {
+        let opened = task.await;
+        cx.update(|cx| {
+            if cx.has_global::<CompanionAppState>() {
+                cx.global_mut::<CompanionAppState>().sliver_opening = false;
+            }
+            if let Ok((handle, view)) = opened {
                 let panel_cfg = panel_macos::configure_active_sliver_panel_from_appkit();
+                let displays = panel_macos::current_displays();
+                let ph = panel_macos::primary_display_height(&displays);
                 let tray_alive = if cx.has_global::<CompanionAppState>() {
                     let st = cx.global_mut::<CompanionAppState>();
                     st.sliver_window = Some(handle);
+                    st.sliver_view = Some(view);
                     st.vm.sliver_visible = true;
                     let vm = st.vm.clone();
                     if let Some(t) = st.tray.as_mut() {
@@ -514,14 +1808,15 @@ fn toggle_sliver_window(cx: &mut App) {
                 } else {
                     false
                 };
+                let _ = apply_sliver_frame_and_sync_bounds(rect, ph, cx);
                 panel_macos::enforce_accessory_policy(cx);
                 eprintln!(
                     "companion_lifecycle: event=sliver_opened panel={} policy={} tray_alive={tray_alive}",
                     panel_cfg.as_deref().unwrap_or("unconfigured"),
                     panel_macos::live_activation_policy_name().unwrap_or("unknown")
                 );
-            });
-        }
+            }
+        });
     })
     .detach();
 }
@@ -625,6 +1920,115 @@ fn main() {
             spawn_daemon_stream(client.clone())
         };
         let stream_handle = Arc::new(stream_handle_raw);
+        let displays = panel_macos::current_displays();
+        let mut docking_backend =
+            docking_macos::create_platform_docking_backend(cfg.last_trusted_binary_stamp.as_deref());
+        docking_backend.update_displays(displays.clone());
+
+        // Record binary stamp whenever macOS Accessibility is trusted so future ad-hoc rebuilds
+        // detect stale TCC grants automatically (`M4.5b-01`).
+        if docking_backend.accessibility_trust().is_trusted()
+            && let Some(stamp) = panel_macos::current_binary_stamp()
+            && cfg.last_trusted_binary_stamp.as_deref() != Some(stamp.as_str())
+        {
+            let mut updated_cfg = cfg.clone();
+            updated_cfg.last_trusted_binary_stamp = Some(stamp);
+            let _ = updated_cfg.save();
+        }
+
+        // Ownership-aware crash-safe frame recovery (`M4.5b-02`, `R2-H2`, `R2-H3`): if a previous
+        // Companion session crashed while docked, auto-restore ONLY if target identity + managed
+        // geometry match; NEVER delete `managed_dock` on `Err` or off-screen/minimized windows!
+        if let Some(ref rec) = cfg.managed_dock {
+            if rec.collapsed {
+                let _ = persist_managed_dock_record(None);
+            } else {
+                match docking_backend.restore_managed_record(rec, false) {
+                    Ok(RestoreOutcome::Restored | RestoreOutcome::WindowGone) => {
+                        let _ = persist_managed_dock_record(None);
+                    }
+                    Ok(RestoreOutcome::SkippedUserMoved) => {
+                        // Keep `managed_dock` on disk; `ManualRecoverySuggested` emitted by the
+                        // backend will surface the non-destructive recovery banner.
+                    }
+                    Ok(RestoreOutcome::DeferredNotRestorableNow) => {
+                        init_state.pending_recovery = Some((
+                            format!(
+                                "{} is full-screen or hidden; original window frame preserved for manual recovery.",
+                                rec.app_id
+                            ),
+                            rec.clone(),
+                        ));
+                    }
+                    Err(err) => {
+                        init_state.pending_recovery = Some((err, rec.clone()));
+                    }
+                }
+            }
+        }
+        init_state.dock_status = docking_backend.status();
+        init_state.attachable_windows = docking_backend.enumerate_windows();
+
+        #[cfg(feature = "driver")]
+        if let Ok(mock_dock) = env::var("CALLYARD_DRIVER_MOCK_DOCK") {
+            match mock_dock.trim() {
+                "stale_grant" => {
+                    init_state.dock_status.trust = docking::AccessibilityTrust::StaleGrant {
+                        last_trusted_stamp: "prev-build".to_string(),
+                        current_stamp: "cur-build".to_string(),
+                    };
+                    init_state.dock_modal_open = true;
+                    init_state.pending_recovery = Some((
+                        "cmux was manually moved since last dock; keep current or restore."
+                            .to_string(),
+                        docking::ManagedDockRecord {
+                            app_id: "com.cmuxterm.app".to_string(),
+                            pid: 1001,
+                            pid_start_time: 1000,
+                            window_id: 501,
+                            display_id: 1,
+                            side: DockMode::DockedLeft,
+                            original_frame: ScreenRect::new(0.0, 38.0, 1512.0, 884.0),
+                            last_applied_frame: ScreenRect::new(380.0, 38.0, 1132.0, 884.0),
+                            last_observed_frame: ScreenRect::new(380.0, 38.0, 1132.0, 884.0),
+                            docking_gen: 2,
+                            collapsed: false,
+                            user_repositioned: false,
+                        },
+                    ));
+                }
+                "docked_left" => {
+                    init_state.dock_status.trust = docking::AccessibilityTrust::Trusted;
+                    init_state.dock_status.mode = DockMode::DockedLeft;
+                    init_state.dock_status.attached_window_id = Some(501);
+                    init_state.dock_status.attached_host_label = Some("cmux — callyard".to_string());
+                }
+                _ => {}
+            }
+        }
+
+        let (hotkeys, hotkey_rx) =
+            GlobalHotkeyManager::init(cfg.global_hotkey.as_deref(), &cfg.saved_layouts);
+        init_state
+            .global_hotkey_label
+            .clone_from(&hotkeys.summary().toggle_label);
+        init_state
+            .hotkey_errors
+            .clone_from(&hotkeys.summary().errors);
+        let trust_tag = match &init_state.dock_status.trust {
+            docking::AccessibilityTrust::Trusted => "trusted",
+            docking::AccessibilityTrust::StaleGrant { .. } => "stale_grant",
+            docking::AccessibilityTrust::Denied => "denied",
+            docking::AccessibilityTrust::UnsupportedPlatform => "unsupported",
+        };
+        eprintln!(
+            "companion_lifecycle: event=dock_init trust={trust_tag} displays={} attachable_windows={} hotkey_registered={} hotkey_label={}",
+            displays.len(),
+            init_state.attachable_windows.len(),
+            hotkeys.summary().registered_count,
+            init_state.global_hotkey_label.as_deref().unwrap_or("off"),
+        );
+
         let initial_vm = init_state.to_tray_view_model(true, false);
 
         let (tray_opt, tray_rx_opt) = match NativeSystemTray::init(initial_vm.clone()) {
@@ -638,17 +2042,25 @@ fn main() {
         cx.set_global(CompanionAppState {
             tray: tray_opt,
             vm: initial_vm,
-            _docking: Box::new(FloatingNoopBackend::default()),
+            docking: docking_backend,
+            hotkeys,
+            displays,
             stream_handle: Arc::clone(&stream_handle),
             client,
             sidebar_window: None,
             sidebar_view: None,
             sidebar_opening: false,
             sliver_window: None,
+            sliver_view: None,
+            sliver_opening: false,
             pending_confirmation_detail_id: None,
             pending_open_preferences: false,
+            pending_open_dock_modal: false,
+            pending_sidebar_rect: None,
             cached_fonts: startup_fonts,
             last_state: init_state,
+            #[cfg(test)]
+            config_override_path: None,
         });
 
         // Background loop draining live UDS snapshots, stream packets & POSIX SIGUSR1 toggle.
@@ -755,9 +2167,294 @@ fn main() {
                             if let Some(t) = st.tray.as_mut() {
                                 t.update(&vm);
                             }
+                            // H8: Keep collapsed sliver beacon & traffic ticks live even while
+                            // sidebar view is closed!
+                            sync_sliver_view(cx);
                         }
                     });
                 }
+
+                // H8: Decay active sliver traffic ticks smoothly while collapsed (zero idle CPU
+                // once all traffic pulses have finished decaying!).
+                cx.update(|cx| {
+                    if !cx.has_global::<CompanionAppState>() {
+                        return;
+                    }
+                    let needs_decay = {
+                        let st = cx.global::<CompanionAppState>();
+                        if st.sliver_view.is_none() || st.last_state.traffic_pulses.is_empty() {
+                            false
+                        } else {
+                            let now = now_ms();
+                            let red = st.last_state.reduce_motion;
+                            st.last_state.traffic_pulses.iter().any(|p| {
+                                let dur = p.duration_ms.max(350);
+                                let ttl = if red { dur + 100 } else { dur + 700 };
+                                now.saturating_sub(p.started_at_ms) <= ttl
+                            })
+                        }
+                    };
+                    if needs_decay {
+                        sync_sliver_view(cx);
+                    }
+                });
+
+                // Drain dedicated AX CFRunLoop worker events (`M4.5b-02`, `M4.5b-03`).
+                cx.update(|cx| {
+                    if !cx.has_global::<CompanionAppState>() {
+                        return;
+                    }
+                    let dock_events = cx.global_mut::<CompanionAppState>().docking.drain_events();
+                    if !dock_events.is_empty() {
+                        let displays = panel_macos::current_displays();
+                        let ph = panel_macos::primary_display_height(&displays);
+                        for ev in dock_events {
+                            let cur_status = cx.global::<CompanionAppState>().docking.status();
+                            match ev {
+                                DockEvent::ResizeApplied {
+                                    window_id,
+                                    docking_gen,
+                                    target_host_frame,
+                                    observed_host_frame,
+                                    companion_frame,
+                                    display_id,
+                                    user_repositioned,
+                                } => {
+                                    // Claude L1 + Astra H3 + R2-L4: Verify event matches active
+                                    // docked window, sync GPUI bounds, and persist actual
+                                    // post-snap `observed_host_frame` ONLY when user has not
+                                    // manually moved the host!
+                                    if !cur_status.mode.is_docked()
+                                        || cur_status.collapsed_to_sliver
+                                        || cur_status.attached_window_id != Some(window_id)
+                                        || docking_gen < cur_status.docking_gen
+                                    {
+                                        continue;
+                                    }
+                                    let _ = apply_sidebar_frame_and_sync_bounds(
+                                        companion_frame,
+                                        ph,
+                                        cx,
+                                    );
+                                    let mut cfg = load_companion_config_for_app(cx);
+                                    if let Some(ref mut rec) = cfg.managed_dock
+                                        && rec.window_id == window_id
+                                    {
+                                        rec.last_applied_frame = target_host_frame;
+                                        if user_repositioned {
+                                            rec.user_repositioned = true;
+                                        } else {
+                                            rec.last_observed_frame = observed_host_frame;
+                                        }
+                                        rec.display_id = display_id;
+                                        rec.docking_gen = docking_gen;
+                                        let _ = save_companion_config_for_app(&cfg, cx);
+                                    }
+                                }
+                                DockEvent::ResizeFailed {
+                                    window_id,
+                                    docking_gen,
+                                    target_host_frame,
+                                    observed_host_frame,
+                                    companion_frame,
+                                    display_id,
+                                    user_repositioned,
+                                    observer_active,
+                                    reason,
+                                } => {
+                                    if cur_status.mode.is_docked()
+                                        && cur_status.attached_window_id == Some(window_id)
+                                    {
+                                        if observer_active {
+                                            if !cur_status.collapsed_to_sliver
+                                                && let Some(cf) = companion_frame
+                                            {
+                                                let _ = apply_sidebar_frame_and_sync_bounds(
+                                                    cf, ph, cx,
+                                                );
+                                            }
+                                            let mut cfg = load_companion_config_for_app(cx);
+                                            if let Some(ref mut rec) = cfg.managed_dock
+                                                && rec.window_id == window_id
+                                            {
+                                                rec.last_applied_frame = target_host_frame;
+                                                if user_repositioned {
+                                                    rec.user_repositioned = true;
+                                                } else {
+                                                    rec.last_observed_frame = observed_host_frame;
+                                                }
+                                                if let Some(did) = display_id {
+                                                    rec.display_id = did;
+                                                }
+                                                rec.docking_gen = docking_gen;
+                                                let _ = save_companion_config_for_app(&cfg, cx);
+                                            }
+                                        }
+                                        set_notice_and_sync(
+                                            NoticeLevel::Warning,
+                                            format!(
+                                                "Host window resize failed ({reason}); recovery record preserved."
+                                            ),
+                                            None,
+                                            cx,
+                                        );
+                                    }
+                                }
+                                DockEvent::HostGeometryChanged {
+                                    window_id,
+                                    observed_host_frame,
+                                    companion_frame,
+                                    sliver_frame,
+                                    display_id,
+                                    is_managed_echo,
+                                    user_repositioned,
+                                } => {
+                                    if !cur_status.mode.is_docked()
+                                        || cur_status.attached_window_id != Some(window_id)
+                                    {
+                                        continue;
+                                    }
+                                    if is_managed_echo || user_repositioned {
+                                        // R2-L1 + R3-L2: Persist late cell-snap echo OR manual
+                                        // user-move flag to disk so crash recovery matches live!
+                                        let mut cfg = load_companion_config_for_app(cx);
+                                        if let Some(ref mut rec) = cfg.managed_dock
+                                            && rec.window_id == window_id
+                                        {
+                                            let mut changed = false;
+                                            if user_repositioned && !rec.user_repositioned {
+                                                rec.user_repositioned = true;
+                                                changed = true;
+                                            }
+                                            if is_managed_echo && !rec.user_repositioned {
+                                                rec.last_observed_frame = observed_host_frame;
+                                                rec.display_id = display_id;
+                                                changed = true;
+                                            }
+                                            if changed {
+                                                let _ = save_companion_config_for_app(&cfg, cx);
+                                            }
+                                        }
+                                    }
+                                    if cur_status.collapsed_to_sliver {
+                                        let _ = apply_sliver_frame_and_sync_bounds(
+                                            sliver_frame,
+                                            ph,
+                                            cx,
+                                        );
+                                    } else {
+                                        let _ = apply_sidebar_frame_and_sync_bounds(
+                                            companion_frame,
+                                            ph,
+                                            cx,
+                                        );
+                                    }
+                                }
+                                DockEvent::HostSuspended { window_id, .. } => {
+                                    if cur_status.mode.is_docked()
+                                        && cur_status.attached_window_id == Some(window_id)
+                                    {
+                                        panel_macos::set_docked_windows_visible(false, true, true);
+                                    }
+                                }
+                                DockEvent::HostResumed {
+                                    window_id,
+                                    companion_frame,
+                                    sliver_frame,
+                                    user_repositioned,
+                                    ..
+                                } => {
+                                    if !cur_status.mode.is_docked()
+                                        || cur_status.attached_window_id != Some(window_id)
+                                    {
+                                        continue;
+                                    }
+                                    if user_repositioned {
+                                        let mut cfg = load_companion_config_for_app(cx);
+                                        if let Some(ref mut rec) = cfg.managed_dock
+                                            && rec.window_id == window_id
+                                            && !rec.user_repositioned
+                                        {
+                                            rec.user_repositioned = true;
+                                            let _ = save_companion_config_for_app(&cfg, cx);
+                                        }
+                                    }
+                                    if cur_status.collapsed_to_sliver {
+                                        let _ = apply_sliver_frame_and_sync_bounds(
+                                            sliver_frame,
+                                            ph,
+                                            cx,
+                                        );
+                                        panel_macos::set_docked_windows_visible(true, false, true);
+                                    } else {
+                                        let _ = apply_sidebar_frame_and_sync_bounds(
+                                            companion_frame,
+                                            ph,
+                                            cx,
+                                        );
+                                        panel_macos::set_docked_windows_visible(true, true, false);
+                                    }
+                                }
+                                DockEvent::HostClosed { host_label, .. } => {
+                                    let _ = persist_managed_dock_record_for_app(None, cx);
+                                    close_sliver_window(cx);
+                                    panel_macos::set_sidebar_window_resizable(true);
+                                    panel_macos::set_docked_windows_visible(true, true, false);
+                                    // R2-L-c: If the host closed while collapsed to sliver, reopen
+                                    // the floating sidebar so the user is never left with zero windows!
+                                    if cx.global::<CompanionAppState>().sidebar_window.is_none() {
+                                        open_or_show_sidebar_window(cx, true);
+                                    }
+                                    set_notice_and_sync(
+                                        NoticeLevel::Info,
+                                        format!("Host window closed ({host_label}); detached to Floating mode."),
+                                        None,
+                                        cx,
+                                    );
+                                }
+                                DockEvent::ManualRecoverySuggested { reason, record } => {
+                                    cx.global_mut::<CompanionAppState>()
+                                        .last_state
+                                        .pending_recovery = Some((reason, record));
+                                }
+                                DockEvent::Error(err) => {
+                                    set_notice_and_sync(NoticeLevel::Warning, err, None, cx);
+                                }
+                                _ => {}
+                            }
+                        }
+                        sync_dock_state_to_ui(cx);
+                    }
+
+                    // Drain global Carbon hotkey presses (`⌃⌥Space` + layout hotkeys, `M4.5b-02` / `M4.5b-04`).
+                    while let Ok(hk_act) = hotkey_rx.try_recv() {
+                        match hk_act {
+                            HotkeyAction::ToggleCompanion => {
+                                let docked = cx
+                                    .global::<CompanionAppState>()
+                                    .docking
+                                    .status()
+                                    .mode
+                                    .is_docked();
+                                if docked {
+                                    handle_dock_ui_command(
+                                        DockUiCommand::ToggleCollapseToSliver,
+                                        cx,
+                                    );
+                                } else {
+                                    open_or_show_sidebar_window(cx, false);
+                                }
+                            }
+                            HotkeyAction::ApplyLayout(layout_id) => {
+                                handle_dock_ui_command(
+                                    DockUiCommand::ApplyLayout { layout_id },
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                });
+
                 cx.background_executor()
                     .timer(Duration::from_millis(35))
                     .await;
@@ -772,7 +2469,52 @@ fn main() {
                     while let Ok(action) = rx.try_recv() {
                         cx.update(|cx| match action {
                             TrayAction::ToggleSidebar => open_or_show_sidebar_window(cx, false),
-                            TrayAction::ToggleSliver => toggle_sliver_window(cx),
+                            TrayAction::ToggleSliver => {
+                                handle_dock_ui_command(DockUiCommand::ToggleCollapseToSliver, cx);
+                            }
+                            TrayAction::OpenDockingModal => {
+                                let (existing_win, existing_view) =
+                                    if cx.has_global::<CompanionAppState>() {
+                                        let st = cx.global::<CompanionAppState>();
+                                        (st.sidebar_window, st.sidebar_view.clone())
+                                    } else {
+                                        (None, None)
+                                    };
+                                if let (Some(win), Some(view)) = (existing_win, existing_view) {
+                                    open_or_show_sidebar_window(cx, true);
+                                    let _ = win.update(cx, |_, window, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.open_dock_modal(window, cx);
+                                        });
+                                    });
+                                } else {
+                                    if cx.has_global::<CompanionAppState>() {
+                                        cx.global_mut::<CompanionAppState>()
+                                            .pending_open_dock_modal = true;
+                                    }
+                                    open_or_show_sidebar_window(cx, true);
+                                }
+                            }
+                            TrayAction::OpenAccessibilitySettings => {
+                                handle_dock_ui_command(
+                                    DockUiCommand::OpenAccessibilitySettings,
+                                    cx,
+                                );
+                            }
+                            TrayAction::DetachDock => {
+                                handle_dock_ui_command(
+                                    DockUiCommand::Detach {
+                                        restore_frame: true,
+                                    },
+                                    cx,
+                                );
+                            }
+                            TrayAction::ApplyLayout(layout_id) => {
+                                handle_dock_ui_command(
+                                    DockUiCommand::ApplyLayout { layout_id },
+                                    cx,
+                                );
+                            }
                             TrayAction::OpenPreferences => {
                                 let (existing_win, existing_view) =
                                     if cx.has_global::<CompanionAppState>() {
@@ -933,7 +2675,20 @@ fn main() {
                             }
                             TrayAction::QuitCompanion => {
                                 if cx.has_global::<CompanionAppState>() {
-                                    cx.global::<CompanionAppState>().stream_handle.shutdown();
+                                    let st = cx.global_mut::<CompanionAppState>();
+                                    if st.docking.status().mode.is_docked() {
+                                        // R2-H2: Clear `managed_dock` on quit ONLY when restore
+                                        // returned a definitive `Ok(...)` outcome; keep on `Err`!
+                                        if matches!(
+                                            st.docking.detach_and_restore(true),
+                                            Ok(RestoreOutcome::Restored
+                                                | RestoreOutcome::SkippedUserMoved
+                                                | RestoreOutcome::WindowGone)
+                                        ) {
+                                            let _ = persist_managed_dock_record(None);
+                                        }
+                                    }
+                                    st.stream_handle.shutdown();
                                 }
                                 cx.quit();
                             }
@@ -949,7 +2704,7 @@ fn main() {
 
         open_or_show_sidebar_window(cx, true);
         if env::var("CALLYARD_COMPANION_OPEN_SLIVER").is_ok_and(|v| v == "1") {
-            toggle_sliver_window(cx);
+            toggle_sliver_window(cx, None);
         }
     });
 }
@@ -2050,5 +3805,1425 @@ mod gpui_tests {
             );
         })
         .expect("m8 + h3 test");
+    }
+
+    #[allow(clippy::too_many_lines, clippy::unused_async)]
+    #[gpui_kit::test]
+    async fn m45b_docking_gpui_dock_modal_focus_trap_recovery_banner_and_split_divider(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::Mutex;
+
+        cx.update(gpui_kit::init);
+        cx.update(register_keybindings);
+
+        let recorded_cmds: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_clone = Arc::clone(&recorded_cmds);
+        let dock_cb: ui::DockingActionCallback = Arc::new(move |cmd, _cx| {
+            let tag = match cmd {
+                DockUiCommand::RefreshWindowsAndTrust => "refresh".to_string(),
+                DockUiCommand::Attach { window_id, .. } => format!("attach:{window_id}"),
+                DockUiCommand::Detach { .. } => "detach".to_string(),
+                DockUiCommand::ToggleCollapseToSliver => "sliver".to_string(),
+                DockUiCommand::OpenAccessibilitySettings => "open_ax".to_string(),
+                DockUiCommand::RestorePendingRecovery => "restore_rec".to_string(),
+                DockUiCommand::DismissPendingRecovery => "dismiss_rec".to_string(),
+                DockUiCommand::ApplyLayout { layout_id } => format!("apply:{layout_id}"),
+                DockUiCommand::UpdateGlobalHotkey { raw } => format!("hk:{raw}"),
+                _ => "other".to_string(),
+            };
+            rec_clone.lock().expect("lock").push(tag);
+        });
+
+        let mut st = CompanionState::new(ThemeId::SwitchboardObsidian, false);
+        st.apply_snapshot(
+            populated_snapshot(),
+            vec!["groups_v1".into()],
+            SnapshotSyncMode::InitialConnect,
+            10_000,
+            1500,
+        );
+        st.dock_status.trust = docking::AccessibilityTrust::StaleGrant {
+            last_trusted_stamp: "old-build".to_string(),
+            current_stamp: "new-build".to_string(),
+        };
+        st.attachable_windows = vec![docking::AttachableWindow {
+            window_id: 701,
+            pid: 4200,
+            pid_start_time: 1000,
+            bundle_id: "com.cmuxterm.app".to_string(),
+            app_name: "cmux".to_string(),
+            title: "callyard".to_string(),
+            frame: ScreenRect::new(0.0, 38.0, 1200.0, 800.0),
+            display_id: 1,
+            is_terminal_host: true,
+            is_fullscreen: false,
+            is_minimized: false,
+            is_onscreen: true,
+        }];
+        st.saved_layouts = vec![SavedLayout {
+            id: "dev-pair".to_string(),
+            name: "Dev Pair".to_string(),
+            slots: Vec::new(),
+            companion_side: DockMode::DockedLeft,
+            companion_width: 380.0,
+            dock_target_app_id: Some("com.cmuxterm.app".to_string()),
+            dock_target_slot_index: Some(0),
+            hotkey: Some("ctrl+opt+1".to_string()),
+            bound_group_id: Some("grp-be".to_string()),
+        }];
+        st.pending_recovery = Some((
+            "cmux was manually moved; keep your layout or restore.".to_string(),
+            docking::ManagedDockRecord {
+                app_id: "com.cmuxterm.app".to_string(),
+                pid: 4200,
+                pid_start_time: 1000,
+                window_id: 701,
+                display_id: 1,
+                side: DockMode::DockedLeft,
+                original_frame: ScreenRect::new(0.0, 38.0, 1512.0, 884.0),
+                last_applied_frame: ScreenRect::new(380.0, 38.0, 1132.0, 884.0),
+                last_observed_frame: ScreenRect::new(380.0, 38.0, 1132.0, 884.0),
+                docking_gen: 1,
+                collapsed: false,
+                user_repositioned: false,
+            },
+        ));
+
+        let mut view_holder: Option<Entity<CompanionView>> = None;
+        let handle = cx.open_window(Size::new(px(380.0), px(720.0)), |window, cx| {
+            let view = cx.new(|cx| {
+                CompanionView::new_with_fonts(
+                    st,
+                    CompanionClient::new("/nonexistent/test.sock".into()),
+                    None,
+                    None,
+                    None,
+                    Some(dock_cb),
+                    Some(Vec::new()),
+                    window,
+                    cx,
+                )
+            });
+            view_holder = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = view_holder.expect("view initialized");
+        cx.run_until_parked();
+
+        // Focus composer first, then open Docking & Layouts modal and verify focus capture + StaleGrant UX!
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.composer_input
+                    .update(cx, |inp, cx| inp.focus(window, cx));
+            });
+            window.render_frame(cx);
+            assert!(window.find("btn-restore-recovery").visible());
+            assert!(window.find("btn-dismiss-recovery").visible());
+
+            window.click("btn-dock-menu", cx);
+            window.render_frame(cx);
+            assert!(view.read(cx).state.dock_modal_open);
+            assert!(window.find("btn-open-ax-settings").visible());
+            assert!(window.find("btn-close-dock-modal").visible());
+            assert!(
+                view.read(cx).dock_focus_handle.contains_focused(window, cx),
+                "docking modal must capture keyboard focus inside focus_trap"
+            );
+            // Clicking Open Accessibility Settings dispatches command cleanly.
+            window.click("btn-open-ax-settings", cx);
+            window.render_frame(cx);
+        })
+        .expect("open dock modal");
+
+        // Real Esc keystroke closes docking modal AND restores focus to composer_input!
+        cx.simulate_keystrokes(handle.into(), "escape");
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!view.read(cx).state.dock_modal_open);
+            assert!(
+                view.read(cx)
+                    .composer_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "Esc from docking modal must restore focus back to composer_input"
+            );
+
+            // Transition to Trusted + DockedLeft and verify 4px split-divider + collapse-to-sliver!
+            view.update(cx, |this, cx| {
+                this.state.dock_status.trust = docking::AccessibilityTrust::Trusted;
+                this.state.dock_status.mode = DockMode::DockedLeft;
+                this.state.dock_status.attached_window_id = Some(701);
+                this.state.dock_status.attached_host_label = Some("cmux — callyard".to_string());
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.find("btn-collapse-sliver").visible());
+            window.click("btn-collapse-sliver", cx);
+            window.render_frame(cx);
+        })
+        .expect("docked controls");
+
+        let cmds = recorded_cmds.lock().expect("lock").clone();
+        assert!(cmds.contains(&"refresh".to_string()));
+        assert!(cmds.contains(&"open_ax".to_string()));
+        assert!(cmds.contains(&"sliver".to_string()));
+    }
+
+    #[allow(clippy::unused_async)]
+    #[gpui_kit::test]
+    async fn m45b_docking_gpui_sliver_view_renders_attention_beacon_and_real_traffic_ticks(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let mut st = CompanionState::new(ThemeId::SwitchboardObsidian, false);
+        st.apply_snapshot(
+            populated_snapshot(),
+            vec!["groups_v1".into()],
+            SnapshotSyncMode::InitialConnect,
+            now_ms(),
+            wall_secs(),
+        );
+        // Active pulse produces non-zero traffic tick while quiet state has zero fake ticks!
+        let quiet_sliver = SliverView::from_state(&CompanionState::default());
+        assert_eq!(quiet_sliver.traffic_ticks, [0u8; 8]);
+        assert_eq!(quiet_sliver.attention_count, 0);
+
+        st.traffic_pulses.push(state::TrafficPulse {
+            id: "ev-live".to_string(),
+            from_conv_id: Some("conv-alpha".to_string()),
+            to_conv_ids: vec!["conv-beta".to_string()],
+            is_group_wave: false,
+            kind: state::TrafficKind::Request,
+            started_at_ms: now_ms(),
+            duration_ms: 350,
+            short_id: Some("k7q".to_string()),
+            alert_id: None,
+        });
+        let live_sliver = SliverView::from_state(&st);
+        assert_eq!(live_sliver.attention_count, 1);
+        assert!(live_sliver.has_urgent);
+        assert!(
+            live_sliver.traffic_ticks[0] > 0,
+            "real traffic pulse must illuminate sliver traffic tick"
+        );
+
+        let handle = cx.open_window(Size::new(px(14.0), px(420.0)), |window, cx| {
+            let v = cx.new(|_| live_sliver);
+            gpui_kit::base::Root::new(v, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("sliver render");
+    }
+
+    /// C1 + H2 regression test: wires the REAL `handle_dock_ui_command` + `CompanionAppState`
+    /// global inside a GPUI window, proving:
+    /// 1. Opening the Docking modal (`btn-dock-menu` -> `RefreshWindowsAndTrust` -> `view.update`)
+    ///    NEVER panics with a re-entrant entity borrow (`C1`) and spawns ZERO duplicate windows.
+    /// 2. `RaiseFocusedWindow` from inside `CompanionView` NEVER panics (`C1`).
+    /// 3. Dragging `#dock-split-divider` past `viewport.width` (`380 -> 460`) via `on_drag_move`
+    ///    and releasing outside via `on_mouse_up_out` widens and commits cleanly (`H2`).
+    #[allow(clippy::unused_async, clippy::too_many_lines)]
+    #[gpui_kit::test]
+    async fn m45b_docking_gpui_real_dock_handler_no_reentrant_panic_and_drag_widen(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            register_keybindings(cx);
+            let client = CompanionClient::new("/nonexistent/test.sock".into());
+            let (sh, _) = spawn_daemon_stream(client.clone());
+            sh.shutdown();
+            let (hotkeys, _) = GlobalHotkeyManager::init(Some("ctrl+opt+space"), &[]);
+            let init_state = CompanionState::new(ThemeId::SwitchboardObsidian, false);
+            let vm = init_state.to_tray_view_model(true, false);
+            cx.set_global(CompanionAppState {
+                tray: None,
+                vm,
+                docking: Box::new(docking::FloatingNoopBackend::new(
+                    docking::AccessibilityTrust::Denied,
+                )),
+                hotkeys,
+                displays: vec![DisplayInfo::fallback_primary()],
+                stream_handle: Arc::new(sh),
+                client,
+                sidebar_window: None,
+                sidebar_view: None,
+                sidebar_opening: false,
+                sliver_window: None,
+                sliver_view: None,
+                sliver_opening: false,
+                pending_confirmation_detail_id: None,
+                pending_open_preferences: false,
+                pending_open_dock_modal: false,
+                pending_sidebar_rect: None,
+                cached_fonts: None,
+                last_state: init_state,
+                config_override_path: None,
+            });
+        });
+
+        let real_cb: ui::DockingActionCallback = Arc::new(handle_dock_ui_command);
+        let view_slot: Arc<std::sync::Mutex<Option<Entity<CompanionView>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let view_slot_c = Arc::clone(&view_slot);
+        let handle = cx.open_window(Size::new(px(380.0), px(640.0)), move |window, cx| {
+            let mut st = CompanionState::new(ThemeId::SwitchboardObsidian, false);
+            st.dock_status.mode = DockMode::DockedLeft;
+            st.dock_status.trust = docking::AccessibilityTrust::Trusted;
+            let v = cx.new(|cx| {
+                CompanionView::new_with_fonts(
+                    st,
+                    CompanionClient::new("/nonexistent/test.sock".into()),
+                    None,
+                    None,
+                    None,
+                    Some(real_cb),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            *view_slot_c.lock().expect("slot") = Some(v.clone());
+            gpui_kit::base::Root::new(v, window, cx)
+        });
+        let view_entity = view_slot.lock().expect("slot").clone().expect("view");
+        cx.update(|cx| {
+            let st = cx.global_mut::<CompanionAppState>();
+            st.sidebar_window = Some(handle.into());
+            st.sidebar_view = Some(view_entity.clone());
+        });
+        cx.run_until_parked();
+
+        // 1. Trigger `open_dock_modal` (dispatches `RefreshWindowsAndTrust` -> `sync_dock_state_to_ui`
+        //    -> `view.update`) AND `RaiseFocusedWindow` — MUST NOT panic!
+        cx.update_window(handle.into(), |_, window, cx| {
+            view_entity.update(cx, |this, cx| {
+                this.open_dock_modal(window, cx);
+                this.emit_dock_action(
+                    DockUiCommand::RaiseFocusedWindow {
+                        member_name: "alpha".to_string(),
+                        outcome: "selected_window_not_raised".to_string(),
+                        detail: "detached tmux".to_string(),
+                        resume_cmd: Some("tmux attach".to_string()),
+                        hint: None,
+                    },
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        })
+        .expect("real dock handler open modal & raise");
+        cx.run_until_parked();
+
+        // Verify ZERO duplicate windows were spawned and notice preserved warning detail!
+        cx.update(|cx| {
+            assert_eq!(cx.windows().len(), 1, "must not spawn duplicate window");
+            let notice = view_entity
+                .read(cx)
+                .state
+                .notice
+                .as_ref()
+                .expect("notice set by real RaiseFocusedWindow");
+            assert_eq!(notice.level, NoticeLevel::Warning);
+            assert!(notice.message.contains("detached tmux"));
+        });
+
+        // 2. Verify H2 widening past viewport edge (`380 -> 460`) + `on_mouse_up_out` commit!
+        let drag_widths: Arc<std::sync::Mutex<Vec<(f64, bool)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dw_c = Arc::clone(&drag_widths);
+        cx.update_window(handle.into(), |_, window, cx| {
+            view_entity.update(cx, |this, cx| {
+                this.close_dock_modal(window, cx);
+                this.state.dock_status.mode = DockMode::DockedLeft;
+                this.on_dock_action = Some(Arc::new(move |cmd, _| {
+                    if let DockUiCommand::SplitResizeDrag {
+                        desired_width,
+                        commit,
+                    } = cmd
+                    {
+                        dw_c.lock().expect("dw").push((desired_width, commit));
+                    }
+                }));
+            });
+            window.render_frame(cx);
+            // Simulate mouse-down on `#dock-split-divider` at right edge (x=378), initiate drag
+            // past GPUI's drag threshold (x=386), drag BEYOND viewport width (x=460 > 380!), and
+            // release outside window (`on_mouse_up_out`)!
+            let start_pt = gpui_kit::Point::new(px(378.0), px(300.0));
+            let initiate_pt = gpui_kit::Point::new(px(386.0), px(300.0));
+            let beyond_pt = gpui_kit::Point::new(px(460.0), px(300.0));
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                    button: gpui_kit::MouseButton::Left,
+                    position: start_pt,
+                    modifiers: gpui_kit::Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                    position: initiate_pt,
+                    pressed_button: Some(gpui_kit::MouseButton::Left),
+                    modifiers: gpui_kit::Modifiers::default(),
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                    position: beyond_pt,
+                    pressed_button: Some(gpui_kit::MouseButton::Left),
+                    modifiers: gpui_kit::Modifiers::default(),
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                    button: gpui_kit::MouseButton::Left,
+                    position: beyond_pt,
+                    modifiers: gpui_kit::Modifiers::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        })
+        .expect("split divider drag widen beyond viewport");
+        cx.run_until_parked();
+
+        let recorded = drag_widths.lock().expect("dw").clone();
+        assert!(
+            recorded
+                .iter()
+                .any(|(w, commit)| (*w - 460.0).abs() < 1.0 && *commit),
+            "widening drag past viewport edge must reach 460px and commit on mouse-up-out; got {recorded:?}"
+        );
+    }
+
+    /// Mock docked backend with controllable failure switches for `R2-H1`, `R2-H2`, `R2-L2`,
+    /// `R2-L-a`, `R3-B`, `R3-E`, and `R3-L2` regression coverage.
+    #[allow(clippy::struct_excessive_bools)]
+    struct MockDockedFailingBackend {
+        status: docking::DockStatus,
+        fail_expand: bool,
+        fail_collapse: bool,
+        fail_detach: bool,
+        fail_restore: bool,
+        attach_clean_rollback: bool,
+        expand_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl WindowDockingBackend for MockDockedFailingBackend {
+        fn status(&self) -> docking::DockStatus {
+            self.status.clone()
+        }
+
+        fn accessibility_trust(&self) -> docking::AccessibilityTrust {
+            self.status.trust.clone()
+        }
+
+        fn refresh_trust(
+            &mut self,
+            _last_trusted_stamp: Option<&str>,
+        ) -> docking::AccessibilityTrust {
+            self.status.trust.clone()
+        }
+
+        fn update_displays(&mut self, _displays: Vec<DisplayInfo>) {}
+
+        fn enumerate_windows(&mut self) -> Vec<docking::AttachableWindow> {
+            Vec::new()
+        }
+
+        fn attach(
+            &mut self,
+            window_id: u32,
+            side: DockMode,
+            _desired_sidebar_width: f64,
+            _recovery_hint: Option<&docking::ManagedDockRecord>,
+            before_shrink: &mut dyn FnMut(&docking::ManagedDockRecord) -> Result<(), String>,
+        ) -> Result<docking::DockedGeometryPlan, docking::AttachError> {
+            // R3-L8: Actually invoke `before_shrink` so `R3-B` attach-failure record preservation
+            // and clean-rollback cleanup are directly exercised!
+            let staged = docking::ManagedDockRecord {
+                app_id: "com.apple.Terminal".to_string(),
+                pid: 5000 + window_id,
+                pid_start_time: 1000,
+                window_id,
+                display_id: 1,
+                side,
+                original_frame: ScreenRect::new(0.0, 38.0, 1400.0, 820.0),
+                last_applied_frame: ScreenRect::new(380.0, 38.0, 1020.0, 820.0),
+                last_observed_frame: ScreenRect::new(380.0, 38.0, 1020.0, 820.0),
+                docking_gen: 9,
+                collapsed: false,
+                user_repositioned: false,
+            };
+            before_shrink(&staged).map_err(docking::AttachError::clean)?;
+            if self.attach_clean_rollback {
+                Err(docking::AttachError::clean(
+                    "simulated attach failure with verified rollback",
+                ))
+            } else {
+                Err(docking::AttachError::unverified(
+                    "simulated attach timeout with unverified rollback",
+                ))
+            }
+        }
+
+        fn request_split_resize(
+            &mut self,
+            _desired_sidebar_width: f64,
+        ) -> Result<docking::DockedGeometryPlan, String> {
+            Err("simulated resize failure".to_string())
+        }
+
+        fn set_collapsed(
+            &mut self,
+            collapsed: bool,
+            _before_shrink: &mut dyn FnMut(&docking::ManagedDockRecord) -> Result<(), String>,
+        ) -> Result<ScreenRect, String> {
+            if !collapsed {
+                self.expand_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.fail_expand {
+                    return Err("simulated Accessibility revoked during expand".to_string());
+                }
+            } else if self.fail_collapse {
+                return Err("simulated AX write failure during collapse".to_string());
+            }
+            self.status.collapsed_to_sliver = collapsed;
+            Ok(ScreenRect::new(0.0, 38.0, 380.0, 800.0))
+        }
+
+        fn detach_and_restore(&mut self, _restore_frame: bool) -> Result<RestoreOutcome, String> {
+            self.status.mode = DockMode::Floating;
+            self.status.attached_window_id = None;
+            self.status.collapsed_to_sliver = false;
+            if self.fail_detach {
+                return Err("simulated AX restore failure on detach".to_string());
+            }
+            Ok(RestoreOutcome::Restored)
+        }
+
+        fn restore_managed_record(
+            &mut self,
+            _record: &docking::ManagedDockRecord,
+            _force: bool,
+        ) -> Result<RestoreOutcome, String> {
+            if self.fail_restore {
+                return Err("simulated AX timeout during Restore".to_string());
+            }
+            Ok(RestoreOutcome::Restored)
+        }
+
+        fn apply_layout(
+            &mut self,
+            _layout: &SavedLayout,
+        ) -> Result<docking::LayoutApplyPlan, String> {
+            Err("simulated layout failure".to_string())
+        }
+
+        fn raise_host_window(
+            &mut self,
+            _hint: &callyard_protocol::FocusedWindowHint,
+        ) -> OsRaiseOutcome {
+            OsRaiseOutcome::NoGuiWindow {
+                reason: "mock".to_string(),
+            }
+        }
+
+        fn drain_events(&mut self) -> Vec<DockEvent> {
+            Vec::new()
+        }
+
+        fn open_accessibility_settings(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Regression test covering Round 2 High 1 (no infinite recursion on failed expand),
+    /// Low 2 (failed collapse keeps sidebar expanded), High 2 (failed detach & failed restore
+    /// preserve on-disk `managed_dock` and `pending_recovery`), and Low-a (dismissed notice does
+    /// not resurrect on dock state sync).
+    #[allow(clippy::unused_async, clippy::too_many_lines)]
+    #[gpui_kit::test]
+    async fn m45b_docking_gpui_failing_backend_no_recursion_and_preserves_state(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp_cfg = env::temp_dir().join(format!(
+            "callyard-m45b-fail-backend-{}-{}.json",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let seed_record = docking::ManagedDockRecord {
+            app_id: "com.apple.Terminal".to_string(),
+            pid: 5000,
+            pid_start_time: 1000,
+            window_id: 701,
+            display_id: 1,
+            side: DockMode::DockedLeft,
+            original_frame: ScreenRect::new(0.0, 38.0, 1400.0, 820.0),
+            last_applied_frame: ScreenRect::new(380.0, 38.0, 1020.0, 820.0),
+            last_observed_frame: ScreenRect::new(380.0, 38.0, 1020.0, 820.0),
+            docking_gen: 4,
+            collapsed: false,
+            user_repositioned: false,
+        };
+        let seed_cfg = CompanionConfig {
+            managed_dock: Some(seed_record.clone()),
+            ..CompanionConfig::default()
+        };
+        seed_cfg.save_to_path(&tmp_cfg).expect("seed temp cfg");
+
+        let expand_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let expand_calls_c = Arc::clone(&expand_calls);
+        let tmp_cfg_c = tmp_cfg.clone();
+
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            register_keybindings(cx);
+            let client = CompanionClient::new("/nonexistent/test.sock".into());
+            let (sh, _) = spawn_daemon_stream(client.clone());
+            sh.shutdown();
+            let (hotkeys, _) = GlobalHotkeyManager::init(Some("ctrl+opt+space"), &[]);
+            let init_state = CompanionState::new(ThemeId::SwitchboardObsidian, false);
+            let vm = init_state.to_tray_view_model(false, true);
+            let backend = MockDockedFailingBackend {
+                status: docking::DockStatus {
+                    mode: DockMode::DockedLeft,
+                    attached_window_id: Some(701),
+                    attached_pid: Some(5000),
+                    attached_host_label: Some("Terminal".to_string()),
+                    attached_host_frame: Some(ScreenRect::new(380.0, 38.0, 1020.0, 820.0)),
+                    companion_frame: Some(ScreenRect::new(0.0, 38.0, 380.0, 820.0)),
+                    display_id: Some(1),
+                    collapsed_to_sliver: true,
+                    suspended: None,
+                    supports_magnetic_docking: true,
+                    trust: docking::AccessibilityTrust::Trusted,
+                    docking_gen: 4,
+                },
+                fail_expand: true,
+                fail_collapse: true,
+                fail_detach: true,
+                fail_restore: true,
+                attach_clean_rollback: false,
+                expand_calls: expand_calls_c,
+            };
+            cx.set_global(CompanionAppState {
+                tray: None,
+                vm,
+                docking: Box::new(backend),
+                hotkeys,
+                displays: vec![DisplayInfo::fallback_primary()],
+                stream_handle: Arc::new(sh),
+                client,
+                sidebar_window: None,
+                sidebar_view: None,
+                sidebar_opening: false,
+                sliver_window: None,
+                sliver_view: None,
+                sliver_opening: false,
+                pending_confirmation_detail_id: None,
+                pending_open_preferences: false,
+                pending_open_dock_modal: false,
+                pending_sidebar_rect: None,
+                cached_fonts: None,
+                last_state: init_state,
+                config_override_path: Some(tmp_cfg_c),
+            });
+        });
+
+        // 1. R2-H1: Failed expand while docked & collapsed MUST NOT recurse infinitely!
+        cx.update(|cx| {
+            open_or_show_sidebar_window(cx, true);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            expand_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "failed expand must invoke set_collapsed(false) exactly once with zero recursion"
+        );
+        cx.update(|cx| {
+            let st = cx.global::<CompanionAppState>();
+            assert!(
+                st.sidebar_window.is_none(),
+                "failed expand must NOT open sidebar while collapsed"
+            );
+            assert!(
+                st.sliver_window.is_some(),
+                "failed expand must keep sliver window available"
+            );
+            assert_eq!(
+                st.last_state.notice.as_ref().map(|n| n.level),
+                Some(NoticeLevel::Warning)
+            );
+        });
+
+        // 2. R2-L2: Switch to expanded sidebar and trigger failing collapse — sidebar MUST stay
+        //    open and sliver MUST stay closed!
+        let view_slot: Arc<std::sync::Mutex<Option<Entity<CompanionView>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let view_slot_c = Arc::clone(&view_slot);
+        let handle = cx.open_window(Size::new(px(380.0), px(640.0)), move |window, cx| {
+            let mut st = CompanionState::new(ThemeId::SwitchboardObsidian, false);
+            st.dock_status.mode = DockMode::DockedLeft;
+            st.dock_status.trust = docking::AccessibilityTrust::Trusted;
+            let v = cx.new(|cx| {
+                CompanionView::new_with_fonts(
+                    st,
+                    CompanionClient::new("/nonexistent/test.sock".into()),
+                    None,
+                    Some(Arc::new(sync_tray_from_state)),
+                    None,
+                    Some(Arc::new(handle_dock_ui_command)),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            *view_slot_c.lock().expect("slot") = Some(v.clone());
+            gpui_kit::base::Root::new(v, window, cx)
+        });
+        let view_entity = view_slot.lock().expect("slot").clone().expect("view");
+        cx.update(|cx| {
+            close_sliver_window(cx);
+            let st = cx.global_mut::<CompanionAppState>();
+            st.sidebar_window = Some(handle.into());
+            st.sidebar_view = Some(view_entity.clone());
+            st.docking = Box::new(MockDockedFailingBackend {
+                status: docking::DockStatus {
+                    mode: DockMode::DockedLeft,
+                    attached_window_id: Some(701),
+                    attached_pid: Some(5000),
+                    attached_host_label: Some("Terminal".to_string()),
+                    attached_host_frame: Some(ScreenRect::new(380.0, 38.0, 1020.0, 820.0)),
+                    companion_frame: Some(ScreenRect::new(0.0, 38.0, 380.0, 820.0)),
+                    display_id: Some(1),
+                    collapsed_to_sliver: false,
+                    suspended: None,
+                    supports_magnetic_docking: true,
+                    trust: docking::AccessibilityTrust::Trusted,
+                    docking_gen: 4,
+                },
+                fail_expand: true,
+                fail_collapse: true,
+                fail_detach: true,
+                fail_restore: true,
+                attach_clean_rollback: false,
+                expand_calls: Arc::clone(&expand_calls),
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            handle_dock_ui_command(DockUiCommand::ToggleCollapseToSliver, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let st = cx.global::<CompanionAppState>();
+            assert!(
+                st.sidebar_window.is_some(),
+                "R2-L2: failed collapse must keep sidebar expanded"
+            );
+            assert!(
+                st.sliver_window.is_none(),
+                "R2-L2: failed collapse must NOT open sliver"
+            );
+        });
+
+        // 3. R2-H2: Failed detach MUST preserve on-disk `managed_dock` AND set `pending_recovery`!
+        cx.update(|cx| {
+            handle_dock_ui_command(
+                DockUiCommand::Detach {
+                    restore_frame: true,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let disk_after_detach = CompanionConfig::load_from_path(&tmp_cfg);
+        assert_eq!(
+            disk_after_detach.managed_dock,
+            Some(seed_record.clone()),
+            "R2-H2: failed detach must NOT delete managed_dock from disk"
+        );
+        cx.update(|cx| {
+            assert!(
+                cx.global::<CompanionAppState>()
+                    .last_state
+                    .pending_recovery
+                    .is_some(),
+                "R2-H2: failed detach must surface pending_recovery banner"
+            );
+        });
+
+        // 4. R2-H2: Failed RestorePendingRecovery MUST also preserve `pending_recovery` & disk!
+        cx.update(|cx| {
+            handle_dock_ui_command(DockUiCommand::RestorePendingRecovery, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            CompanionConfig::load_from_path(&tmp_cfg).managed_dock,
+            Some(seed_record.clone()),
+            "R2-H2: failed restore must preserve on-disk managed_dock"
+        );
+
+        // 5. R2-L-a: Dismissing notice MUST NOT resurrect on subsequent `sync_dock_state_to_ui`!
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("btn-dismiss-notice", cx);
+            window.render_frame(cx);
+        })
+        .expect("dismiss notice");
+        cx.run_until_parked();
+        cx.update(|cx| {
+            sync_dock_state_to_ui(cx);
+            assert!(
+                view_entity.read(cx).state.notice.is_none(),
+                "R2-L-a: dismissed notice must NOT come back after dock state sync"
+            );
+        });
+
+        // 6. R3-E: Dismissing pending_recovery for window A (701) while `managed_dock` on disk
+        //    belongs to live window B (702) MUST NOT delete window B's live dock record!
+        let live_b_record = docking::ManagedDockRecord {
+            window_id: 702,
+            pid: 6000,
+            ..seed_record.clone()
+        };
+        CompanionConfig {
+            managed_dock: Some(live_b_record.clone()),
+            ..CompanionConfig::default()
+        }
+        .save_to_path(&tmp_cfg)
+        .expect("save live B");
+        cx.update(|cx| {
+            handle_dock_ui_command(DockUiCommand::DismissPendingRecovery, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            CompanionConfig::load_from_path(&tmp_cfg).managed_dock,
+            Some(live_b_record),
+            "R3-E: dismissing recovery for window A must NOT delete window B's live record"
+        );
+
+        // 7. R3-B + R3-L8: Attach failure with unverified rollback PRESERVES staged `managed_dock`
+        //    and populates `pending_recovery`; clean rollback CLEARS staged `managed_dock`!
+        CompanionConfig::default()
+            .save_to_path(&tmp_cfg)
+            .expect("clear tmp cfg");
+        cx.update(|cx| {
+            let st = cx.global_mut::<CompanionAppState>();
+            st.last_state.pending_recovery = None;
+            st.docking = Box::new(MockDockedFailingBackend {
+                status: docking::DockStatus {
+                    mode: DockMode::Floating,
+                    supports_magnetic_docking: true,
+                    trust: docking::AccessibilityTrust::Trusted,
+                    ..docking::DockStatus::default()
+                },
+                fail_expand: true,
+                fail_collapse: true,
+                fail_detach: true,
+                fail_restore: true,
+                attach_clean_rollback: false,
+                expand_calls: Arc::clone(&expand_calls),
+            });
+            handle_dock_ui_command(
+                DockUiCommand::Attach {
+                    window_id: 888,
+                    side: DockMode::DockedLeft,
+                    desired_width: Some(380.0),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            CompanionConfig::load_from_path(&tmp_cfg)
+                .managed_dock
+                .as_ref()
+                .map(|r| r.window_id),
+            Some(888),
+            "R3-B: unverified attach failure must preserve staged managed_dock on disk"
+        );
+        cx.update(|cx| {
+            assert!(
+                cx.global::<CompanionAppState>()
+                    .last_state
+                    .pending_recovery
+                    .is_some(),
+                "R3-B: unverified attach failure must surface pending_recovery banner"
+            );
+        });
+
+        // Clean rollback clears staged record without creating a false recovery banner!
+        CompanionConfig::default()
+            .save_to_path(&tmp_cfg)
+            .expect("clear tmp cfg 2");
+        cx.update(|cx| {
+            let st = cx.global_mut::<CompanionAppState>();
+            st.last_state.pending_recovery = None;
+            st.docking = Box::new(MockDockedFailingBackend {
+                status: docking::DockStatus {
+                    mode: DockMode::Floating,
+                    supports_magnetic_docking: true,
+                    trust: docking::AccessibilityTrust::Trusted,
+                    ..docking::DockStatus::default()
+                },
+                fail_expand: true,
+                fail_collapse: true,
+                fail_detach: true,
+                fail_restore: true,
+                attach_clean_rollback: true,
+                expand_calls: Arc::clone(&expand_calls),
+            });
+            handle_dock_ui_command(
+                DockUiCommand::Attach {
+                    window_id: 889,
+                    side: DockMode::DockedLeft,
+                    desired_width: Some(380.0),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            CompanionConfig::load_from_path(&tmp_cfg).managed_dock,
+            None,
+            "R3-B: clean attach rollback must clear staged managed_dock"
+        );
+        cx.update(|cx| {
+            assert!(
+                cx.global::<CompanionAppState>()
+                    .last_state
+                    .pending_recovery
+                    .is_none(),
+                "R3-B: clean attach rollback must not show false recovery banner"
+            );
+        });
+
+        // 8. R4-M2: Clean attach failure (to A itself OR to a different window B) when an older
+        //    pending-recovery record for A is already on disk MUST restore A on disk (never delete A)!
+        CompanionConfig {
+            managed_dock: Some(seed_record.clone()),
+            ..CompanionConfig::default()
+        }
+        .save_to_path(&tmp_cfg)
+        .expect("seed recovery A");
+        cx.update(|cx| {
+            let st = cx.global_mut::<CompanionAppState>();
+            st.last_state.pending_recovery =
+                Some(("pending recovery A".to_string(), seed_record.clone()));
+            st.docking = Box::new(MockDockedFailingBackend {
+                status: docking::DockStatus {
+                    mode: DockMode::Floating,
+                    supports_magnetic_docking: true,
+                    trust: docking::AccessibilityTrust::Trusted,
+                    ..docking::DockStatus::default()
+                },
+                fail_expand: true,
+                fail_collapse: true,
+                fail_detach: true,
+                fail_restore: true,
+                attach_clean_rollback: true,
+                expand_calls: Arc::clone(&expand_calls),
+            });
+            // Clean attach failure targeting A (701) itself -> A must survive on disk!
+            handle_dock_ui_command(
+                DockUiCommand::Attach {
+                    window_id: seed_record.window_id,
+                    side: DockMode::DockedLeft,
+                    desired_width: Some(380.0),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            CompanionConfig::load_from_path(&tmp_cfg).managed_dock,
+            Some(seed_record.clone()),
+            "R4-M2: clean attach failure on A must preserve pre-existing recovery record for A"
+        );
+        cx.update(|cx| {
+            // Clean attach failure targeting different window B (999) -> A must STILL survive!
+            handle_dock_ui_command(
+                DockUiCommand::Attach {
+                    window_id: 999,
+                    side: DockMode::DockedLeft,
+                    desired_width: Some(380.0),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            CompanionConfig::load_from_path(&tmp_cfg).managed_dock,
+            Some(seed_record.clone()),
+            "R4-M2: clean attach failure on B must restore pre-existing recovery record for A"
+        );
+
+        // 9. Claude H1: Detach timeout followed by retry MUST preserve `managed_dock` on disk
+        //    (never clearing recovery record while host is still shrunk!).
+        #[allow(clippy::items_after_statements)]
+        struct DetachTimeoutThenRetryBackend {
+            status: docking::DockStatus,
+            detach_calls: usize,
+        }
+        #[allow(clippy::items_after_statements)]
+        impl docking::WindowDockingBackend for DetachTimeoutThenRetryBackend {
+            fn status(&self) -> docking::DockStatus {
+                self.status.clone()
+            }
+            fn accessibility_trust(&self) -> docking::AccessibilityTrust {
+                docking::AccessibilityTrust::Trusted
+            }
+            fn refresh_trust(&mut self, _: Option<&str>) -> docking::AccessibilityTrust {
+                docking::AccessibilityTrust::Trusted
+            }
+            fn update_displays(&mut self, _: Vec<DisplayInfo>) {}
+            fn enumerate_windows(&mut self) -> Vec<docking::AttachableWindow> {
+                Vec::new()
+            }
+            fn attach(
+                &mut self,
+                _: u32,
+                _: DockMode,
+                _: f64,
+                _: Option<&docking::ManagedDockRecord>,
+                _: &mut dyn FnMut(&docking::ManagedDockRecord) -> Result<(), String>,
+            ) -> Result<docking::DockedGeometryPlan, docking::AttachError> {
+                Err(docking::AttachError::clean("unused".to_string()))
+            }
+            fn request_split_resize(
+                &mut self,
+                _: f64,
+            ) -> Result<docking::DockedGeometryPlan, String> {
+                Err("unused".to_string())
+            }
+            fn set_collapsed(
+                &mut self,
+                _: bool,
+                _: &mut dyn FnMut(&docking::ManagedDockRecord) -> Result<(), String>,
+            ) -> Result<ScreenRect, String> {
+                Err("unused".to_string())
+            }
+            fn detach_and_restore(
+                &mut self,
+                _restore_frame: bool,
+            ) -> Result<RestoreOutcome, String> {
+                self.detach_calls += 1;
+                if self.detach_calls == 1 {
+                    // Simulate first detach timing out while staying docked!
+                    Err("Timed out detaching docked host; recovery record preserved.".to_string())
+                } else {
+                    // Retry must NOT return fake `Ok(WindowGone)` if restore still fails!
+                    Err("Detach retry restore failed; recovery record preserved.".to_string())
+                }
+            }
+            fn restore_managed_record(
+                &mut self,
+                _: &docking::ManagedDockRecord,
+                _: bool,
+            ) -> Result<RestoreOutcome, String> {
+                Err("unused".to_string())
+            }
+            fn apply_layout(
+                &mut self,
+                _: &SavedLayout,
+            ) -> Result<docking::LayoutApplyPlan, String> {
+                Err("unused".to_string())
+            }
+            fn raise_host_window(
+                &mut self,
+                _: &callyard_protocol::FocusedWindowHint,
+            ) -> docking::OsRaiseOutcome {
+                docking::OsRaiseOutcome::NoGuiWindow {
+                    reason: "unused".to_string(),
+                }
+            }
+            fn drain_events(&mut self) -> Vec<DockEvent> {
+                Vec::new()
+            }
+            fn open_accessibility_settings(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        CompanionConfig {
+            managed_dock: Some(seed_record.clone()),
+            ..CompanionConfig::default()
+        }
+        .save_to_path(&tmp_cfg)
+        .expect("seed recovery for detach timeout");
+        cx.update(|cx| {
+            let st = cx.global_mut::<CompanionAppState>();
+            st.docking = Box::new(DetachTimeoutThenRetryBackend {
+                status: docking::DockStatus {
+                    mode: DockMode::DockedLeft,
+                    attached_window_id: Some(seed_record.window_id),
+                    supports_magnetic_docking: true,
+                    trust: docking::AccessibilityTrust::Trusted,
+                    ..docking::DockStatus::default()
+                },
+                detach_calls: 0,
+            });
+            handle_dock_ui_command(
+                DockUiCommand::Detach {
+                    restore_frame: true,
+                },
+                cx,
+            );
+            handle_dock_ui_command(
+                DockUiCommand::Detach {
+                    restore_frame: true,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            CompanionConfig::load_from_path(&tmp_cfg).managed_dock,
+            Some(seed_record.clone()),
+            "Claude H1: detach timeout followed by failed retry must preserve managed_dock on disk"
+        );
+
+        // 10. R2-M1 + R2-L2: Detaching while host is full-screen (`DeferredNotRestorableNow`)
+        //     MUST preserve `managed_dock` on disk & surface `pending_recovery`, while a later
+        //     definitive `Restored` detach clears both `managed_dock` AND `pending_recovery`!
+        #[allow(clippy::items_after_statements)]
+        struct FullscreenDetachBackend {
+            status: docking::DockStatus,
+            outcome: RestoreOutcome,
+        }
+        #[allow(clippy::items_after_statements)]
+        impl docking::WindowDockingBackend for FullscreenDetachBackend {
+            fn status(&self) -> docking::DockStatus {
+                self.status.clone()
+            }
+            fn accessibility_trust(&self) -> docking::AccessibilityTrust {
+                docking::AccessibilityTrust::Trusted
+            }
+            fn refresh_trust(&mut self, _: Option<&str>) -> docking::AccessibilityTrust {
+                docking::AccessibilityTrust::Trusted
+            }
+            fn update_displays(&mut self, _: Vec<DisplayInfo>) {}
+            fn enumerate_windows(&mut self) -> Vec<docking::AttachableWindow> {
+                Vec::new()
+            }
+            fn attach(
+                &mut self,
+                _: u32,
+                _: DockMode,
+                _: f64,
+                _: Option<&docking::ManagedDockRecord>,
+                _: &mut dyn FnMut(&docking::ManagedDockRecord) -> Result<(), String>,
+            ) -> Result<docking::DockedGeometryPlan, docking::AttachError> {
+                Err(docking::AttachError::clean("unused".to_string()))
+            }
+            fn request_split_resize(
+                &mut self,
+                _: f64,
+            ) -> Result<docking::DockedGeometryPlan, String> {
+                Err("unused".to_string())
+            }
+            fn set_collapsed(
+                &mut self,
+                _: bool,
+                _: &mut dyn FnMut(&docking::ManagedDockRecord) -> Result<(), String>,
+            ) -> Result<ScreenRect, String> {
+                Err("unused".to_string())
+            }
+            fn detach_and_restore(&mut self, _: bool) -> Result<RestoreOutcome, String> {
+                self.status.mode = DockMode::Floating;
+                Ok(self.outcome)
+            }
+            fn restore_managed_record(
+                &mut self,
+                _: &docking::ManagedDockRecord,
+                _: bool,
+            ) -> Result<RestoreOutcome, String> {
+                Ok(self.outcome)
+            }
+            fn apply_layout(
+                &mut self,
+                _: &SavedLayout,
+            ) -> Result<docking::LayoutApplyPlan, String> {
+                Err("unused".to_string())
+            }
+            fn raise_host_window(
+                &mut self,
+                _: &callyard_protocol::FocusedWindowHint,
+            ) -> docking::OsRaiseOutcome {
+                docking::OsRaiseOutcome::NoGuiWindow {
+                    reason: "unused".to_string(),
+                }
+            }
+            fn drain_events(&mut self) -> Vec<DockEvent> {
+                Vec::new()
+            }
+            fn open_accessibility_settings(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        cx.update(|cx| {
+            let st = cx.global_mut::<CompanionAppState>();
+            st.last_state.pending_recovery = None;
+            st.docking = Box::new(FullscreenDetachBackend {
+                status: docking::DockStatus {
+                    mode: DockMode::DockedLeft,
+                    attached_window_id: Some(seed_record.window_id),
+                    supports_magnetic_docking: true,
+                    trust: docking::AccessibilityTrust::Trusted,
+                    ..docking::DockStatus::default()
+                },
+                outcome: RestoreOutcome::DeferredNotRestorableNow,
+            });
+            handle_dock_ui_command(
+                DockUiCommand::Detach {
+                    restore_frame: true,
+                },
+                cx,
+            );
+            assert!(
+                cx.global::<CompanionAppState>()
+                    .last_state
+                    .pending_recovery
+                    .is_some(),
+                "R2-M1: DeferredNotRestorableNow detach must surface pending_recovery banner"
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            CompanionConfig::load_from_path(&tmp_cfg).managed_dock,
+            Some(seed_record.clone()),
+            "R2-M1: detaching while host is full-screen must preserve managed_dock on disk"
+        );
+        cx.update(|cx| {
+            let st = cx.global_mut::<CompanionAppState>();
+            st.docking = Box::new(FullscreenDetachBackend {
+                status: docking::DockStatus {
+                    mode: DockMode::DockedLeft,
+                    attached_window_id: Some(seed_record.window_id),
+                    supports_magnetic_docking: true,
+                    trust: docking::AccessibilityTrust::Trusted,
+                    ..docking::DockStatus::default()
+                },
+                outcome: RestoreOutcome::Restored,
+            });
+            handle_dock_ui_command(
+                DockUiCommand::Detach {
+                    restore_frame: true,
+                },
+                cx,
+            );
+            assert!(
+                cx.global::<CompanionAppState>()
+                    .last_state
+                    .pending_recovery
+                    .is_none(),
+                "R2-L2: successful detach must clear stale pending_recovery banner for same window"
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(CompanionConfig::load_from_path(&tmp_cfg).managed_dock, None);
+
+        // 11. R3-M1: Switching docks from full-screen A (701) to B (702) MUST abort before
+        //     staging B, preserve A's `managed_dock` on disk, and surface A's recovery banner!
+        #[allow(clippy::items_after_statements)]
+        struct SwitchFromFullscreenABackend {
+            status: docking::DockStatus,
+        }
+        #[allow(clippy::items_after_statements)]
+        impl docking::WindowDockingBackend for SwitchFromFullscreenABackend {
+            fn status(&self) -> docking::DockStatus {
+                self.status.clone()
+            }
+            fn accessibility_trust(&self) -> docking::AccessibilityTrust {
+                docking::AccessibilityTrust::Trusted
+            }
+            fn refresh_trust(&mut self, _: Option<&str>) -> docking::AccessibilityTrust {
+                docking::AccessibilityTrust::Trusted
+            }
+            fn update_displays(&mut self, _: Vec<DisplayInfo>) {}
+            fn enumerate_windows(&mut self) -> Vec<docking::AttachableWindow> {
+                Vec::new()
+            }
+            fn attach(
+                &mut self,
+                window_id: u32,
+                _: DockMode,
+                _: f64,
+                _: Option<&docking::ManagedDockRecord>,
+                _before_shrink: &mut dyn FnMut(&docking::ManagedDockRecord) -> Result<(), String>,
+            ) -> Result<docking::DockedGeometryPlan, docking::AttachError> {
+                if self
+                    .status
+                    .attached_window_id
+                    .is_some_and(|w| w != window_id)
+                {
+                    // Simulate MacOsDockingBackend::attach receiving DeferredNotRestorableNow
+                    // when detaching previous full-screen host A before staging B!
+                    self.status.mode = DockMode::Floating;
+                    self.status.attached_window_id = None;
+                    return Err(docking::AttachError::unverified(
+                        "Previous docked host is full-screen or hidden; detached while preserving its recovery record."
+                            .to_string(),
+                    ));
+                }
+                Err(docking::AttachError::clean("unused".to_string()))
+            }
+            fn request_split_resize(
+                &mut self,
+                _: f64,
+            ) -> Result<docking::DockedGeometryPlan, String> {
+                Err("unused".to_string())
+            }
+            fn set_collapsed(
+                &mut self,
+                collapsed: bool,
+                _: &mut dyn FnMut(&docking::ManagedDockRecord) -> Result<(), String>,
+            ) -> Result<ScreenRect, String> {
+                self.status.collapsed_to_sliver = collapsed;
+                Ok(ScreenRect::new(0.0, 38.0, 380.0, 800.0))
+            }
+            fn detach_and_restore(&mut self, _: bool) -> Result<RestoreOutcome, String> {
+                self.status.mode = DockMode::Floating;
+                self.status.attached_window_id = None;
+                Ok(RestoreOutcome::Restored)
+            }
+            fn restore_managed_record(
+                &mut self,
+                _: &docking::ManagedDockRecord,
+                _: bool,
+            ) -> Result<RestoreOutcome, String> {
+                Ok(RestoreOutcome::Restored)
+            }
+            fn apply_layout(
+                &mut self,
+                _: &SavedLayout,
+            ) -> Result<docking::LayoutApplyPlan, String> {
+                Err("unused".to_string())
+            }
+            fn raise_host_window(
+                &mut self,
+                _: &callyard_protocol::FocusedWindowHint,
+            ) -> docking::OsRaiseOutcome {
+                docking::OsRaiseOutcome::NoGuiWindow {
+                    reason: "unused".to_string(),
+                }
+            }
+            fn drain_events(&mut self) -> Vec<DockEvent> {
+                Vec::new()
+            }
+            fn open_accessibility_settings(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        CompanionConfig {
+            managed_dock: Some(seed_record.clone()),
+            ..CompanionConfig::default()
+        }
+        .save_to_path(&tmp_cfg)
+        .expect("seed A for R3-M1");
+        cx.update(|cx| {
+            let st = cx.global_mut::<CompanionAppState>();
+            st.last_state.pending_recovery = None;
+            st.docking = Box::new(SwitchFromFullscreenABackend {
+                status: docking::DockStatus {
+                    mode: DockMode::DockedLeft,
+                    attached_window_id: Some(seed_record.window_id),
+                    supports_magnetic_docking: true,
+                    trust: docking::AccessibilityTrust::Trusted,
+                    ..docking::DockStatus::default()
+                },
+            });
+            handle_dock_ui_command(
+                DockUiCommand::Attach {
+                    window_id: 702,
+                    side: DockMode::DockedLeft,
+                    desired_width: Some(380.0),
+                },
+                cx,
+            );
+            assert_eq!(
+                cx.global::<CompanionAppState>()
+                    .last_state
+                    .pending_recovery
+                    .as_ref()
+                    .map(|(_, r)| r.window_id),
+                Some(seed_record.window_id),
+                "R3-M1: switching from full-screen A to B must surface A's recovery banner"
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            CompanionConfig::load_from_path(&tmp_cfg).managed_dock,
+            Some(seed_record.clone()),
+            "R3-M1: switching from full-screen A to B must preserve A's managed_dock on disk"
+        );
+
+        // 12. R3-M2: Collapsing, expanding, and detaching window B (702) MUST NOT erase A's
+        //     (701) preserved recovery banner!
+        cx.update(|cx| {
+            let st = cx.global_mut::<CompanionAppState>();
+            st.docking = Box::new(SwitchFromFullscreenABackend {
+                status: docking::DockStatus {
+                    mode: DockMode::DockedLeft,
+                    attached_window_id: Some(702),
+                    collapsed_to_sliver: false,
+                    supports_magnetic_docking: true,
+                    trust: docking::AccessibilityTrust::Trusted,
+                    ..docking::DockStatus::default()
+                },
+            });
+            handle_dock_ui_command(DockUiCommand::ToggleCollapseToSliver, cx);
+            assert_eq!(
+                cx.global::<CompanionAppState>()
+                    .last_state
+                    .pending_recovery
+                    .as_ref()
+                    .map(|(_, r)| r.window_id),
+                Some(seed_record.window_id),
+                "R3-M2: collapsing B must NOT clear A's recovery banner"
+            );
+            handle_dock_ui_command(DockUiCommand::ToggleCollapseToSliver, cx);
+            assert_eq!(
+                cx.global::<CompanionAppState>()
+                    .last_state
+                    .pending_recovery
+                    .as_ref()
+                    .map(|(_, r)| r.window_id),
+                Some(seed_record.window_id),
+                "R3-M2: expanding B must NOT clear A's recovery banner"
+            );
+            handle_dock_ui_command(
+                DockUiCommand::Detach {
+                    restore_frame: true,
+                },
+                cx,
+            );
+            assert_eq!(
+                cx.global::<CompanionAppState>()
+                    .last_state
+                    .pending_recovery
+                    .as_ref()
+                    .map(|(_, r)| r.window_id),
+                Some(seed_record.window_id),
+                "R3-M2: detaching B must NOT clear A's recovery banner"
+            );
+        });
+        cx.run_until_parked();
+
+        let _ = std::fs::remove_file(&tmp_cfg);
     }
 }
