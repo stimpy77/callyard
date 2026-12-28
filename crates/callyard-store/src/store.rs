@@ -2411,6 +2411,47 @@ impl Store {
     /// 16-entry ring per `(conversation_id, membership_epoch)` so retrying an older marker `C1`
     /// after a newer `C2` committed returns `C1`'s original epoch (`1`, NOT `2`) and NEVER lets
     /// a delayed `C1` guidance ack suppress `C2`'s required guidance (`Astra R8-H1`, `Opus F3`).
+    /// Prunes a persisted `local_guidance_watermark` for the conversation's active/offline
+    /// membership whenever the adapter observes a different transcript generation or an in-place
+    /// transcript shrink below the recorded watermark (`Astra R25 M-1`).
+    pub fn prune_stale_local_guidance_watermark(
+        &self,
+        conversation_id: &str,
+        transcript_gen: &str,
+        transcript_size: u64,
+    ) -> Result<bool, StoreError> {
+        let clean_gen = transcript_gen.trim();
+        if clean_gen.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cur_mem_epoch: Option<i64> = tx
+            .query_row(
+                "SELECT epoch FROM memberships
+                 WHERE conversation_id = ?1 AND status IN ('active', 'offline')
+                 ORDER BY epoch DESC LIMIT 1",
+                [conversation_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(cur_mem_epoch) = cur_mem_epoch else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let stored_wm = load_local_guidance_watermark_conn(&tx, conversation_id, cur_mem_epoch)?;
+        if let Some(wm) = stored_wm
+            && (wm.transcript_gen != clean_gen || transcript_size < wm.offset)
+        {
+            let wm_key = format!("local_guidance_watermark:{conversation_id}:{cur_mem_epoch}");
+            tx.execute("DELETE FROM meta WHERE key = ?1", [&wm_key])?;
+            tx.commit()?;
+            return Ok(true);
+        }
+        tx.commit()?;
+        Ok(false)
+    }
+
     pub fn record_compaction_with_marker(
         &self,
         conversation_id: &str,
@@ -3511,6 +3552,31 @@ impl Store {
         guided_through_offset: Option<u64>,
         transcript_gen: Option<&str>,
     ) -> Result<i64, StoreError> {
+        self.ack_guidance_with_marker_and_size(
+            conversation_id,
+            membership_epoch,
+            epoch,
+            expected_marker,
+            guided_through_offset,
+            transcript_gen,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::ack_guidance_with_marker`] that additionally checks `transcript_size`
+    /// so an in-place same-inode transcript shrink drops any oversized prior watermark instead of
+    /// retaining `prev.offset.max(off)` (`Astra R25 M-1`, `Opus R25 L-1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ack_guidance_with_marker_and_size(
+        &self,
+        conversation_id: &str,
+        membership_epoch: i64,
+        epoch: i64,
+        expected_marker: Option<&str>,
+        guided_through_offset: Option<u64>,
+        transcript_gen: Option<&str>,
+        transcript_size: Option<u64>,
+    ) -> Result<i64, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row: Option<(i64, i64, i64)> = tx
@@ -3533,25 +3599,37 @@ impl Store {
             return Ok(cur_delivered);
         }
         let clean_gen = transcript_gen.map(str::trim).filter(|s| !s.is_empty());
-        if let (Some(off), Some(tgen)) = (guided_through_offset.filter(|&o| o > 0), clean_gen) {
-            let prev_wm = load_local_guidance_watermark_conn(&tx, conversation_id, cur_mem_epoch)?;
-            let next_wm = match prev_wm {
-                Some(prev) if prev.transcript_gen == tgen => LocalGuidanceWatermark {
-                    transcript_gen: tgen.to_string(),
-                    offset: prev.offset.max(off),
-                },
-                _ => LocalGuidanceWatermark {
-                    transcript_gen: tgen.to_string(),
-                    offset: off,
-                },
-            };
+        if let Some(tgen) = clean_gen {
             let wm_key = format!("local_guidance_watermark:{conversation_id}:{cur_mem_epoch}");
-            let encoded = serde_json::to_string(&next_wm)?;
-            tx.execute(
-                "INSERT INTO meta (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![wm_key, encoded],
-            )?;
+            let mut prev_wm =
+                load_local_guidance_watermark_conn(&tx, conversation_id, cur_mem_epoch)?;
+            if let Some(prev) = prev_wm.as_ref()
+                && (prev.transcript_gen != tgen
+                    || transcript_size.is_some_and(|sz| sz < prev.offset))
+            {
+                tx.execute("DELETE FROM meta WHERE key = ?1", [&wm_key])?;
+                prev_wm = None;
+            }
+            if let Some(off) = guided_through_offset.filter(|&o| o > 0)
+                && transcript_size.is_none_or(|sz| off <= sz)
+            {
+                let next_wm = match prev_wm {
+                    Some(prev) if prev.transcript_gen == tgen => LocalGuidanceWatermark {
+                        transcript_gen: tgen.to_string(),
+                        offset: prev.offset.max(off),
+                    },
+                    _ => LocalGuidanceWatermark {
+                        transcript_gen: tgen.to_string(),
+                        offset: off,
+                    },
+                };
+                let encoded = serde_json::to_string(&next_wm)?;
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![wm_key, encoded],
+                )?;
+            }
         }
         let clean_marker = expected_marker.map(str::trim).filter(|s| !s.is_empty());
         let bounded_epoch = if let Some(m) = clean_marker {

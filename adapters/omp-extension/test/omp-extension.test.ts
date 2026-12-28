@@ -3988,4 +3988,206 @@ describe("omp-extension production handler lifecycle tests (A-M11)", () => {
       fs.rmSync(sockDir, { recursive: true, force: true });
     }
   });
+
+  test("round25 audit fixes: same-inode shrink propagates broker watermark invalidation before regrowth (Astra R25 M-1)", async () => {
+    const sockDir = fs.mkdtempSync("/tmp/cyrd-omp-r25-");
+    const sockPath = path.join(sockDir, "plugin.sock");
+    const prevRt = process.env.CALLYARD_RUNTIME_DIR;
+    process.env.CALLYARD_RUNTIME_DIR = sockDir;
+
+    const compactionEpochBySid = new Map<string, number>();
+    const deliveredEpochBySid = new Map<string, number>();
+    const latestMarkerBySid = new Map<string, string>();
+    const markerEpochMap = new Map<string, number>();
+    const watermarkBySid = new Map<string, { gen: string; off: number }>();
+    const activeStreams: http.ServerResponse[] = [];
+
+    const pruneWmIfShrunk = (sid: string, gen: string | undefined, sz: number | undefined) => {
+      if (!gen || typeof sz !== "number") return;
+      const wm = watermarkBySid.get(sid);
+      if (wm && (wm.gen !== gen || sz < wm.off)) {
+        watermarkBySid.delete(sid);
+      }
+    };
+
+    const srv = http.createServer((req, res) => {
+      const urlObj = new URL(req.url || "/", "http://localhost");
+      const urlPath = urlObj.pathname;
+      if (urlPath === "/events") {
+        res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+        activeStreams.push(res);
+        return;
+      }
+      let raw = "";
+      req.on("data", (c) => (raw += c));
+      req.on("end", () => {
+        const b = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        const sid = String(b.sid ?? urlObj.searchParams.get("sid") ?? "");
+        if (urlPath === "/hello") {
+          const tgen = typeof b.transcript_gen === "string" ? b.transcript_gen : undefined;
+          const tsz = typeof b.transcript_size === "number" ? b.transcript_size : undefined;
+          pruneWmIfShrunk(sid, tgen, tsz);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              conversation_id: `conv-${sid}`,
+              attachment_id: `att-${sid}`,
+              attachment_gen: 1,
+              hook_token: `tok-${sid}`,
+              already_joined_as: "@omp",
+              membership_epoch: 1,
+            }),
+          );
+          return;
+        }
+        if (urlPath === "/record-compaction") {
+          const mk = String(b.compaction_marker ?? "");
+          const off = typeof b.line_end_offset === "number" ? b.line_end_offset : 0;
+          const gen = typeof b.transcript_gen === "string" ? b.transcript_gen : "";
+          const sz = typeof b.transcript_size === "number" ? b.transcript_size : undefined;
+          pruneWmIfShrunk(sid, gen || undefined, sz);
+          const mKey = `${sid}:1:${mk}`;
+          let ep = markerEpochMap.get(mKey) ?? 0;
+          let del = deliveredEpochBySid.get(sid) ?? 0;
+          let recorded = false;
+          if (ep === 0) {
+            ep = (compactionEpochBySid.get(sid) ?? 0) + 1;
+            compactionEpochBySid.set(sid, ep);
+            markerEpochMap.set(mKey, ep);
+            latestMarkerBySid.set(sid, mk);
+            recorded = true;
+            const wm = watermarkBySid.get(sid);
+            if (wm && off > 0 && gen && typeof sz === "number" && wm.gen === gen && sz >= wm.off && sz >= off && wm.off >= off) {
+              del = ep;
+              deliveredEpochBySid.set(sid, del);
+            }
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              compaction_epoch: ep,
+              guidance_delivered_epoch: del,
+              membership_epoch: 1,
+              recorded,
+            }),
+          );
+          return;
+        }
+        if (urlPath === "/guidance-check") {
+          const tgen = urlObj.searchParams.get("transcript_gen") ?? undefined;
+          const tszRaw = urlObj.searchParams.get("transcript_size");
+          const tsz = tszRaw !== null ? Number(tszRaw) : undefined;
+          pruneWmIfShrunk(sid, tgen, Number.isFinite(tsz) ? tsz : undefined);
+          const ep = compactionEpochBySid.get(sid) ?? 0;
+          const del = deliveredEpochBySid.get(sid) ?? 0;
+          const restore = ep > del;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              restore_guidance: restore,
+              compaction_epoch: ep,
+              guidance_delivered_epoch: del,
+              membership_epoch: 1,
+              joined: true,
+              compaction_marker: latestMarkerBySid.get(sid) ?? null,
+              guidance_text: restore ? "OMP_R25_GUIDANCE" : null,
+            }),
+          );
+          return;
+        }
+        if (urlPath === "/guidance-ack") {
+          const ep = Number(b.epoch ?? 0);
+          const off = Number(b.guided_through_offset ?? 0);
+          const gen = typeof b.transcript_gen === "string" ? b.transcript_gen : "";
+          const sz = typeof b.transcript_size === "number" ? b.transcript_size : undefined;
+          pruneWmIfShrunk(sid, gen || undefined, sz);
+          if (off > 0 && gen && (sz === undefined || off <= sz)) {
+            const prev = watermarkBySid.get(sid);
+            watermarkBySid.set(sid, {
+              gen,
+              off: prev && prev.gen === gen ? Math.max(prev.off, off) : off,
+            });
+          }
+          if (ep > 0) {
+            deliveredEpochBySid.set(sid, Math.max(deliveredEpochBySid.get(sid) ?? 0, ep));
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, guidance_delivered_epoch: deliveredEpochBySid.get(sid) ?? 0 }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+
+    await new Promise<void>((r) => srv.listen(sockPath, r));
+    const hasGuid = (res: unknown) => {
+      const msgs = ((res as { messages?: Array<{ customType?: string }> } | undefined)?.messages) ?? [];
+      return msgs.some((m) => m.customType === "callyard-guidance");
+    };
+    const mkCtx = (sid: string, sfile: string) => ({
+      hasUI: true,
+      mode: "interactive",
+      cwd: sockDir,
+      sessionManager: { getSessionId: () => sid, getSessionFile: () => sfile },
+    });
+
+    try {
+      const sid = "omp-r25-same-inode-shrink";
+      const sfile = path.join(sockDir, `${sid}.jsonl`);
+      const header = `${JSON.stringify({ type: "session", id: sid })}\n`;
+      const pad = `${JSON.stringify({ type: "message", role: "user", text: "p".repeat(950) })}\n`;
+      const c1 = `${JSON.stringify({ type: "compaction", id: "C1", summary: "first" })}\n`;
+      fs.writeFileSync(sfile, header + pad + c1);
+
+      const h1 = createOmpHarness();
+      registerCallyardOmpExtension(h1.api);
+      await h1.emit("session_start", {}, mkCtx(sid, sfile));
+      const r1 = await h1.emit("context", {
+        messages: [{ role: "custom", customType: "callyard-mail", content: "OMP_M1_C1" }],
+      });
+      expect(hasGuid(r1)).toBe(true);
+      await h1.emit("session_shutdown", { reason: "exit" });
+
+      // Shrink SAME inode in-place to header only (no pending compaction) and resume.
+      fs.truncateSync(sfile, header.length);
+      delete (globalThis as Record<symbol, unknown>)[
+        Symbol.for("dev.callyard.omp.processCompactionState.v1")
+      ];
+      const h2 = createOmpHarness();
+      registerCallyardOmpExtension(h2.api);
+      await h2.emit("session_start", {}, mkCtx(sid, sfile));
+      await h2.emit("session_shutdown", { reason: "exit" });
+
+      // Append C2 below old watermark + regrow file past old watermark.
+      const c2 = `${JSON.stringify({ type: "compaction", id: "C2", summary: "second" })}\n`;
+      const regrow = `${JSON.stringify({ type: "message", role: "user", text: "g".repeat(1300) })}\n`;
+      fs.appendFileSync(sfile, c2 + regrow);
+      delete (globalThis as Record<symbol, unknown>)[
+        Symbol.for("dev.callyard.omp.processCompactionState.v1")
+      ];
+
+      const h3 = createOmpHarness();
+      registerCallyardOmpExtension(h3.api);
+      await h3.emit("session_start", {}, mkCtx(sid, sfile));
+      const r2 = await h3.emit("context", {
+        messages: [{ role: "custom", customType: "callyard-mail", content: "OMP_M1_C2" }],
+      });
+      const r3 = await h3.emit("context", {
+        messages: [{ role: "custom", customType: "callyard-mail", content: "OMP_M2_C2" }],
+      });
+      await h3.emit("session_shutdown", { reason: "exit" });
+      expect([hasGuid(r2), hasGuid(r3)]).toEqual([true, false]);
+    } finally {
+      if (prevRt === undefined) delete process.env.CALLYARD_RUNTIME_DIR;
+      else process.env.CALLYARD_RUNTIME_DIR = prevRt;
+      for (const s of activeStreams) {
+        try { s.end(); } catch { /* ignore */ }
+      }
+      await new Promise<void>((r) => srv.close(() => r()));
+      fs.rmSync(sockDir, { recursive: true, force: true });
+    }
+  });
 });

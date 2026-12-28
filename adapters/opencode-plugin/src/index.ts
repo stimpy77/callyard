@@ -17,6 +17,7 @@ import {
   detectHarnessVersion,
   deterministicSyntheticId,
   extractCommandInvocation,
+  extractLatestCompactionCandidate,
   extractLatestCompletedCompaction,
   extractSyntheticIncomingEnvelope,
   parseSlashArgs,
@@ -932,10 +933,19 @@ export async function setupCallyardOpenCodePlugin(
           rawMsgs !== null &&
           (Array.isArray(rawMsgs) ||
             (typeof rawMsgs === "object" && Array.isArray((rawMsgs as { data?: unknown }).data)));
-        const sessObjUsable =
+        // Require actual idle/busy/outcome/status completion metadata (`Astra R25 M-2`,
+        // `Opus R25 L-4`): bare `{ id, parentID }` records carry NO evidence of idle completion!
+        const sessObjHasCompletionMeta =
           sessObj !== null &&
           typeof sessObj === "object" &&
-          ("time" in sessObj || "outcome" in sessObj || "id" in sessObj);
+          ((typeof sessObj.outcome === "string" && sessObj.outcome.trim().length > 0) ||
+            (sessObj.time !== null &&
+              typeof sessObj.time === "object" &&
+              (typeof sessObj.time.idle === "number" || typeof sessObj.time.busy === "number")) ||
+            (sessObj.status !== null &&
+              typeof sessObj.status === "object" &&
+              typeof sessObj.status.type === "string" &&
+              sessObj.status.type.trim().length > 0));
         if (!rawMsgsUsable) {
           // Context fetch rejected, timed out, or returned an unusable wrapper (`Opus R21-M1`,
           // `Astra R21-H5`, `Opus R23-M1`, `Astra R24 M-4`): treat compaction state as unknown!
@@ -943,21 +953,46 @@ export async function setupCallyardOpenCodePlugin(
           unresolvedCompactionCheck = true;
           guidanceIncluded = true;
         } else if (msgs.length > 0) {
+          const latestCandidate = extractLatestCompactionCandidate(msgs);
           syncRes = await syncCompactionFromMessages(bridge, msgs, preSyncDeadline, sessObj);
           // Concurrent `compactionSyncInFlight` timed out before examining `msgs` (`Astra R24 M-3`,
-          // `Opus R24 L-2`) OR `session.get` failed/returned unusable wrapper while `msgs` has a
-          // compaction record (`Astra R22-H3`, `Opus R23-M1`, `Astra R24 M-4`): arm fallback!
+          // `Opus R24 L-2`) OR `session.get` failed/returned incomplete metadata while `msgs` has
+          // an unguided completed compaction candidate (`Astra R22-H3`, `Opus R23-M1`, `Astra R24 M-4`,
+          // `Astra R25 M-2`, `Astra R25 M-3`): arm fallback ONLY for unguided markers and remember
+          // the candidate marker on delivery so recovery NEVER duplicates guidance!
           if (!syncRes.synced && !syncRes.detectedMarker) {
-            unresolvedCompactionCheck = true;
-            guidanceIncluded = true;
+            const candidateAlreadyGuided =
+              latestCandidate !== null &&
+              latestCandidate.completedWithSummary &&
+              hasGuidedMarker(bridge, latestCandidate.marker) &&
+              (!bridge.pendingGuidanceMarker ||
+                bridge.pendingGuidanceMarker === latestCandidate.marker);
+            if (!candidateAlreadyGuided) {
+              unresolvedCompactionCheck = true;
+              guidanceIncluded = true;
+              if (
+                latestCandidate &&
+                latestCandidate.completedWithSummary &&
+                !hasGuidedMarker(bridge, latestCandidate.marker)
+              ) {
+                localUnsyncedMarker = latestCandidate.marker;
+                guidedMarkerToClear = latestCandidate.marker;
+              }
+            }
           } else if (
-            !sessObjUsable &&
+            !sessObjHasCompletionMeta &&
             !syncRes.detectedMarker &&
-            msgs.some((m) => m && typeof m === "object" && (m as { type?: unknown }).type === "compaction")
+            latestCandidate !== null &&
+            latestCandidate.completedWithSummary &&
+            !latestCandidate.hasInlineIdleAfterCompaction
           ) {
-            syncRes.synced = false;
-            unresolvedCompactionCheck = true;
-            guidanceIncluded = true;
+            if (!hasGuidedMarker(bridge, latestCandidate.marker)) {
+              syncRes.synced = false;
+              unresolvedCompactionCheck = true;
+              guidanceIncluded = true;
+              localUnsyncedMarker = latestCandidate.marker;
+              guidedMarkerToClear = latestCandidate.marker;
+            }
           }
           if (bridge.lastMembershipEpoch > membershipEpoch) {
             membershipEpoch = bridge.lastMembershipEpoch;

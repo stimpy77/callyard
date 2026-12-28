@@ -4,11 +4,11 @@
 
 ## Resume Pointer
 
-- **Active Milestone:** `M5` — `PENDING_REVIEW` (`agy`, `pi`, `omp` & `OpenCode` Production Adapters + Full 6-Harness Live Qualification Matrix)
-- **Milestone Tag:** `milestone/m5` (`PENDING_REVIEW`; awaiting operator sign-off before starting `M6`)
+- **Active Milestone:** `M5.5` — `IN_PROGRESS` (Devin CLI Empirical Qualification, `ADR-0013` & Production Adapter)
+- **Milestone Tag:** Last approved tag `milestone/m5` (plus post-Round 25 fixes committed on `main`; Codex live requalification refresh deferred until quota reset / `M5.5` cumulative gate)
 - **Branch:** `main`
-- **Next Concrete Action:** Operator review and sign-off on `milestone/m5` ([`docs/milestones/M5-agy-pi-omp-opencode.md`](milestones/M5-agy-pi-omp-opencode.md) Review Packet, `git diff milestone/m4.5b..milestone/m5`), then proceed to `M6` ([`docs/milestones/M6-packaging-doctor-otel.md`](milestones/M6-packaging-doctor-otel.md)).
-- **Open Blockers:** None.
+- **Next Concrete Action:** Complete the 5-step empirical qualification of `devin` (`3000.18.13`) per [`docs/PROBE_PLAYBOOK.md`](PROBE_PLAYBOOK.md) §3 (`probes/m5.5/`), lock `ADR-0013`, implement the `devin` harness adapter + plugin/hooks + unit/integration tests + live qualification matrix, and run `./scripts/verify-milestone.sh m5.5`.
+- **Open Blockers:** Codex 5-hour quota paused until 03:29 AM MST (only affects cumulative `M5` live matrix refresh; does not block `M5.5` Devin CLI qualification & implementation).
 
 ## Open Operator Items
 
@@ -32,7 +32,8 @@
 | *Checkpoint* | *Post-`M4` Aside* | *Formal Midpoint Review resolved: Companion Sidebar + Menu Bar formalized in [`ADR-0012`](adr/0012-companion-sidebar-menubar-and-groups.md) & [`SIDEBAR_DESIGN_SPEC.md`](SIDEBAR_DESIGN_SPEC.md) (`M4.5a`/`M4.5b`)* | `COMPLETED` | — | — | [SIDEBAR_DESIGN_SPEC.md](SIDEBAR_DESIGN_SPEC.md) |
 | `M4.5a` | Step 4.5a | Core Hierarchical Groups (`V5`→`V6`), Operator Mailbox & Companion Sidebar / OS Menu Bar App (Phase A: `gpui-kit` Precision HUD UI, GUI Preferences, `Attention`, Composer, Inspector, 120Hz 2D Metal Traffic Canvas) | `APPROVED` | `milestone/m4.5a` | `milestone/m4`..`milestone/m4.5a` | [M4.5a-companion-core-ui-and-groups.md](milestones/M4.5a-companion-core-ui-and-groups.md) |
 | `M4.5b` | Step 4.5b | Magnetic Host Docking, `~14px` Edge Sliver, Lockstep Split-Divider, Vorssaint-Plus Layouts & Deep Focus (Phase B) | `APPROVED` | `milestone/m4.5b` | `milestone/m4.5a`..`milestone/m4.5b` | [M4.5b-magnetic-docking-and-layouts.md](milestones/M4.5b-magnetic-docking-and-layouts.md) |
-| `M5` | Step 5 | `agy`, `pi`, `omp` & OpenCode Adapters (Full 6-Harness Matrix + `tsc` + 25-Round Audit) | `PENDING_REVIEW` | `milestone/m5` | `milestone/m4.5b`..`milestone/m5` | [M5-agy-pi-omp-opencode.md](milestones/M5-agy-pi-omp-opencode.md) |
+| `M5` | Step 5 | `agy`, `pi`, `omp` & OpenCode Adapters (Full 6-Harness Matrix + `tsc` + 25-Round Audit + R25 Fixes) | `APPROVED` | `milestone/m5` | `milestone/m4.5b`..`milestone/m5` | [M5-agy-pi-omp-opencode.md](milestones/M5-agy-pi-omp-opencode.md) |
+| `M5.5` | Step 5.5 | Devin CLI (`devin`) Empirical Qualification, `ADR-0013` & Production Adapter | `IN_PROGRESS` | — | — | [M5.5-devin-cli.md](milestones/M5.5-devin-cli.md) |
 | `M6` | Step 6 | Full Installer, Self-Check, `doctor`, Upgrades, Retention & OTel | `NOT_STARTED` | — | — | [M6-packaging-doctor-otel.md](milestones/M6-packaging-doctor-otel.md) |
 | `M7` | Step 7 | Linux (`M7a`), LAN Bridge (`M7b`), Windows (`M7c`) & A2A Bridge (`M7d`) | `NOT_STARTED` | — | — | [M7-cross-platform-federation.md](milestones/M7-cross-platform-federation.md) |
 

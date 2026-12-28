@@ -293,7 +293,70 @@ interface LocalGuidanceLedgerEntry {
   transcriptGen: string;
   guidedThroughOffset: number;
   guidedMarkers?: string[];
+  pendingBrokerShrink?: {
+    transcriptGen: string;
+    maxObservedSize: number;
+  };
   updatedAt: number;
+}
+
+function getTranscriptSnapshot(
+  sessionFile: string | null,
+): { transcriptGen: string; transcriptSize: number } | null {
+  if (!sessionFile) return null;
+  try {
+    const st = fs.statSync(sessionFile);
+    if (!st.isFile() || st.size < 0) return null;
+    const dev = Number.isFinite(Number(st.dev)) ? Number(st.dev) : 0;
+    return {
+      transcriptGen: `${dev}:${Number(st.ino)}`,
+      transcriptSize: st.size,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function effectiveBrokerTranscriptSize(
+  sockPath: string,
+  sid: string,
+  snap: { transcriptGen: string; transcriptSize: number },
+): number {
+  if (!sid) return snap.transcriptSize;
+  const ledger = readLocalGuidanceLedger(sockPath);
+  const sh = ledger[sid]?.pendingBrokerShrink;
+  if (
+    sh &&
+    sh.transcriptGen === snap.transcriptGen &&
+    typeof sh.maxObservedSize === "number" &&
+    sh.maxObservedSize >= 0
+  ) {
+    return Math.min(snap.transcriptSize, sh.maxObservedSize);
+  }
+  return snap.transcriptSize;
+}
+
+function clearPendingBrokerShrink(
+  sockPath: string,
+  sid: string,
+  transcriptGen: string,
+  ackedSize: number,
+): void {
+  if (!sid) return;
+  const ledger = readLocalGuidanceLedger(sockPath);
+  const entry = ledger[sid];
+  if (!entry?.pendingBrokerShrink) return;
+  const sh = entry.pendingBrokerShrink;
+  if (sh.transcriptGen !== transcriptGen || ackedSize <= sh.maxObservedSize) {
+    delete entry.pendingBrokerShrink;
+    const hasMarkers = Array.isArray(entry.guidedMarkers) && entry.guidedMarkers.length > 0;
+    if (entry.guidedThroughOffset <= 0 && !hasMarkers) {
+      delete ledger[sid];
+    } else {
+      entry.updatedAt = Date.now();
+    }
+    writeLocalGuidanceLedger(sockPath, ledger);
+  }
 }
 
 function localGuidanceLedgerPath(sockPath: string): string {
@@ -399,11 +462,16 @@ function recordLocalGuidanceCoverage(
       }
     }
     const cappedMarkers = mergedMarkers.length > 16 ? mergedMarkers.slice(-16) : mergedMarkers;
+    const preservedShrink =
+      prev?.pendingBrokerShrink && prev.pendingBrokerShrink.transcriptGen === tGen
+        ? prev.pendingBrokerShrink
+        : undefined;
     ledger[sid] = {
       membershipEpoch: nextMem,
       transcriptGen: tGen,
       guidedThroughOffset: nextOff,
       ...(cappedMarkers.length > 0 ? { guidedMarkers: cappedMarkers } : {}),
+      ...(preservedShrink ? { pendingBrokerShrink: preservedShrink } : {}),
       updatedAt: Date.now(),
     };
     writeLocalGuidanceLedger(sockPath, ledger);
@@ -433,10 +501,25 @@ function getLocalGuidanceEntry(
       entry.guidedThroughOffset < 0 ||
       entry.guidedThroughOffset > st.size
     ) {
-      // Actively invalidate stale/shrunk ledger entries on disk so later regrowth on the same
-      // inode can NEVER resurrect an oversized watermark (`Astra R24 M-1`)!
+      // Actively invalidate stale/shrunk ledger entries on disk AND record a durable
+      // `pendingBrokerShrink` tombstone so the next broker `/hello` or `/guidance-check`
+      // prunes SQLite's `local_guidance_watermark` even if no compaction is pending yet
+      // or the file regrows while disconnected (`Astra R24 M-1`, `Astra R25 M-1`)!
       if (entry && entry.transcriptGen === tGen && entry.guidedThroughOffset > st.size) {
-        delete ledger[sid];
+        const prevMax =
+          entry.pendingBrokerShrink && entry.pendingBrokerShrink.transcriptGen === tGen
+            ? entry.pendingBrokerShrink.maxObservedSize
+            : st.size;
+        ledger[sid] = {
+          membershipEpoch: 0,
+          transcriptGen: tGen,
+          guidedThroughOffset: 0,
+          pendingBrokerShrink: {
+            transcriptGen: tGen,
+            maxObservedSize: Math.min(prevMax, st.size),
+          },
+          updatedAt: Date.now(),
+        };
         writeLocalGuidanceLedger(sockPath, ledger);
       }
       return null;
@@ -1299,6 +1382,10 @@ export default function registerCallyardOmpExtension(pi: OmpExtensionApi): void 
         : ctx.eventName === "session_switch" && ctx.reason === "new"
           ? "new"
           : ctx.reason;
+    const helloSnap = getTranscriptSnapshot(ctx.sessionFile);
+    const helloTranscriptSize = helloSnap
+      ? effectiveBrokerTranscriptSize(sockPath, ctx.sessionId, helloSnap)
+      : undefined;
     const resp = await udsJsonRequest(
       sockPath,
       "POST",
@@ -1318,6 +1405,12 @@ export default function registerCallyardOmpExtension(pi: OmpExtensionApi): void 
         endpoint_meta: collectHostEndpointMeta(),
         sandbox_mode: sandboxMode,
         permission_mode: "default",
+        ...(helloSnap && helloTranscriptSize !== undefined
+          ? {
+              transcript_gen: helloSnap.transcriptGen,
+              transcript_size: helloTranscriptSize,
+            }
+          : {}),
       },
       deadlineMs,
     );
@@ -1367,6 +1460,14 @@ export default function registerCallyardOmpExtension(pi: OmpExtensionApi): void 
     ) {
       attId = resp.body.attachment_id;
       hookToken = resp.body.hook_token;
+      if (helloSnap && helloTranscriptSize !== undefined) {
+        clearPendingBrokerShrink(
+          sockPath,
+          ctx.sessionId,
+          helloSnap.transcriptGen,
+          helloTranscriptSize,
+        );
+      }
       observerId = "";
       observerToken = "";
       const helloMemEpoch = Number(resp.body.membership_epoch ?? 0);
@@ -2235,10 +2336,19 @@ export default function registerCallyardOmpExtension(pi: OmpExtensionApi): void 
         pendingLocalGuidance = false;
       }
       if (!pendingGuidance) {
+        const chkSnap = getTranscriptSnapshot(currentCtx.sessionFile);
+        const chkEffSize = chkSnap
+          ? effectiveBrokerTranscriptSize(sockPath, boundSid, chkSnap)
+          : undefined;
+        const chkQs =
+          `sid=${encodeURIComponent(boundSid)}&att=${encodeURIComponent(boundAtt)}` +
+          (chkSnap && chkEffSize !== undefined
+            ? `&transcript_gen=${encodeURIComponent(chkSnap.transcriptGen)}&transcript_size=${chkEffSize}`
+            : "");
         const check = await udsJsonRequest(
           sockPath,
           "GET",
-          `/guidance-check?sid=${encodeURIComponent(boundSid)}&att=${encodeURIComponent(boundAtt)}`,
+          `/guidance-check?${chkQs}`,
           authHeadersFor(boundToken),
           undefined,
           deadlineMs,
@@ -2247,6 +2357,9 @@ export default function registerCallyardOmpExtension(pi: OmpExtensionApi): void 
           return strippedAny && baseMessages ? { messages: baseMessages } : undefined;
         }
         if (check && check.status === 200) {
+          if (chkSnap && chkEffSize !== undefined) {
+            clearPendingBrokerShrink(sockPath, boundSid, chkSnap.transcriptGen, chkEffSize);
+          }
           if (typeof check.body.joined === "boolean") {
             isJoinedKnown = check.body.joined;
             if (!check.body.joined) {
@@ -2446,7 +2559,9 @@ export default function registerCallyardOmpExtension(pi: OmpExtensionApi): void 
     // `Astra R11-H1`, `Astra R13-H3` Path B, `Opus R13-L4`) and persist both watermark offset and
     // known marker coverage durably to the `0600` local ledger!
     const spliceMem = toInject.membershipEpoch || currentMembershipEpoch;
-    const curTranscriptGen = getTranscriptGen(currentCtx.sessionFile);
+    const spliceSnap = getTranscriptSnapshot(currentCtx.sessionFile);
+    const curTranscriptGen = spliceSnap?.transcriptGen ?? null;
+    const curTranscriptSize = spliceSnap?.transcriptSize;
     const coveredMarkersSet = new Set<string>(pendingCompactionMarkers);
     for (const mk of unackedRecordedMarkers) {
       coveredMarkersSet.add(mk);
@@ -2536,8 +2651,16 @@ export default function registerCallyardOmpExtension(pi: OmpExtensionApi): void 
                 ? {
                     guided_through_offset: guidedThroughOffset,
                     transcript_gen: curTranscriptGen,
+                    ...(curTranscriptSize !== undefined
+                      ? { transcript_size: curTranscriptSize }
+                      : {}),
                   }
-                : {}),
+                : curTranscriptGen && curTranscriptSize !== undefined
+                  ? {
+                      transcript_gen: curTranscriptGen,
+                      transcript_size: curTranscriptSize,
+                    }
+                  : {}),
             },
             deadlineMs,
           );

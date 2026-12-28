@@ -1817,6 +1817,10 @@ pub struct PluginHelloRequest {
     pub sandbox_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_gen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_size: Option<u64>,
 }
 
 /// `POST /hello` response returning the broker-minted attachment binding token.

@@ -2517,6 +2517,8 @@ fn m2a_plugin_http_uds_auth_and_delivery() {
         harness_version: Some("2.1.354".to_string()),
         sandbox_mode: Some("sandbox-enabled".to_string()),
         permission_mode: Some("default".to_string()),
+        transcript_gen: None,
+        transcript_size: None,
     })
     .expect("json");
     let mut s_sub = UnixStream::connect(&plugin_sock).expect("connect sub");
@@ -2550,6 +2552,8 @@ fn m2a_plugin_http_uds_auth_and_delivery() {
         harness_version: Some("2.1.354".to_string()),
         sandbox_mode: Some("sandbox-enabled".to_string()),
         permission_mode: Some("default".to_string()),
+        transcript_gen: None,
+        transcript_size: None,
     })
     .expect("json");
     let mut s_hello = UnixStream::connect(&plugin_sock).expect("connect hello");
@@ -3426,6 +3430,8 @@ fn m2a_plugin_error_after_wire_sent_without_pre_enqueue_becomes_unknown() {
         harness_version: Some("2.1.354".to_string()),
         sandbox_mode: Some("sandbox-enabled".to_string()),
         permission_mode: Some("default".to_string()),
+        transcript_gen: None,
+        transcript_size: None,
     })
     .expect("json");
     let mut s = UnixStream::connect(&plugin_sock).expect("conn");

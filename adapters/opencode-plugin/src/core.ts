@@ -207,6 +207,59 @@ export interface OpenCodeSessionStatusLike {
  * `session.get` status object) and returns a stable durable `compaction_marker` that deduplicates
  * across OpenCode restarts (`O-H5`, `O-M9`, `A-H3`).
  */
+export interface CompactionCandidate {
+  marker: string;
+  compactionTs: number;
+  completedWithSummary: boolean;
+  hasInlineIdleAfterCompaction: boolean;
+}
+
+/**
+ * Extracts the latest raw compaction candidate from `messages` regardless of whether
+ * `session.get()` returned completion metadata (`Astra R25 M-2`, `Astra R25 M-3`).
+ */
+export function extractLatestCompactionCandidate(
+  messages: OpenCodeMessageLike[],
+): CompactionCandidate | null {
+  let newestCmpTs = 0;
+  let newestCmpId = "";
+  let newestCmpCompleted = false;
+  let newestCmpSummary = "";
+  let newestInlineIdleTs = 0;
+  let newestInlineIdleOutcome = "";
+
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object") continue;
+    if (msg.type === "compaction") {
+      const ts = msg.time?.created ?? 0;
+      if (typeof ts === "number" && Number.isInteger(ts) && ts > newestCmpTs) {
+        newestCmpTs = ts;
+        newestCmpId = typeof msg.id === "string" && msg.id.trim() ? msg.id.trim() : "cmp";
+        newestCmpCompleted = msg.status === "completed";
+        newestCmpSummary = typeof msg.summary === "string" ? msg.summary : "";
+      }
+    } else if (msg.type === "idle") {
+      const ts = msg.time?.created ?? msg.time?.updated ?? 0;
+      const out = typeof msg.outcome === "string" ? msg.outcome.trim() : "";
+      if (typeof ts === "number" && Number.isInteger(ts) && ts > newestInlineIdleTs && out.length > 0) {
+        newestInlineIdleTs = ts;
+        newestInlineIdleOutcome = out;
+      }
+    }
+  }
+
+  if (newestCmpTs <= 0) {
+    return null;
+  }
+  return {
+    marker: `${newestCmpId}:${newestCmpTs}`,
+    compactionTs: newestCmpTs,
+    completedWithSummary: newestCmpCompleted && newestCmpSummary.trim().length > 0,
+    hasInlineIdleAfterCompaction:
+      newestInlineIdleOutcome.length > 0 && newestInlineIdleTs >= newestCmpTs,
+  };
+}
+
 export function extractLatestCompletedCompaction(
   messages: OpenCodeMessageLike[],
   sessionRecord?: OpenCodeSessionStatusLike | null,

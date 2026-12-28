@@ -2360,20 +2360,29 @@ fn run_agy_sidecar() -> ExitCode {
                 Ok(_) => {}
             }
         }
+        // Preserve partial NDJSON line bytes across 5-second read timeouts so a stall mid-line
+        // never drops an in-flight event (`Opus R25 L-5`).
+        let mut line = String::new();
         loop {
             if !parent_alive() {
                 return ExitCode::SUCCESS;
             }
-            let mut line = String::new();
             match reader.read_line(&mut line) {
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    if line.len() > 4 * 1024 * 1024 {
+                        line.clear();
+                    }
+                }
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
+                        line.clear();
                         continue;
                     }
-                    let Ok(ev) = serde_json::from_str::<PluginOutboundEvent>(trimmed) else {
+                    let parsed = serde_json::from_str::<PluginOutboundEvent>(trimmed);
+                    line.clear();
+                    let Ok(ev) = parsed else {
                         continue;
                     };
                     let target_cid = ev

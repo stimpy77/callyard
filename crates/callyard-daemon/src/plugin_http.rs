@@ -614,6 +614,20 @@ fn handle_hello(stream: &mut UnixStream, peer: PeerCreds, broker: &Arc<Broker>, 
 
     match reg {
         Ok(r) => {
+            if let (Some(tgen), Some(tsize)) = (
+                hello
+                    .transcript_gen
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                hello.transcript_size,
+            ) {
+                let _ = broker.store().prune_stale_local_guidance_watermark(
+                    &r.conversation_id,
+                    tgen,
+                    tsize,
+                );
+            }
             let (_, _, _, membership_epoch, _) = broker
                 .store()
                 .check_guidance_with_membership(&r.conversation_id)
@@ -1300,6 +1314,21 @@ fn handle_guidance_check(
             return;
         }
     };
+    if let (Some(tgen), Some(tsize)) = (
+        query
+            .get("transcript_gen")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        query
+            .get("transcript_size")
+            .and_then(|s| s.trim().parse::<u64>().ok()),
+    ) {
+        let _ =
+            broker
+                .store()
+                .prune_stale_local_guidance_watermark(&att.conversation_id, tgen, tsize);
+    }
     match broker
         .store()
         .check_guidance_with_marker(&att.conversation_id)
@@ -1362,6 +1391,16 @@ fn parse_optional_positive_u64(
     }
 }
 
+fn parse_optional_u64(val: &serde_json::Value, field: &str) -> Result<Option<u64>, String> {
+    match val.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(n) => Ok(Some(n)),
+            _ => Err(format!("invalid `{field}`: must be a non-negative integer")),
+        },
+    }
+}
+
 struct GuidanceAckFields<'a> {
     sid: &'a str,
     att_id: &'a str,
@@ -1370,6 +1409,7 @@ struct GuidanceAckFields<'a> {
     expected_marker: Option<&'a str>,
     guided_through_offset: Option<u64>,
     transcript_gen: Option<&'a str>,
+    transcript_size: Option<u64>,
 }
 
 fn parse_guidance_ack_fields(val: &serde_json::Value) -> Result<GuidanceAckFields<'_>, String> {
@@ -1390,6 +1430,7 @@ fn parse_guidance_ack_fields(val: &serde_json::Value) -> Result<GuidanceAckField
     let expected_marker = parse_optional_non_empty_str(val, "compaction_marker")?;
     let guided_through_offset = parse_optional_positive_u64(val, "guided_through_offset")?;
     let transcript_gen = parse_optional_non_empty_str(val, "transcript_gen")?;
+    let transcript_size = parse_optional_u64(val, "transcript_size")?;
     if guided_through_offset.is_some() && transcript_gen.is_none() {
         return Err("guided_through_offset requires non-empty transcript_gen".to_string());
     }
@@ -1401,6 +1442,7 @@ fn parse_guidance_ack_fields(val: &serde_json::Value) -> Result<GuidanceAckField
         expected_marker,
         guided_through_offset,
         transcript_gen,
+        transcript_size,
     })
 }
 
@@ -1448,13 +1490,14 @@ fn handle_guidance_ack(
             return;
         }
     };
-    match broker.store().ack_guidance_with_marker(
+    match broker.store().ack_guidance_with_marker_and_size(
         &att.conversation_id,
         fields.membership_epoch,
         fields.epoch,
         fields.expected_marker,
         fields.guided_through_offset,
         fields.transcript_gen,
+        fields.transcript_size,
     ) {
         Ok(delivered) => {
             let _ = write_json_response(

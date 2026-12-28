@@ -144,6 +144,8 @@ fn plugin_hello(
         harness_version: Some("test".to_string()),
         sandbox_mode: Some("default".to_string()),
         permission_mode: Some("default".to_string()),
+        transcript_gen: None,
+        transcript_size: None,
     })
     .expect("json");
     let (status, resp) = http_req(sock, "POST", "/hello", None, Some(&body));
@@ -226,6 +228,8 @@ fn m5_pi_omp_opencode_plugin_lifecycle_delivery_and_guidance() {
             harness_version: None,
             sandbox_mode: None,
             permission_mode: None,
+            transcript_gen: None,
+            transcript_size: None,
         })
         .expect("json");
         let (st_code, _) = http_req(&psock, "POST", "/hello", None, Some(&bad));
@@ -1679,6 +1683,8 @@ fn m5_round1_audit_fixes_sidecar_ancestry_csrf_observer_reclaim_and_audit_immuta
         harness_version: Some("1.6.4".to_string()),
         sandbox_mode: None,
         permission_mode: None,
+        transcript_gen: None,
+        transcript_size: None,
     })
     .expect("json");
     let (orphan_st, orphan_body) = http_req(&psock, "POST", "/hello", None, Some(&orphan_hello));
@@ -2980,6 +2986,8 @@ fn m5_plugin_session_end_triggers_host_quit_probe_and_brb_welcome_back() {
         harness_version: Some("1.11.0".to_string()),
         sandbox_mode: Some("isolated-agent-dir".to_string()),
         permission_mode: Some("default".to_string()),
+        transcript_gen: None,
+        transcript_size: None,
     })
     .expect("json");
     let (code, body) = http_req(&psock, "POST", "/hello", None, Some(&hello));
@@ -3120,6 +3128,8 @@ fn m5_plugin_session_end_triggers_host_quit_probe_and_brb_welcome_back() {
         harness_version: Some("1.11.0".to_string()),
         sandbox_mode: Some("isolated-agent-dir".to_string()),
         permission_mode: Some("default".to_string()),
+        transcript_gen: None,
+        transcript_size: None,
     })
     .expect("json");
     let (code2, body2) = http_req(&psock, "POST", "/hello", None, Some(&hello2));
@@ -3255,6 +3265,8 @@ fn m5_round3_http_observer_end_stale_fallback_settlement_and_regressions() {
         harness_version: Some("1.11.0".to_string()),
         sandbox_mode: Some("default".to_string()),
         permission_mode: Some("default".to_string()),
+        transcript_gen: None,
+        transcript_size: None,
     })
     .expect("json");
     let (w2_code, w2_resp) = http_req(&psock, "POST", "/hello", None, Some(&w2_hello_body));
@@ -4647,6 +4659,216 @@ fn m5_r12_compaction_marker_and_local_guidance_offset_contracts() {
     assert_eq!(sc5, 200);
     assert_eq!(rc5["compaction_epoch"].as_i64(), Some(2));
     assert_eq!(rc5["guidance_delivered_epoch"].as_i64(), Some(0));
+
+    srv.shutdown();
+}
+
+#[test]
+fn m5_round25_broker_watermark_shrink_invalidation_and_size_checks() {
+    let rt = tempfile::tempdir().expect("rt");
+    let st = tempfile::tempdir().expect("st");
+    let my_pid = std::process::id();
+    let mut cfg = ServerConfig::with_dirs(rt.path().join("s"), st.path().to_path_buf());
+    let mut probe = M5MockProbe::new(my_pid);
+    probe.ancestry.insert(my_pid, 88550);
+    cfg.broker_config.operator_probe = Arc::new(probe);
+    cfg.worker_poll_interval = Duration::from_secs(600);
+    let srv = DaemonServer::start(cfg).expect("start daemon");
+    let psock = srv.plugin_sock().to_path_buf();
+    let broker = srv.broker();
+
+    let hello = plugin_hello(&psock, "pi", "pi-r25-shrink", None, None);
+    let mut att_id = hello.attachment_id;
+    let mut tok = hello.hook_token;
+
+    broker
+        .handle_request(
+            op_peer(),
+            &RpcRequest::new(
+                None,
+                CallerClaim::default(),
+                RpcMethod::JoinAs {
+                    name: Some("pi-r25".to_string()),
+                    target_session: Some("pi-r25-shrink".to_string()),
+                    reclaim: false,
+                    description: "r25 shrink watermark test".to_string(),
+                    confirmation_id: None,
+                },
+            ),
+        )
+        .into_result()
+        .expect("join pi-r25");
+
+    let post_json = |path: &str, tok: &str, body: serde_json::Value| -> (u16, serde_json::Value) {
+        let bytes = serde_json::to_vec(&body).expect("json");
+        let (code, resp) = http_req(&psock, "POST", path, Some(tok), Some(&bytes));
+        let val = serde_json::from_str(&resp).unwrap_or_else(|_| serde_json::json!({"raw": resp}));
+        (code, val)
+    };
+
+    // 1. Record & ack C1 at offset 1099 on generation `2:5`, setting broker watermark = 1099.
+    let (sc1, rc1) = post_json(
+        "/record-compaction",
+        &tok,
+        serde_json::json!({
+            "sid": "pi-r25-shrink",
+            "att": att_id,
+            "compaction_marker": "pi-tail-compact:C1",
+            "line_end_offset": 1099u64,
+            "transcript_gen": "2:5",
+            "transcript_size": 1099u64,
+        }),
+    );
+    assert_eq!(sc1, 200);
+    let mem1 = rc1["membership_epoch"].as_i64().expect("mem1");
+    assert_eq!(rc1["compaction_epoch"].as_i64(), Some(1));
+    assert_eq!(rc1["guidance_delivered_epoch"].as_i64(), Some(0));
+
+    let (sa1, _) = post_json(
+        "/guidance-ack",
+        &tok,
+        serde_json::json!({
+            "sid": "pi-r25-shrink",
+            "att": att_id,
+            "epoch": 1,
+            "membership_epoch": mem1,
+            "compaction_marker": "pi-tail-compact:C1",
+            "guided_through_offset": 1099u64,
+            "transcript_gen": "2:5",
+            "transcript_size": 1099u64,
+        }),
+    );
+    assert_eq!(sa1, 200);
+
+    // 2. `Opus R25 L-2`: /record-compaction with covered offset but MISSING `transcript_size`
+    //    MUST NOT auto-ack!
+    let (sc_nosz, rc_nosz) = post_json(
+        "/record-compaction",
+        &tok,
+        serde_json::json!({
+            "sid": "pi-r25-shrink",
+            "att": att_id,
+            "compaction_marker": "pi-tail-compact:C_NOSZ",
+            "line_end_offset": 500u64,
+            "transcript_gen": "2:5",
+        }),
+    );
+    assert_eq!(sc_nosz, 200);
+    assert_eq!(rc_nosz["compaction_epoch"].as_i64(), Some(2));
+    assert_eq!(rc_nosz["guidance_delivered_epoch"].as_i64(), Some(1));
+    let (ack_nosz_code, _) = post_json(
+        "/guidance-ack",
+        &tok,
+        serde_json::json!({
+            "sid": "pi-r25-shrink",
+            "att": att_id,
+            "epoch": 2,
+            "membership_epoch": mem1,
+            "compaction_marker": "pi-tail-compact:C_NOSZ",
+        }),
+    );
+    assert_eq!(ack_nosz_code, 200);
+
+    // 3. `Astra R25 M-1`: Same-inode shrink to 60 bytes observed on `/hello` (no compaction
+    //    pending yet) MUST prune watermark 1099 so subsequent regrowth to 1408 with C2 at offset
+    //    78 is NOT auto-acked!
+    let shrink_hello = serde_json::to_vec(&PluginHelloRequest {
+        harness: Some("pi".to_string()),
+        sid: "pi-r25-shrink".to_string(),
+        att: "att-pi-r25-shrink-2".to_string(),
+        agent_id: None,
+        cwd: Some("/tmp/ws".to_string()),
+        transcript_path: None,
+        session_file: Some("/tmp/ws/pi-r25-shrink.jsonl".to_string()),
+        previous_session_file: None,
+        start_source: Some("resume".to_string()),
+        derived_from_session_id: None,
+        endpoint_meta: None,
+        harness_version: Some("test".to_string()),
+        sandbox_mode: Some("default".to_string()),
+        permission_mode: Some("default".to_string()),
+        transcript_gen: Some("2:5".to_string()),
+        transcript_size: Some(60),
+    })
+    .expect("json");
+    let (sh_code, sh_resp) = http_req(&psock, "POST", "/hello", None, Some(&shrink_hello));
+    assert_eq!(sh_code, 200, "shrink hello failed: {sh_resp}");
+    let h2: PluginHelloResponse = serde_json::from_str(&sh_resp).expect("h2");
+    att_id = h2.attachment_id;
+    tok = h2.hook_token;
+
+    let (sc2, rc2) = post_json(
+        "/record-compaction",
+        &tok,
+        serde_json::json!({
+            "sid": "pi-r25-shrink",
+            "att": att_id,
+            "compaction_marker": "pi-tail-compact:C2",
+            "line_end_offset": 78u64,
+            "transcript_gen": "2:5",
+            "transcript_size": 1408u64,
+        }),
+    );
+    assert_eq!(sc2, 200);
+    assert_eq!(rc2["compaction_epoch"].as_i64(), Some(3));
+    assert_eq!(
+        rc2["guidance_delivered_epoch"].as_i64(),
+        Some(2),
+        "C2 after same-inode shrink+regrowth MUST NOT auto-ack: {rc2}"
+    );
+
+    // 4. `Opus R25 L-1`: Ack C2 with watermark 1200, then shrink to 400 and ack with
+    //    `transcript_size: 400` and `guided_through_offset: 300` -> watermark MUST drop to 300
+    //    (NOT retain `max(1200, 300) = 1200`), so later C3 at offset 800 with size 1500 is NOT
+    //    auto-acked!
+    let (sa2, _) = post_json(
+        "/guidance-ack",
+        &tok,
+        serde_json::json!({
+            "sid": "pi-r25-shrink",
+            "att": att_id,
+            "epoch": 3,
+            "membership_epoch": mem1,
+            "compaction_marker": "pi-tail-compact:C2",
+            "guided_through_offset": 1200u64,
+            "transcript_gen": "2:5",
+            "transcript_size": 1408u64,
+        }),
+    );
+    assert_eq!(sa2, 200);
+    let (sa_shrink, _) = post_json(
+        "/guidance-ack",
+        &tok,
+        serde_json::json!({
+            "sid": "pi-r25-shrink",
+            "att": att_id,
+            "epoch": 0,
+            "membership_epoch": mem1,
+            "guided_through_offset": 300u64,
+            "transcript_gen": "2:5",
+            "transcript_size": 400u64,
+        }),
+    );
+    assert_eq!(sa_shrink, 200);
+    let (sc3, rc3) = post_json(
+        "/record-compaction",
+        &tok,
+        serde_json::json!({
+            "sid": "pi-r25-shrink",
+            "att": att_id,
+            "compaction_marker": "pi-tail-compact:C3",
+            "line_end_offset": 800u64,
+            "transcript_gen": "2:5",
+            "transcript_size": 1500u64,
+        }),
+    );
+    assert_eq!(sc3, 200);
+    assert_eq!(rc3["compaction_epoch"].as_i64(), Some(4));
+    assert_eq!(
+        rc3["guidance_delivered_epoch"].as_i64(),
+        Some(3),
+        "C3 at offset 800 after /guidance-ack shrink to 400 MUST NOT auto-ack: {rc3}"
+    );
 
     srv.shutdown();
 }

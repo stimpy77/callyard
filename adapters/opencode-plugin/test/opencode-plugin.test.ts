@@ -3153,4 +3153,349 @@ describe("opencode-plugin production handler lifecycle tests (A-M11)", () => {
       fs.rmSync(sockDir, { recursive: true, force: true });
     }
   }, 15_000);
+
+  test("round25 audit fixes: bare {id} session metadata yields [true,false,false] (Astra R25 M-2), {data:undefined} preserves once-per-epoch suppression across fallback and recovery without blocking newer C2 (Astra R25 M-3), and sync throws still guide (Opus R25 L-2)", async () => {
+    const sockDir = fs.mkdtempSync("/tmp/cyrd-oc-r25-");
+    const sockPath = path.join(sockDir, "plugin.sock");
+    const prevRt = process.env.CALLYARD_RUNTIME_DIR;
+    process.env.CALLYARD_RUNTIME_DIR = sockDir;
+
+    const streamsBySid = new Map<string, http.ServerResponse>();
+    const compactionEpochBySid = new Map<string, number>();
+    const deliveredEpochBySid = new Map<string, number>();
+    const latestMarkerBySid = new Map<string, string>();
+    const markerEpochMap = new Map<string, number>();
+
+    const srv = http.createServer((req, res) => {
+      const urlObj = new URL(req.url || "/", "http://localhost");
+      const urlPath = urlObj.pathname;
+      if (urlPath === "/events") {
+        const sid = urlObj.searchParams.get("sid") || "";
+        res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+        streamsBySid.set(sid, res);
+        return;
+      }
+      let raw = "";
+      req.on("data", (c) => (raw += c));
+      req.on("end", () => {
+        const b = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        const sid = String(b.sid ?? urlObj.searchParams.get("sid") ?? "");
+        if (urlPath === "/hello") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              conversation_id: `conv-${sid}`,
+              attachment_id: `att-${sid}`,
+              attachment_gen: 1,
+              hook_token: `tok-${sid}`,
+              already_joined_as: "@oc",
+              membership_epoch: 1,
+            }),
+          );
+          return;
+        }
+        if (urlPath === "/record-compaction") {
+          const mk = String(b.compaction_marker ?? "");
+          const mKey = `${sid}:1:${mk}`;
+          let ep = markerEpochMap.get(mKey) ?? 0;
+          const del = deliveredEpochBySid.get(sid) ?? 0;
+          let recorded = false;
+          if (ep === 0) {
+            ep = (compactionEpochBySid.get(sid) ?? 0) + 1;
+            compactionEpochBySid.set(sid, ep);
+            markerEpochMap.set(mKey, ep);
+            latestMarkerBySid.set(sid, mk);
+            recorded = true;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              compaction_epoch: ep,
+              guidance_delivered_epoch: del,
+              membership_epoch: 1,
+              recorded,
+            }),
+          );
+          return;
+        }
+        if (urlPath === "/guidance-check") {
+          const ep = compactionEpochBySid.get(sid) ?? 0;
+          const del = deliveredEpochBySid.get(sid) ?? 0;
+          const restore = ep > del;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              restore_guidance: restore,
+              compaction_epoch: ep,
+              guidance_delivered_epoch: del,
+              membership_epoch: 1,
+              joined: true,
+              compaction_marker: latestMarkerBySid.get(sid) ?? null,
+              guidance_text: restore ? "OC_R25_GUIDANCE" : null,
+            }),
+          );
+          return;
+        }
+        if (urlPath === "/guidance-ack") {
+          const ep = Number(b.epoch ?? 0);
+          if (ep > 0) {
+            deliveredEpochBySid.set(sid, Math.max(deliveredEpochBySid.get(sid) ?? 0, ep));
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              guidance_delivered_epoch: deliveredEpochBySid.get(sid) ?? 0,
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+
+    await new Promise<void>((r) => srv.listen(sockPath, r));
+
+    const waitFor = async (cond: () => boolean, ms = 4000) => {
+      const dl = Date.now() + ms;
+      while (!cond()) {
+        if (Date.now() >= dl) throw new Error("waitFor timed out");
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    };
+    const isGuided = (text: string) =>
+      text.includes("OC_R25_GUIDANCE") || text.includes("Callyard standing guidance");
+
+    const syntheticCalls: Array<{ sessionID: string; text: string }> = [];
+    const sessionGetBehavior = new Map<string, () => unknown>();
+    const contextBehavior = new Map<string, () => unknown>();
+    const disposers: Array<() => void> = [];
+
+    const makeCtx = () => {
+      const hooks = new Map<string, (ev: Record<string, unknown>) => Promise<unknown> | unknown>();
+      const ctx: OpenCodePluginContext = {
+        session: {
+          hook: (ev, fn) => hooks.set(ev, fn),
+          get: ({ sessionID }) => {
+            const fn = sessionGetBehavior.get(sessionID);
+            const val = (fn ? fn() : { data: { id: sessionID, parentID: null } }) as
+              | OpenCodeSessionRecord
+              | { data?: OpenCodeSessionRecord }
+              | null;
+            return Promise.resolve(val);
+          },
+          context: ({ sessionID }) => {
+            const fn = contextBehavior.get(sessionID);
+            const val = (fn ? fn() : { data: [] }) as
+              | OpenCodeMessageRecord[]
+              | { data?: OpenCodeMessageRecord[] }
+              | null;
+            return Promise.resolve(val);
+          },
+          async synthetic(args) {
+            syntheticCalls.push({ sessionID: args.sessionID, text: args.text });
+            return { id: args.id };
+          },
+        },
+        command: { transform: async () => {} },
+        tool: { hook: () => {} },
+      };
+      return { ctx, hooks };
+    };
+
+    const pushMail = (sid: string, idx: number) => {
+      streamsBySid.get(sid)?.write(
+        `${JSON.stringify({
+          delivery_id: `dlv-${sid}-${idx}`,
+          attempt_id: `att-${sid}-${idx}`,
+          short_id: `m${idx}a`,
+          text: `callyard @pi #m${idx}a type 1: mail ${idx}`,
+          envelope_sha256: String(idx).repeat(64).slice(0, 64),
+          restore_guidance: false,
+          compaction_epoch: 0,
+          membership_epoch: 1,
+        })}\n`,
+      );
+    };
+
+    try {
+      const inst = makeCtx();
+      disposers.push(await setupCallyardOpenCodePlugin(inst.ctx));
+
+      // Case 1 (`Astra R25 M-2`): bare `{ id, parentID }` session metadata on Mail #1, then
+      // restored idle metadata on Mail #2 and Mail #3 -> MUST be `[true, false, false]`!
+      {
+        const sid = "ses_r25_m2";
+        const c1Msgs = [
+          {
+            id: "cmp-m2-1",
+            type: "compaction",
+            status: "completed",
+            summary: "Compacted summary M2",
+            time: { created: 200 },
+          },
+        ];
+        contextBehavior.set(sid, () => ({ data: [] }));
+        sessionGetBehavior.set(sid, () => ({ data: { id: sid, parentID: null } }));
+        await inst.hooks.get("context")!({ sessionID: sid, messages: [] });
+        await waitFor(() => streamsBySid.has(sid));
+
+        contextBehavior.set(sid, () => ({ data: c1Msgs }));
+        pushMail(sid, 1);
+        await waitFor(() => syntheticCalls.filter((c) => c.sessionID === sid).length >= 1);
+        // Broker must NOT have falsely registered C1 without idle proof yet.
+        expect(compactionEpochBySid.get(sid) ?? 0).toBe(0);
+
+        // Restore idle completion metadata before Mail #2 and Mail #3.
+        sessionGetBehavior.set(sid, () => ({
+          data: {
+            id: sid,
+            parentID: null,
+            outcome: "succeeded",
+            time: { created: 100, updated: 205, busy: 200, idle: 205 },
+          },
+        }));
+        pushMail(sid, 2);
+        await waitFor(() => syntheticCalls.filter((c) => c.sessionID === sid).length >= 2);
+        pushMail(sid, 3);
+        await waitFor(() => syntheticCalls.filter((c) => c.sessionID === sid).length >= 3);
+
+        const flags = syntheticCalls.filter((c) => c.sessionID === sid).map((c) => isGuided(c.text));
+        expect(flags).toEqual([true, false, false]);
+        expect(compactionEpochBySid.get(sid)).toBe(1);
+        expect(deliveredEpochBySid.get(sid)).toBe(1);
+      }
+
+      // Case 2 (`Astra R25 M-3` Repro 1): Mail #1 normally acks C1, then `{ data: undefined }` on
+      // Mail #2 and Mail #3 -> `[true, false, false]`, AND a genuinely newer C2 under
+      // `{ data: undefined }` STILL guides once (`[true, false]`)!
+      {
+        const sid = "ses_r25_m3_already_acked";
+        const c1Msgs = [
+          {
+            id: "cmp-m3a-1",
+            type: "compaction",
+            status: "completed",
+            summary: "C1 summary",
+            time: { created: 200 },
+          },
+        ];
+        contextBehavior.set(sid, () => ({ data: [] }));
+        sessionGetBehavior.set(sid, () => ({
+          data: {
+            id: sid,
+            parentID: null,
+            outcome: "succeeded",
+            time: { created: 100, updated: 205, busy: 200, idle: 205 },
+          },
+        }));
+        await inst.hooks.get("context")!({ sessionID: sid, messages: [] });
+        await waitFor(() => streamsBySid.has(sid));
+
+        contextBehavior.set(sid, () => ({ data: c1Msgs }));
+        pushMail(sid, 1);
+        await waitFor(() => syntheticCalls.filter((c) => c.sessionID === sid).length >= 1);
+        await waitFor(() => deliveredEpochBySid.get(sid) === 1);
+
+        // Now return `{ data: undefined }` on Mail #2 and Mail #3 for identical C1.
+        sessionGetBehavior.set(sid, () => ({ data: undefined }));
+        pushMail(sid, 2);
+        await waitFor(() => syntheticCalls.filter((c) => c.sessionID === sid).length >= 2);
+        pushMail(sid, 3);
+        await waitFor(() => syntheticCalls.filter((c) => c.sessionID === sid).length >= 3);
+
+        // Now append genuinely newer C2 while `{ data: undefined }` continues -> guides ONCE!
+        contextBehavior.set(sid, () => ({
+          data: [
+            ...c1Msgs,
+            {
+              id: "cmp-m3a-2",
+              type: "compaction",
+              status: "completed",
+              summary: "C2 summary",
+              time: { created: 300 },
+            },
+          ],
+        }));
+        pushMail(sid, 4);
+        await waitFor(() => syntheticCalls.filter((c) => c.sessionID === sid).length >= 4);
+        pushMail(sid, 5);
+        await waitFor(() => syntheticCalls.filter((c) => c.sessionID === sid).length >= 5);
+
+        const flags = syntheticCalls.filter((c) => c.sessionID === sid).map((c) => isGuided(c.text));
+        expect(flags).toEqual([true, false, false, true, false]);
+      }
+
+      // Case 3 (`Astra R25 M-3` Repro 2): Transient `{ data: undefined }` on Mail #1 followed by
+      // recovery on Mail #2 and Mail #3 -> `[true, false, false]` AND broker settles `(1, 1)`!
+      {
+        const sid = "ses_r25_m3_recovery";
+        const c1Msgs = [
+          {
+            id: "cmp-m3b-1",
+            type: "compaction",
+            status: "completed",
+            summary: "C1 recovery",
+            time: { created: 200 },
+          },
+        ];
+        contextBehavior.set(sid, () => ({ data: [] }));
+        sessionGetBehavior.set(sid, () => ({ data: { id: sid, parentID: null } }));
+        await inst.hooks.get("context")!({ sessionID: sid, messages: [] });
+        await waitFor(() => streamsBySid.has(sid));
+
+        contextBehavior.set(sid, () => ({ data: c1Msgs }));
+        sessionGetBehavior.set(sid, () => ({ data: undefined }));
+        pushMail(sid, 1);
+        await waitFor(() => syntheticCalls.filter((c) => c.sessionID === sid).length >= 1);
+
+        sessionGetBehavior.set(sid, () => ({
+          data: {
+            id: sid,
+            parentID: null,
+            outcome: "succeeded",
+            time: { created: 100, updated: 205, busy: 200, idle: 205 },
+          },
+        }));
+        pushMail(sid, 2);
+        await waitFor(() => syntheticCalls.filter((c) => c.sessionID === sid).length >= 2);
+        pushMail(sid, 3);
+        await waitFor(() => syntheticCalls.filter((c) => c.sessionID === sid).length >= 3);
+
+        const flags = syntheticCalls.filter((c) => c.sessionID === sid).map((c) => isGuided(c.text));
+        expect(flags).toEqual([true, false, false]);
+        expect(compactionEpochBySid.get(sid)).toBe(1);
+        expect(deliveredEpochBySid.get(sid)).toBe(1);
+      }
+
+      // Case 4 (`Opus R25 L-2`): Synchronous throw from `ctx.session.context` -> Mail #1 still guides!
+      {
+        const sid = "ses_r25_sync_throw";
+        contextBehavior.set(sid, () => ({ data: [] }));
+        sessionGetBehavior.set(sid, () => ({ data: { id: sid, parentID: null } }));
+        await inst.hooks.get("context")!({ sessionID: sid, messages: [] });
+        await waitFor(() => streamsBySid.has(sid));
+
+        contextBehavior.set(sid, () => {
+          throw new Error("boom sync context");
+        });
+        pushMail(sid, 1);
+        await waitFor(() => syntheticCalls.filter((c) => c.sessionID === sid).length >= 1);
+        const calls = syntheticCalls.filter((c) => c.sessionID === sid);
+        expect(isGuided(calls[0]!.text)).toBe(true);
+      }
+    } finally {
+      for (const d of disposers) d();
+      if (prevRt === undefined) delete process.env.CALLYARD_RUNTIME_DIR;
+      else process.env.CALLYARD_RUNTIME_DIR = prevRt;
+      for (const s of streamsBySid.values()) {
+        try { s.end(); } catch { /* ignore */ }
+      }
+      await new Promise<void>((r) => srv.close(() => r()));
+      fs.rmSync(sockDir, { recursive: true, force: true });
+    }
+  }, 15_000);
 });
