@@ -296,6 +296,14 @@ pub struct CallerClaim {
     /// Advisory agent-supplied `--from` flag, always ignored by broker auth (tested for rejection).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spoofed_from: Option<String>,
+    /// Transient, RAM-only Antigravity LS address relayed strictly from a ticket-verified `agy`
+    /// root CLI call (NEVER logged, NEVER persisted to SQLite, `O-M5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_ls_address: Option<String>,
+    /// Transient, RAM-only Antigravity CSRF token relayed strictly from a ticket-verified `agy`
+    /// root CLI call (NEVER logged, NEVER persisted to SQLite, `O-M5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_csrf_token: Option<String>,
 }
 
 /// Deserializes an explicit JSON `null` as `Some(None)`, an omitted field (via `#[serde(default)]`)
@@ -582,6 +590,7 @@ pub enum RpcMethod {
         native_session_id: String,
         attachment_id: String,
         epoch: i64,
+        membership_epoch: i64,
     },
     ObserveDelivery {
         delivery_id: String,
@@ -757,6 +766,20 @@ pub enum RpcMethod {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
     },
+    /// Correlates completion of an outgoing authorized/relayed Callyard tool call (`A-M7`)
+    /// from a post-tool hook (`PostToolUse` / `tool_result` / `execute.after`) while updating
+    /// attachment execution state in a single UDS round-trip.
+    CorrelateToolResult {
+        harness: String,
+        native_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachment_id: Option<String>,
+        tool_use_id: String,
+        outcome: String,
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+    },
     /// Outside-operator-only enrollment or revocation of the signed `CallyardCompanion.app`
     /// bundle (`ADR-0012` §4, `M4.5a-01`).
     CompanionTrust {
@@ -876,6 +899,21 @@ pub enum RpcMethod {
         msg_id: String,
         #[serde(default)]
         dismiss: bool,
+    },
+    /// Durably claims at most ONE eligible `FailedRetryable` delivery (committed `attempting`
+    /// behind the dispatch barrier before native handoff) so `agy` `PreInvocation` can render an
+    /// honest next-turn fallback envelope while keeping live-push failure visible (`M5-01`, `O-H2`, `A-H1`).
+    CheckPendingFallbackMail {
+        harness: String,
+        native_session_id: String,
+    },
+    /// Confirms that a previously claimed `agy` `PreInvocation` next-turn fallback delivery finished
+    /// its turn on `Stop`, transitioning `attempting -> accepted` while preserving `last_error` (`O-H2`, `A-H1`).
+    ConfirmAgyFallback {
+        harness: String,
+        native_session_id: String,
+        delivery_id: String,
+        attempt_id: String,
     },
 }
 
@@ -1241,11 +1279,17 @@ pub enum RpcResult {
     CompactionRecorded {
         conversation_id: String,
         compaction_epoch: i64,
+        #[serde(default)]
+        membership_epoch: i64,
     },
     GuidanceCheck {
         restore_guidance: bool,
         compaction_epoch: i64,
         guidance_delivered_epoch: i64,
+        #[serde(default)]
+        membership_epoch: i64,
+        #[serde(default)]
+        is_joined: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guidance_text: Option<String>,
     },
@@ -1409,6 +1453,27 @@ pub enum RpcResult {
         read_at: Option<i64>,
         dismissed_at: Option<i64>,
     },
+    PendingFallbackMail {
+        items: Vec<PendingFallbackMailItem>,
+    },
+    FallbackConfirmed {
+        delivery_id: String,
+        status: DeliveryStatus,
+    },
+}
+
+/// Honest next-turn fallback mail entry durably claimed (`attempting`) for `agy` `PreInvocation`
+/// after a live-push failure (`M5-01`, `O-H2`, `A-H1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingFallbackMailItem {
+    pub delivery_id: String,
+    pub attempt_id: String,
+    pub short_id: String,
+    pub sender_label: String,
+    pub rendered_text: String,
+    pub envelope_sha256: String,
+    pub last_error: String,
+    pub attempts: u32,
 }
 
 /// Decision submitted via `ConfirmDecision` (`ADR-0012` §5).
@@ -1722,9 +1787,12 @@ impl BrbRunView {
 // Claude Code HTTP-over-UDS plugin payloads (`ADR-0006`, `ADR-0009`)
 // ---------------------------------------------------------------------------
 
-/// `POST /hello` body sent by Claude Code's `in-session-plugin` on `session.start`.
+/// `POST /hello` body sent by harness plugins/extensions (`claude`, `pi`, `omp`, `opencode`, `agy`)
+/// on session start/switch (`ADR-0006`, `ADR-0009`, `ADR-0010`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginHelloRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
     pub sid: String,
     pub att: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1733,6 +1801,16 @@ pub struct PluginHelloRequest {
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_session_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_meta: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1749,9 +1827,15 @@ pub struct PluginHelloResponse {
     pub attachment_id: String,
     pub attachment_gen: i64,
     pub hook_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub already_joined_as: Option<String>,
+    #[serde(default)]
+    pub membership_epoch: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reclaim_candidate: Option<ReclaimCandidate>,
 }
 
-/// NDJSON event streamed from `GET /events` to Claude Code's `in-session-plugin`.
+/// NDJSON event streamed from `GET /events` to harness plugins/extensions/sidecars.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginOutboundEvent {
     pub delivery_id: String,
@@ -1761,6 +1845,16 @@ pub struct PluginOutboundEvent {
     pub envelope_sha256: String,
     pub restore_guidance: bool,
     pub compaction_epoch: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_marker: Option<String>,
+    #[serde(default)]
+    pub membership_epoch: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance_text: Option<String>,
+    /// Target native conversation/session ID (used by global multi-conversation bridges such as
+    /// Antigravity App's plugin sidecar so `/clear` and new conversations route cleanly, `O-M7`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_native_session_id: Option<String>,
 }
 
 /// `POST /ack` body sent by Claude Code's `in-session-plugin` after `$.prompt.submit`.

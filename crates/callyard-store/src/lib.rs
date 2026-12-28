@@ -28,10 +28,11 @@ pub use m45a_store::{
 };
 pub use migrations::{DEFAULT_RETENTION_DAYS, DurabilityReport, SCHEMA_VERSION, StoreConfig};
 pub use store::{
-    AttachmentRecord, ClaimedDelivery, CreateMessageParams, CreatedMessage,
-    DEFAULT_BROADCAST_TTL_SECS, DEFAULT_CALL_TICKET_TTL_SECS, DEFAULT_CONFIRMATION_TTL_SECS,
-    DEFAULT_EVENT_TTL_SECS, DEFAULT_GONE_AFTER_DAYS, DEFAULT_IDEMPOTENCY_TTL_SECS, DeliveryLane,
-    DeliveryRecord, IdempotentOutcome, InboxPage, JoinedOutcome, MembershipRecord, PauseOutcome,
-    RateLimitPolicy, RecordedReply, RecoveryReport, RegisterSessionParams, RegisteredAttachment,
-    ResumeOutcome, SessionEndOutcome, ShownMessageRecord, Store, TicketConsumeResult,
+    AttachmentRecord, ClaimedDelivery, CompactionMarkerOutcome, CreateMessageParams,
+    CreatedMessage, DEFAULT_BROADCAST_TTL_SECS, DEFAULT_CALL_TICKET_TTL_SECS,
+    DEFAULT_CONFIRMATION_TTL_SECS, DEFAULT_EVENT_TTL_SECS, DEFAULT_GONE_AFTER_DAYS,
+    DEFAULT_IDEMPOTENCY_TTL_SECS, DeliveryLane, DeliveryRecord, IdempotentOutcome, InboxPage,
+    JoinedOutcome, MembershipRecord, PauseOutcome, RateLimitPolicy, RecordedReply, RecoveryReport,
+    RegisterSessionParams, RegisteredAttachment, ResumeOutcome, SessionEndOutcome,
+    ShownMessageRecord, Store, TicketConsumeResult,
 };

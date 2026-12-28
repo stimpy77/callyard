@@ -1,0 +1,11 @@
+{
+  "command": "callyard",
+  "args": ["hook", "agy", "sidecar"],
+  "restart_policy": "on-failure",
+  "display_name": "Callyard Bridge",
+  "description": "Local UDS bridge delivering idle Callyard peer mail into this Antigravity CLI session via agentapi send-message (never --as-user).",
+  "has_web_ui": false,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  }
+}

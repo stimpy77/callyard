@@ -721,6 +721,254 @@ pub fn extract_callyard_argv(
     Some(rest)
 }
 
+/// Detects whether `command` invokes `callyard` / `cyrd` (or `expected_callyard_bin`) in ANY
+/// command position — including env-prefixed (`FOO=bar callyard ...`), `env ... callyard ...`,
+/// shell wrappers (`sh -c 'callyard ...'`, `eval 'callyard ...'`), or compound (`echo hi && callyard ...`)
+/// forms — so `PreToolUse` guards DENY smuggled/evasive invocations instead of returning `Ignore` (`O-H1`).
+///
+/// Returns `false` for clean offline `--doc` / `--help` / `--version` invocations and for plain
+/// mentions inside non-callyard arguments (e.g. `echo "callyard docs"`).
+pub fn command_invokes_callyard_anywhere(
+    command: &str,
+    expected_callyard_bin: Option<&Path>,
+) -> bool {
+    command_invokes_callyard_anywhere_depth(command, expected_callyard_bin, 0)
+}
+
+#[allow(clippy::too_many_lines)]
+fn command_invokes_callyard_anywhere_depth(
+    command: &str,
+    expected_callyard_bin: Option<&Path>,
+    depth: usize,
+) -> bool {
+    if depth > 3 {
+        // Fail conservatively on abnormally deep nested eval/subshell wrappers mentioning callyard (`Opus LOW`).
+        let lower = command.to_ascii_lowercase();
+        return lower.contains("callyard") || lower.contains("cyrd");
+    }
+    let clean = strip_benign_trailing_stderr_merge(command);
+    if let Some(tokens) = split_shell_words(clean)
+        && tokens
+            .first()
+            .is_some_and(|b| is_callyard_bin_token(b, expected_callyard_bin))
+        && tokens.get(1).is_some_and(|sub| {
+            matches!(sub.as_str(), "--doc" | "-h" | "--help" | "-V" | "--version")
+                || sub.starts_with("--doc=")
+        })
+    {
+        return false;
+    }
+
+    // Split on shell command separators outside quotes so `VAR=x callyard ...`,
+    // `a && callyard ...`, `$(callyard ...)`, etc. are all inspected at command position.
+    let mut segments: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            cur.push(ch);
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                cur.push(ch);
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+                continue;
+            }
+            if ch == '"' {
+                in_double = false;
+            }
+            if ch == '$' && chars.peek() == Some(&'(') {
+                chars.next();
+                segments.push(std::mem::take(&mut cur));
+                continue;
+            }
+            if ch == '`' {
+                segments.push(std::mem::take(&mut cur));
+                continue;
+            }
+            cur.push(ch);
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                cur.push(ch);
+            }
+            '"' => {
+                in_double = true;
+                cur.push(ch);
+            }
+            ';' | '|' | '&' | '\n' | '\r' | '(' | ')' | '`' => {
+                segments.push(std::mem::take(&mut cur));
+            }
+            '$' if chars.peek() == Some(&'(') => {
+                chars.next();
+                segments.push(std::mem::take(&mut cur));
+            }
+            other => cur.push(other),
+        }
+    }
+    if !cur.trim().is_empty() {
+        segments.push(cur);
+    }
+
+    for seg in segments {
+        if let Some(toks) = split_shell_words(seg.trim())
+            && !toks.is_empty()
+        {
+            let mut ti = 0usize;
+            while ti < toks.len() {
+                let w = toks[ti].as_str();
+                if w.contains('=') && !w.starts_with('-') && !w.starts_with('/') {
+                    ti += 1;
+                    continue;
+                }
+                if matches!(w, "env" | "command" | "exec" | "nohup" | "time" | "builtin") {
+                    ti += 1;
+                    while ti < toks.len() {
+                        let next = toks[ti].as_str();
+                        if next == "-S" {
+                            if let Some(split_arg) = toks.get(ti + 1)
+                                && command_invokes_callyard_anywhere_depth(
+                                    split_arg,
+                                    expected_callyard_bin,
+                                    depth + 1,
+                                )
+                            {
+                                return true;
+                            }
+                            ti += 2;
+                        } else if next == "-u" || next == "-C" {
+                            ti += 2;
+                        } else if next.starts_with('-')
+                            || (next.contains('=') && !next.starts_with('/'))
+                        {
+                            ti += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if is_callyard_bin_token(w, expected_callyard_bin) {
+                    return true;
+                }
+                // Inspect `eval <cmd>` and `sh/bash/zsh/dash -c/-ec/-lc/... <cmd>` subshell payloads (`Opus LOW`).
+                let base = Path::new(w)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(w);
+                if base == "eval" {
+                    let inner = toks[ti + 1..].join(" ");
+                    if command_invokes_callyard_anywhere_depth(
+                        &inner,
+                        expected_callyard_bin,
+                        depth + 1,
+                    ) {
+                        return true;
+                    }
+                } else if matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh") {
+                    let mut j = ti + 1;
+                    while j < toks.len() {
+                        let flag = toks[j].as_str();
+                        let is_c_flag = flag.starts_with('-')
+                            && !flag.starts_with("--")
+                            && flag.len() >= 2
+                            && flag[1..].chars().all(|c| c.is_ascii_alphabetic())
+                            && flag[1..].contains('c');
+                        if is_c_flag {
+                            if let Some(inner) = toks.get(j + 1)
+                                && command_invokes_callyard_anywhere_depth(
+                                    inner,
+                                    expected_callyard_bin,
+                                    depth + 1,
+                                )
+                            {
+                                return true;
+                            }
+                            break;
+                        }
+                        if !flag.starts_with('-') {
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                break;
+            }
+            continue;
+        }
+
+        let words: Vec<&str> = seg.split_whitespace().collect();
+        let mut idx = 0usize;
+        while idx < words.len() {
+            let w = words[idx].trim_matches(|c| c == '"' || c == '\'');
+            if w.is_empty() {
+                idx += 1;
+                continue;
+            }
+            if w.contains('=') && !w.starts_with('-') && !w.starts_with('/') {
+                idx += 1;
+                continue;
+            }
+            if matches!(w, "env" | "command" | "exec" | "nohup" | "time" | "builtin") {
+                idx += 1;
+                while idx < words.len() {
+                    let next = words[idx].trim_matches(|c| c == '"' || c == '\'');
+                    if next == "-u" || next == "-C" || next == "-S" {
+                        idx += 2;
+                    } else if next.starts_with('-')
+                        || (next.contains('=') && !next.starts_with('/'))
+                    {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if is_callyard_bin_token(w, expected_callyard_bin) {
+                return true;
+            }
+            break;
+        }
+    }
+    false
+}
+
+fn is_callyard_bin_token(bin: &str, expected_callyard_bin: Option<&Path>) -> bool {
+    if bin == "callyard" || bin == "cyrd" {
+        return true;
+    }
+    if bin.contains('/') {
+        let p = Path::new(bin);
+        if p.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n == "callyard" || n == "cyrd")
+        {
+            return true;
+        }
+        if expected_callyard_bin.is_some_and(|expected| {
+            p == expected
+                || std::fs::canonicalize(p)
+                    .ok()
+                    .zip(std::fs::canonicalize(expected).ok())
+                    .is_some_and(|(a, b)| a == b)
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Minimal POSIX single-quote shell escaping (safe against all metacharacters and newlines).
 pub fn shell_quote_single(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);

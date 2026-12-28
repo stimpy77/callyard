@@ -534,6 +534,10 @@ pub fn format_safe_resume_cmd(harness: &str, native_id: &str) -> String {
     match h {
         "claude" => format!("claude --resume {quoted_id}"),
         "codex" => format!("codex resume {quoted_id}"),
+        "agy" => format!("agy --resume {quoted_id}"),
+        "pi" => format!("pi --session {quoted_id}"),
+        "omp" => format!("omp --resume {quoted_id}"),
+        "opencode" => format!("opencode --session {quoted_id}"),
         other => format!("{other} resume {quoted_id}"),
     }
 }

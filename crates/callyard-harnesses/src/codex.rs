@@ -1164,6 +1164,7 @@ mod tests {
             rendered_envelope_sha256: "abc123".to_string(),
             restore_guidance,
             compaction_epoch: i64::from(restore_guidance),
+            compaction_marker: None,
             guidance_text: restore_guidance.then(|| crate::STANDING_GUIDANCE.to_string()),
             endpoint_meta: serde_json::json!({ "app_server_sock": sock.to_string_lossy() }),
         }

@@ -90,12 +90,32 @@ impl BrokerClient {
     }
 
     /// Reads any single-use `PreToolUse` call ticket injected into the Bash environment by
-    /// Claude's outside-sandbox `PreToolUse` hook (`ADR-0008`).
+    /// outside-sandbox `PreToolUse` hooks (`ADR-0008`). When a ticket is present inside a live
+    /// `agy` root session, also relays transient RAM-only `ANTIGRAVITY_LS_ADDRESS` /
+    /// `ANTIGRAVITY_CSRF_TOKEN` values over authenticated UDS (daemon stores them strictly in
+    /// RAM-only `AgyCredentialVault` after ticket verification — NEVER written to SQLite, `O-M5`).
     pub fn caller_claim_from_env() -> CallerClaim {
+        let call_ticket = env::var("CALLYARD_CALL_TICKET")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let (agy_ls_address, agy_csrf_token) = if call_ticket.is_some() {
+            (
+                env::var("ANTIGRAVITY_LS_ADDRESS")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                env::var("ANTIGRAVITY_CSRF_TOKEN")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            )
+        } else {
+            (None, None)
+        };
         CallerClaim {
-            call_ticket: env::var("CALLYARD_CALL_TICKET")
-                .ok()
-                .filter(|s| !s.is_empty()),
+            call_ticket,
+            agy_ls_address,
+            agy_csrf_token,
             ..CallerClaim::default()
         }
     }

@@ -41,7 +41,7 @@ echo "==> [1/8] Empty/uncompleted future gates must fail closed (isolated + cumu
 EMPTY_FIX="$TMP_WORK/empty"
 mkdir -p "$EMPTY_FIX/scripts"
 cp scripts/verify-milestone.sh "$EMPTY_FIX/scripts/verify-milestone.sh"
-for fn in check_m1a check_m1b check_m2a check_m2b check_m3 check_m4; do
+for fn in check_m1a check_m1b check_m2a check_m2b check_m3 check_m4 check_m45a check_m45b check_m5; do
   if out="$(run_verifier_fn "$EMPTY_FIX" "$fn" 2>&1)"; then
     die "unexpected isolated pass on empty repo for $fn"
   fi
@@ -50,7 +50,7 @@ for fn in check_m1a check_m1b check_m2a check_m2b check_m3 check_m4; do
   pass_msg "isolated fail [$fn on empty repo]: $fail_line"
 done
 
-for fn in check_m5 check_m6 check_m7a check_m7b check_m7c check_m7d; do
+for fn in check_m6 check_m7a check_m7b check_m7c check_m7d; do
   if out="$(run_verifier_fn "$ROOT_DIR" "$fn" 2>&1)"; then
     die "unexpected isolated pass on untouched repo for $fn"
   fi
@@ -59,12 +59,12 @@ for fn in check_m5 check_m6 check_m7a check_m7b check_m7c check_m7d; do
   pass_msg "isolated fail [$fn]: $fail_line"
 done
 
-if out="$("${BASH:-/bin/bash}" ./scripts/verify-milestone.sh m5 2>&1)"; then
-  die "unexpected cumulative pass for ./scripts/verify-milestone.sh m5 on pre-M5 repo"
+if out="$("${BASH:-/bin/bash}" ./scripts/verify-milestone.sh m6 2>&1)"; then
+  die "unexpected cumulative pass for ./scripts/verify-milestone.sh m6 on pre-M6 repo"
 fi
 fail_line="$(printf '%s\n' "$out" | grep '^FAIL:' | tail -n 1 || true)"
-[[ -n "$fail_line" ]] || die "cumulative failure for m5 produced no FAIL: diagnostic (output was: $out)"
-pass_msg "cumulative fail [verify-milestone.sh m5]: $fail_line"
+[[ -n "$fail_line" ]] || die "cumulative failure for m6 produced no FAIL: diagnostic (output was: $out)"
+pass_msg "cumulative fail [verify-milestone.sh m6]: $fail_line"
 
 echo "==> [2/6] Building realistic non-stub M1a + M1b passing fixture in disposable temp dir"
 FIX="$TMP_WORK/fixture"
@@ -2666,5 +2666,487 @@ if out="$(run_verifier_fn "$M45B_LEAK" "check_evidence_redacted" 2>&1)"; then
   die "M4.5b unredacted personal path leak UNEXPECTEDLY PASSED!"
 fi
 pass_msg "M4.5b redaction leak rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
+
+echo "==> [M5] validate_m5_live_results_json strict 14-way provenance, zero-skip bun & closed-matrix mutation tests"
+M5_FIX="$TMP_WORK/m5-fixture"
+rm -rf "$M5_FIX"
+mkdir -p \
+  "$M5_FIX/scripts" \
+  "$M5_FIX/crates/demo/src" \
+  "$M5_FIX/docs/evidence/M5" \
+  "$M5_FIX/target/release" \
+  "$M5_FIX/probes/m5" \
+  "$M5_FIX/adapters/pi-extension/src" \
+  "$M5_FIX/adapters/omp-extension/src" \
+  "$M5_FIX/adapters/opencode-plugin/src" \
+  "$M5_FIX/adapters/agy-plugin/skills/callyard" \
+  "$M5_FIX/adapters/agy-plugin/sidecars/callyard-bridge"
+
+cp scripts/verify-milestone.sh "$M5_FIX/scripts/verify-milestone.sh"
+cp probes/m5/live-6-harness-matrix.py "$M5_FIX/probes/m5/live-6-harness-matrix.py"
+
+printf '[workspace]\n' > "$M5_FIX/Cargo.toml"
+printf 'version = 3\n' > "$M5_FIX/Cargo.lock"
+printf '[package]\nname="demo"\n' > "$M5_FIX/crates/demo/Cargo.toml"
+printf 'pub fn demo() {}\n' > "$M5_FIX/crates/demo/src/lib.rs"
+printf 'fake-m5-callyard-bin\n' > "$M5_FIX/target/release/callyard"
+printf '# m5 common\n' > "$M5_FIX/probes/m5/_common.py"
+printf 'export default function pi() {}\n' > "$M5_FIX/adapters/pi-extension/src/index.ts"
+printf 'export const piCore = 1;\n' > "$M5_FIX/adapters/pi-extension/src/core.ts"
+printf 'export default function omp() {}\n' > "$M5_FIX/adapters/omp-extension/src/index.ts"
+printf 'export const ompCore = 1;\n' > "$M5_FIX/adapters/omp-extension/src/core.ts"
+printf 'export default function oc() {}\n' > "$M5_FIX/adapters/opencode-plugin/src/index.ts"
+printf 'export const ocCore = 1;\n' > "$M5_FIX/adapters/opencode-plugin/src/core.ts"
+printf '{"name":"callyard"}\n' > "$M5_FIX/adapters/agy-plugin/plugin.json"
+printf '{"callyard":{}}\n' > "$M5_FIX/adapters/agy-plugin/hooks.json"
+printf '# callyard skill\n' > "$M5_FIX/adapters/agy-plugin/skills/callyard/SKILL.md"
+printf '{"command":"callyard"}\n' > "$M5_FIX/adapters/agy-plugin/sidecars/callyard-bridge/sidecar.json"
+
+python3 - "$M5_FIX" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+fix = Path(sys.argv[1])
+def sha(rel):
+    return hashlib.sha256((fix / rel).read_bytes()).hexdigest()
+
+h_rust = hashlib.sha256()
+for p in sorted([fix / "Cargo.toml", fix / "Cargo.lock", fix / "crates/demo/Cargo.toml", fix / "crates/demo/src/lib.rs"]):
+    h_rust.update(p.relative_to(fix).as_posix().encode("utf-8"))
+    h_rust.update(b"\x00")
+    h_rust.update(p.read_bytes())
+    h_rust.update(b"\x00")
+
+prov = {
+    "run_id": "m5-fixture-001",
+    "timestamp_utc": "2026-12-27T04:00:00Z",
+    "callyard_bin_sha256": sha("target/release/callyard"),
+    "rust_sources_sha256": h_rust.hexdigest(),
+    "probe_script_sha256": sha("probes/m5/live-6-harness-matrix.py"),
+    "m5_common_sha256": sha("probes/m5/_common.py"),
+    "pi_extension_index_sha256": sha("adapters/pi-extension/src/index.ts"),
+    "pi_extension_core_sha256": sha("adapters/pi-extension/src/core.ts"),
+    "omp_extension_index_sha256": sha("adapters/omp-extension/src/index.ts"),
+    "omp_extension_core_sha256": sha("adapters/omp-extension/src/core.ts"),
+    "opencode_plugin_index_sha256": sha("adapters/opencode-plugin/src/index.ts"),
+    "opencode_plugin_core_sha256": sha("adapters/opencode-plugin/src/core.ts"),
+    "agy_plugin_json_sha256": sha("adapters/agy-plugin/plugin.json"),
+    "agy_hooks_json_sha256": sha("adapters/agy-plugin/hooks.json"),
+    "agy_skill_md_sha256": sha("adapters/agy-plugin/skills/callyard/SKILL.md"),
+    "agy_sidecar_json_sha256": sha("adapters/agy-plugin/sidecars/callyard-bridge/sidecar.json"),
+    "operator_profiles_unchanged": True,
+}
+records = [
+    {
+        "case_id": "m5-live-pi-full-matrix",
+        "harness": "pi",
+        "version": "1.11.0",
+        "status": "pass",
+        "evidence_file": "docs/evidence/M5/live-6-harness-matrix.md",
+        "observations": {
+            **prov,
+            "pi_node_executable_verified_live": True,
+            "pi_tmux_host_captured": True,
+            "joined_ok": True,
+            "idle_delivery_accepted": True,
+            "ticketed_reply_verified": True,
+            "incoming_hook_correlated": True,
+            "outgoing_tool_call_correlated": True,
+            "live_slash_command_verified": True,
+            "operator_gating_denied_live": True,
+            "busy_delivery_verified": True,
+            "pause_held_verified": True,
+            "resume_released_and_delivered": True,
+            "click_to_focus_verified": True,
+            "service_restart_recovery_verified": True,
+            "two_window_single_receiver_fence": True,
+            "two_window_reclaim_blocked_while_second_window_open": True,
+            "two_window_live_observer_switch_detach_unblocks_reclaim": True,
+            "subagent_worker_rejected_affirmatively": True,
+            "brb_planned_restart_resume_note_handback": True,
+            "post_compaction_guidance_restored_and_acked": True,
+            "clear_new_reclaim_verified": True,
+            "offline_resume_cmd_fallback": True,
+        },
+    },
+    {
+        "case_id": "m5-live-omp-full-matrix",
+        "harness": "omp",
+        "version": "omp/19.8.14",
+        "status": "pass",
+        "evidence_file": "docs/evidence/M5/live-6-harness-matrix.md",
+        "observations": {
+            **prov,
+            "omp_registered_and_tmux_host_captured": True,
+            "joined_ok": True,
+            "idle_delivery_and_ticketed_reply": True,
+            "incoming_hook_correlated": True,
+            "outgoing_tool_call_correlated": True,
+            "in_process_task_subagent_blocked_affirmatively": True,
+            "live_slash_command_verified": True,
+            "operator_gating_denied_live": True,
+            "busy_delivery_verified": True,
+            "pause_held_verified": True,
+            "resume_released_and_delivered": True,
+            "click_to_focus_verified": True,
+            "service_restart_recovery_verified": True,
+            "two_window_single_receiver_fence": True,
+            "omp_second_window_autofork_stays_unjoined": True,
+            "brb_planned_restart_resume_note_handback": True,
+            "post_compaction_guidance_restored_and_acked": True,
+            "clear_new_reclaim_verified": True,
+            "offline_resume_cmd_fallback": True,
+        },
+    },
+    {
+        "case_id": "m5-live-opencode-full-matrix",
+        "harness": "opencode",
+        "version": "opencode v2.6.7",
+        "status": "pass",
+        "evidence_file": "docs/evidence/M5/live-6-harness-matrix.md",
+        "observations": {
+            **prov,
+            "third_party_serve_unauth_401": True,
+            "opencode_registered_and_tmux_host_captured": True,
+            "slash_command_registered_zero_mcp": True,
+            "joined_ok": True,
+            "live_slash_command_verified": True,
+            "operator_gating_denied_live": True,
+            "live_slash_error_visible_verified": True,
+            "synthetic_delivery_and_ticketed_reply": True,
+            "deterministic_synthetic_id_and_correlation": True,
+            "outgoing_tool_call_correlated": True,
+            "opencode_broker_state_idle_after_turn": True,
+            "busy_delivery_verified": True,
+            "subagent_parent_id_blocked_affirmatively": True,
+            "fork_excluded_and_unjoined": True,
+            "opencode_new_session_isolated_unjoined": True,
+            "pause_held_verified": True,
+            "resume_released_and_delivered": True,
+            "service_restart_recovery_verified": True,
+            "click_to_focus_verified": True,
+            "two_window_single_receiver_fence": True,
+            "all_opencode_servers_unauth_401": True,
+            "brb_planned_restart_resume_note_handback": True,
+            "serve_1_port_closed": True,
+            "restart_recovery_and_compaction_guidance_on_mail_1": True,
+            "opencode_guidance_debounced_mail_2": True,
+            "serve_2_port_closed": True,
+            "offline_resume_cmd_fallback": True,
+        },
+    },
+    {
+        "case_id": "m5-live-agy-full-matrix",
+        "harness": "agy",
+        "version": "1.6.4",
+        "status": "pass",
+        "evidence_file": "docs/evidence/M5/live-6-harness-matrix.md",
+        "observations": {
+            **prov,
+            "agy_plugin_validate_strict_passed": True,
+            "agy_shipped_plugin_loaded_verbatim": True,
+            "preinvocation_slash_rc": 3,
+            "preinvocation_slash_unjoined_acl_intercept": True,
+            "agy_session_registered_via_shipped_plugin": True,
+            "agy_tmux_host_captured": True,
+            "agy_joined_ok": True,
+            "pause_held_verified": True,
+            "live_push_failure_kept_visible": True,
+            "durable_single_envelope_fallback_reached_model_and_confirmed": True,
+            "agy_pretool_ticket_minted_live": True,
+            "outgoing_tool_call_correlated": True,
+            "agy_csrf_absent_from_sqlite": True,
+            "agy_live_agentapi_push_accepted": True,
+            "agy_live_reply_verified": True,
+            "agy_stop_system_message_correlated": True,
+            "agy_tui_pane_inspected_after_push": True,
+            "agy_tui_title_banner_behavior": "silent_system_message_wake_no_title_banner",
+            "agy_tui_rendered_wake_response": True,
+            "busy_delivery_verified": True,
+            "agy_cross_harness_peer_roundtrip_replied": True,
+            "agy_private_mail_acl_403_verified": True,
+            "preinvocation_slash_joined_zero_token_intercept": True,
+            "operator_gating_denied_live": True,
+            "agy_no_stale_slash_replay_on_agentapi_wakeup": True,
+            "agy_subagent_blocked_affirmatively": True,
+            "agy_compaction_checkpoint_guidance_restored_and_acked": True,
+            "click_to_focus_verified": True,
+            "agy_service_restart_recovery_verified": True,
+            "agy_two_window_single_receiver_fence": True,
+            "agy_brb_planned_restart_resume_note_handback": True,
+            "agy_clear_fresh_session_unjoined": True,
+            "agy_hook_max_ms": 42.5,
+            "agy_hook_within_150ms": True,
+            "offline_resume_cmd_fallback": True,
+            "daemon_down_fail_open_ms": 5.1,
+            "daemon_down_within_150ms": True,
+            "agy_db_safe_cleanup_all_zero": True,
+            "agy_preexisting_conversations_intact": True,
+            "agy_settings_guard_clean": True,
+        },
+    },
+    {
+        "case_id": "m5-live-six-harness-cross-delivery-and-requalification",
+        "harness": "all-6",
+        "version": "claude=2.1.358; codex=codex-cli 0.180.0; agy=1.6.4; pi=1.11.0; omp=omp/19.8.14; opencode=opencode v2.6.7",
+        "status": "pass",
+        "evidence_file": "docs/evidence/M5/live-6-harness-matrix.md",
+        "observations": {
+            **prov,
+            "daemon_zero_tcp_listening_ports": True,
+            "daemon_down_fail_open_ms": {"claude": 5.0, "codex": 4.8, "agy": 4.9},
+            "daemon_down_used_real_callyard_command": True,
+            "all_hooks_daemon_down_within_150ms": True,
+            "ts_adapter_stalled_hook_ms": {
+                "pi": {"session_start_20mb_stalled": 122.1, "context_stalled": 121.0, "tool_call_stalled": 120.5, "tool_result_stalled": 120.8},
+                "omp": {"session_start_20mb_stalled": 121.8, "context_stalled": 120.9, "tool_call_unrelated_20mb": 0.4, "tool_call_stalled": 121.2, "tool_result_stalled": 120.9},
+                "opencode": {"hello_stalled": 121.4, "record_compaction_stalled": 120.7, "context_stalled": 122.5, "execute_before_stalled": 121.3, "execute_after_stalled": 121.0},
+            },
+            "ts_adapter_stalled_hook_hits": {
+                "pi": {"session_start_20mb_stalled": 1, "context_stalled": 1, "tool_call_stalled": 1, "tool_result_stalled": 1},
+                "omp": {"session_start_20mb_stalled": 1, "context_stalled": 1, "tool_call_stalled": 1, "tool_result_stalled": 1},
+                "opencode": {"hello_stalled": 1, "record_compaction_stalled": 1, "context_stalled": 1, "execute_before_stalled": 1, "execute_after_stalled": 1},
+            },
+            "ts_adapter_stalled_hook_within_150ms": True,
+            "unjoined_static_cost": {
+                "claude_mcp_servers": 0,
+                "claude_command_bytes": 177,
+                "codex_mcp_servers": 0,
+                "codex_skill_chars": 319,
+                "agy_mcp_servers": 0,
+                "agy_skill_chars": 791,
+                "pi_mcp_servers": 0,
+                "pi_register_command_count": 1,
+                "omp_mcp_servers": 0,
+                "omp_register_command_count": 1,
+                "opencode_mcp_servers": 0,
+                "opencode_command_registered": True,
+                "ts_system_prompt_mutations": 0,
+                "claude_unjoined_startup_turns": 0,
+                "pi_unjoined_startup_turns": 0,
+                "omp_unjoined_startup_turns": 0,
+            },
+            "unjoined_static_cost_measured": True,
+            "claude_requal_proof": {
+                "idle_verified_before_send": True,
+                "autonomous_computed": True,
+                "retries_used": 0,
+                "in_reply_to_matched": True,
+                "native_route_matched": True,
+                "ticket_consumed_for_reply": True,
+            },
+            "claude_upgraded_live_idle_push_and_reply": True,
+            "claude_upgraded_live_requalified": True,
+            "claude_config_guard_clean": True,
+            "codex_requal_proof": {
+                "idle_verified_before_send": True,
+                "autonomous_computed": True,
+                "retries_used": 0,
+                "in_reply_to_matched": True,
+                "native_route_matched": True,
+                "relay_matched_reply": True,
+            },
+            "codex_upgraded_live_idle_push_and_reply": True,
+            "codex_upgraded_live_requalified": True,
+            "codex_profile_guard_clean": True,
+            "live_cross_harness_pi_to_omp_roundtrip_replied": True,
+            "live_cross_harness_omp_to_opencode_roundtrip_replied": True,
+            "private_mail_acl_403_verified": True,
+            "omp_private_mail_acl_403_verified": True,
+            "opencode_private_mail_acl_403_verified": True,
+            "opencode_cross_server_auth_401_and_port_closed": True,
+            "operator_watch_snapshot_works": True,
+        },
+    },
+]
+ev = fix / "docs" / "evidence" / "M5"
+(ev / "live-results.json").write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
+ver_map = {
+    "claude": "2.1.358",
+    "codex": "codex-cli 0.180.0",
+    "agy": "1.6.4",
+    "pi": "1.11.0",
+    "omp": "omp/19.8.14",
+    "opencode": "opencode v2.6.7",
+}
+import ast
+probe_src = (fix / "probes/m5/live-6-harness-matrix.py").read_text(encoding="utf-8")
+tree = ast.parse(probe_src)
+fn_ns = {"Any": object, "json": json}
+for node in tree.body:
+    if isinstance(node, ast.FunctionDef) and node.name in ("_yn", "build_dynamic_capability_table", "render_m5_markdown_report"):
+        mod = ast.Module(body=[node], type_ignores=[])
+        ast.fix_missing_locations(mod)
+        exec(compile(mod, "live-6-harness-matrix.py", "exec"), fn_ns)
+md = fn_ns["render_m5_markdown_report"](
+    "m5-fixture-001",
+    "2026-12-27T04:00:00Z",
+    True,
+    prov,
+    ver_map,
+    records,
+)
+(ev / "live-6-harness-matrix.md").write_text(md, encoding="utf-8")
+PY
+
+run_verifier_fn "$M5_FIX" "validate_m5_live_results_json docs/evidence/M5/live-results.json docs/evidence/M5 0 m6" >/dev/null \
+  || die "complete M5 fixture (post-M5 historical mode) should have PASSED!"
+pass_msg "complete M5 fixture PASSED (post-M5 historical mode)"
+
+out="$(run_verifier_fn "$M5_FIX" "validate_m5_live_results_json docs/evidence/M5/live-results.json docs/evidence/M5 1 m5" 2>&1)" \
+  || die "M5 matching 14-way provenance fixture should have PASSED! Output: $out"
+echo "$out" | grep -Fq "M5 live 14-way provenance verified:" \
+  || die "M5 matching provenance failed to print verified line! Output: $out"
+pass_msg "M5 matching 14-way provenance fixture PASSED"
+
+if out="$(CALLYARD_SKIP_M5_PROVENANCE=1 run_verifier_fn "$M5_FIX" "validate_m5_live_results_json docs/evidence/M5/live-results.json docs/evidence/M5 1 m5" 2>&1)"; then
+  die "M5 CALLYARD_SKIP_M5_PROVENANCE env bypass UNEXPECTEDLY PASSED!"
+fi
+pass_msg "M5 env bypass rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
+
+# Verify zero-skip Bun parser rejects real multiline skipped-test output (`A-M11`, `Astra L1`)
+if out="$(run_verifier_fn "$M5_FIX" 'verify_bun_test_output_zero_skip adapters/pi-extension 5 "$(printf " 5 pass\n 1 skip\n 0 fail\n")"' 2>&1)"; then
+  die "Bun skipped test output UNEXPECTEDLY PASSED!"
+fi
+printf '%s\n' "$out" | grep -Fq "reported skipped/todo tests" \
+  || die "Bun skipped-test fixture failed for wrong reason (expected skipped/todo diagnostic): $out"
+pass_msg "Bun zero-skip gate rejected skipped test: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
+
+assert_m5_mutation_fails() {
+  local name="$1"
+  local enforce_flag="$2"
+  local mut_py="$3"
+  local copy="$TMP_WORK/m5-mut-$name"
+  rm -rf "$copy"
+  cp -R "$M5_FIX" "$copy"
+  (cd "$copy" && python3 -c "$mut_py")
+  if out="$(run_verifier_fn "$copy" "validate_m5_live_results_json docs/evidence/M5/live-results.json docs/evidence/M5 $enforce_flag m5" 2>&1)"; then
+    die "M5 MUTATION '$name' UNEXPECTEDLY PASSED!"
+  fi
+  local fail_line
+  fail_line="$(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1 || true)"
+  [[ -n "$fail_line" ]] || die "M5 MUTATION '$name' failed without FAIL: diagnostic (output was: $out)"
+  pass_msg "M5 mutation rejected [$name]: $fail_line"
+}
+
+assert_m5_mutation_fails "stale-callyard-bin-sha" 1 \
+  'open("target/release/callyard","wb").write(b"rebuilt-bin\n")'
+assert_m5_mutation_fails "stale-rust-sources-sha" 1 \
+  'open("crates/demo/src/lib.rs","a").write("// changed\n")'
+assert_m5_mutation_fails "stale-probe-script-sha" 1 \
+  'open("probes/m5/live-6-harness-matrix.py","a").write("# tampered\n")'
+assert_m5_mutation_fails "stale-pi-index-sha" 1 \
+  'open("adapters/pi-extension/src/index.ts","a").write("// tampered\n")'
+assert_m5_mutation_fails "stale-pi-core-sha" 1 \
+  'open("adapters/pi-extension/src/core.ts","a").write("// tampered\n")'
+assert_m5_mutation_fails "stale-agy-hooks-sha" 1 \
+  'open("adapters/agy-plugin/hooks.json","w").write("{\"tampered\":true}\n")'
+assert_m5_mutation_fails "stale-agy-sidecar-sha" 1 \
+  'open("adapters/agy-plugin/sidecars/callyard-bridge/sidecar.json","w").write("{\"tampered\":true}\n")'
+assert_m5_mutation_fails "missing-case-5" 0 \
+  'import json; p="docs/evidence/M5/live-results.json"; d=json.load(open(p))[:-1]; json.dump(d,open(p,"w"))'
+assert_m5_mutation_fails "operator-profiles-drifted" 0 \
+  'import json; p="docs/evidence/M5/live-results.json"; d=json.load(open(p)); d[0]["observations"]["operator_profiles_unchanged"]=False; json.dump(d,open(p,"w"))'
+assert_m5_mutation_fails "agy-hook-over-150ms" 0 \
+  'import json; p="docs/evidence/M5/live-results.json"; d=json.load(open(p)); d[3]["observations"]["agy_hook_max_ms"]=151.2; json.dump(d,open(p,"w"))'
+assert_m5_mutation_fails "agy-live-agentapi-push-false" 0 \
+  'import json; p="docs/evidence/M5/live-results.json"; d=json.load(open(p)); d[3]["observations"]["agy_live_agentapi_push_accepted"]=False; json.dump(d,open(p,"w"))'
+assert_m5_mutation_fails "agy-slash-rc-bool-spoof" 0 \
+  'import json; p="docs/evidence/M5/live-results.json"; d=json.load(open(p)); d[3]["observations"]["preinvocation_slash_rc"]=True; json.dump(d,open(p,"w"))'
+assert_m5_mutation_fails "agy-cleanup-false" 0 \
+  'import json; p="docs/evidence/M5/live-results.json"; d=json.load(open(p)); d[3]["observations"]["agy_db_safe_cleanup_all_zero"]=False; json.dump(d,open(p,"w"))'
+assert_m5_mutation_fails "agy-tui-title-banner-behavior-invalid" 0 \
+  'import json; p="docs/evidence/M5/live-results.json"; d=json.load(open(p)); d[3]["observations"]["agy_tui_title_banner_behavior"]="not_observed"; json.dump(d,open(p,"w"))'
+assert_m5_mutation_fails "daemon-tcp-listener-opened" 0 \
+  'import json; p="docs/evidence/M5/live-results.json"; d=json.load(open(p)); d[4]["observations"]["daemon_zero_tcp_listening_ports"]=False; json.dump(d,open(p,"w"))'
+assert_m5_mutation_fails "claude-daemon-down-over-150ms" 0 \
+  'import json; p="docs/evidence/M5/live-results.json"; d=json.load(open(p)); d[4]["observations"]["daemon_down_fail_open_ms"]["claude"]=200.0; json.dump(d,open(p,"w"))'
+assert_m5_mutation_fails "ts-adapter-stalled-over-150ms" 0 \
+  'import json; p="docs/evidence/M5/live-results.json"; d=json.load(open(p)); d[4]["observations"]["ts_adapter_stalled_hook_ms"]["pi"]["session_start_20mb_stalled"]=210.0; json.dump(d,open(p,"w"))'
+assert_m5_mutation_fails "failing-capability-table-cell" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("PASS (pi.sendMessage)", "FAIL (pi.sendMessage)", 1))'
+assert_m5_mutation_fails "missing-capability-table-header" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("Full 6-Harness Capability Table", "Summary"))'
+assert_m5_mutation_fails "removed-all-6-capability-rows" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); lines=[l for l in p.read_text().splitlines() if not l.strip().startswith("| `")]; p.write_text("\n".join(lines)+"\n")'
+assert_m5_mutation_fails "missing-single-capability-row" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); lines=[l for l in p.read_text().splitlines() if not l.strip().startswith("| `opencode`")]; p.write_text("\n".join(lines)+"\n")'
+assert_m5_mutation_fails "wrong-capability-table-version" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("| `pi` | `1.11.0` |", "| `pi` | `9.9.9` |"))'
+assert_m5_mutation_fails "removed-11th-capability-cell" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("| [M5-LIVE] `pi.registerCommand` (1), 0 unjoined startup turns, 0 prompt mutations, 0 MCP/tools; [M1b-BASELINE] API `system_sha256` delta=0 |\n| `omp`", "|\n| `omp`"))'
+assert_m5_mutation_fails "mismatched-all6-aggregate-version" 0 \
+  'import json; p="docs/evidence/M5/live-results.json"; d=json.load(open(p)); d[4]["version"]=d[4]["version"].replace("pi=1.11.0","pi=9.9.9"); json.dump(d,open(p,"w"))'
+assert_m5_mutation_fails "removed-markdown-observation-json-blocks" 0 \
+  'import pathlib, re; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(re.sub(r"```json.*?```", "", p.read_text(), flags=re.S))'
+assert_m5_mutation_fails "ts-stalled-zero-hits-disconnected" 0 \
+  'import json; p="docs/evidence/M5/live-results.json"; d=json.load(open(p)); d[4]["observations"]["ts_adapter_stalled_hook_hits"]["pi"]["tool_result_stalled"]=0; json.dump(d,open(p,"w"))'
+assert_m5_mutation_fails "removed-requalified-versions-table" 0 \
+  'import pathlib, re; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(re.sub(r"## Requalified Harness Versions.*?(?=## Full 6-Harness)", "", p.read_text(), flags=re.S))'
+assert_m5_mutation_fails "duplicate-contradictory-md-obs-block" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); txt=p.read_text(); p.write_text(txt.replace("## Live Case Verdicts\n\n", "## Live Case Verdicts\n\n### `m5-live-pi-full-matrix` — `PASS`\n```json\n{\"spoof\": true}\n```\n\n", 1))'
+assert_m5_mutation_fails "bool-int-spoof-in-md-obs-block" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("\"joined_ok\": true", "\"joined_ok\": 1", 1))'
+assert_m5_mutation_fails "missing-unjoined-static-cost-dict" 0 \
+  'import json, pathlib; p="docs/evidence/M5/live-results.json"; d=json.load(open(p)); d[4]["observations"].pop("unjoined_static_cost", None); json.dump(d,open(p,"w")); mp=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); mp.write_text(mp.read_text().replace("unjoined_static_cost", "removed_cost"))'
+assert_m5_mutation_fails "md-heading-pass-to-fail" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("### `m5-live-pi-full-matrix` — `PASS`", "### `m5-live-pi-full-matrix` — `FAIL`", 1))'
+assert_m5_mutation_fails "md-capability-startup-turns-0-to-17" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("0 unjoined startup turns", "17 unjoined startup turns", 1))'
+assert_m5_mutation_fails "md-capability-claude-bytes-177-to-977" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("(177 B)", "(977 B)", 1))'
+assert_m5_mutation_fails "md-capability-pi-register-cmd-1-to-5" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("`pi.registerCommand` (1)", "`pi.registerCommand` (5)", 1))'
+assert_m5_mutation_fails "md-stray-fail-heading-without-json" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("### `m5-live-pi-full-matrix` — `PASS`", "### `m5-live-pi-full-matrix` — `PASS`\n\n### `m5-live-pi-full-matrix` — `FAIL`", 1))'
+assert_m5_mutation_fails "md-header-profiles-unchanged-false" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("`ProfileWatchdog`):** `True`", "`ProfileWatchdog`):** `False`", 1))'
+assert_m5_mutation_fails "md-claude-retries-0-to-1" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("CC_LIVE_221; retries=0)", "CC_LIVE_221; retries=1)", 1))'
+assert_m5_mutation_fails "md-codex-retries-0-to-97" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("CDX_LIVE_224; retries=0)", "CDX_LIVE_224; retries=97)", 1))'
+assert_m5_mutation_fails "md-wrong-header-binary-digest" 0 \
+  'import pathlib, re; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(re.sub(r"(\*\*Binary SHA-256 \(`target/release/callyard`\):\*\*\s*`)[0-9a-f]{64}`", r"\g<1>" + "0"*64 + "`", p.read_text(), count=1))'
+assert_m5_mutation_fails "md-pi-idle-pass-to-na-skipped" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("[M5-LIVE] PASS (pi.sendMessage)", "[M5-LIVE] N/A (skipped)", 1))'
+assert_m5_mutation_fails "md-opencode-registered-to-unregistered" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("PASS (registered)", "PASS (unregistered)", 1))'
+assert_m5_mutation_fails "md-duplicate-emphasized-pass-heading" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("### `m5-live-pi-full-matrix` — `PASS`", "### `m5-live-pi-full-matrix` — `PASS`\n\n### **m5-live-pi-full-matrix** — PASS", 1))'
+assert_m5_mutation_fails "md-indented-dup-heading" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("### `m5-live-pi-full-matrix` — `PASS`", "### `m5-live-pi-full-matrix` — `PASS`\n\n  ### **m5-live-pi-full-matrix** — SKIPPED", 1))'
+assert_m5_mutation_fails "md-alt-bullet-binary-digest" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("## Requalified Harness Versions", "* **Binary SHA-256 (`target/release/callyard`):** `" + "0"*64 + "`\n\n## Requalified Harness Versions", 1))'
+assert_m5_mutation_fails "md-swapped-idle-busy-columns" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("| Live Idle Push (`accepted`) | Live Busy Delivery |", "| Live Busy Delivery | Live Idle Push (`accepted`) |", 1))'
+assert_m5_mutation_fails "md-wrong-pi-case-version" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("- **Harness:** `pi` (`1.11.0`)", "- **Harness:** `pi` (`9.9.9`)", 1))'
+assert_m5_mutation_fails "md-dup-json-key-contradictory" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("\"joined_ok\": true,", "\"joined_ok\": false,\n  \"joined_ok\": true,", 1))'
+assert_m5_mutation_fails "md-extra-json-obs-block" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text() + "\n```json\n{\"extra_contradiction\": false}\n```\n")'
+assert_m5_mutation_fails "missing-canonical-renderer-fails-closed" 0 \
+  'import pathlib; p=pathlib.Path("probes/m5/live-6-harness-matrix.py"); p.write_text(p.read_text().replace("def render_m5_markdown_report(", "def renamed_renderer("))'
+assert_m5_mutation_fails "md-crlf-newlines" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_bytes(p.read_bytes().replace(b"\n", b"\r\n"))'
+assert_m5_mutation_fails "md-substituted-run-id" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("`m5-fixture-001`", "`m5-forged-999`", 1))'
+assert_m5_mutation_fails "md-substituted-timestamp" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5/live-6-harness-matrix.md"); p.write_text(p.read_text().replace("`2026-12-27T04:00:00Z`", "`2026-12-27T05:00:00Z`", 1))'
+assert_m5_mutation_fails "json-mismatched-run-id-across-cases" 0 \
+  'import json; p="docs/evidence/M5/live-results.json"; d=json.load(open(p)); d[1]["observations"]["run_id"]="m5-mismatch-999"; json.dump(d,open(p,"w"))'
+assert_m5_mutation_fails "agy-clear-isolation-false" 0 \
+  'import json; p="docs/evidence/M5/live-results.json"; d=json.load(open(p)); d[3]["observations"]["agy_clear_fresh_session_unjoined"]=False; json.dump(d,open(p,"w"))'
+assert_m5_mutation_fails "opencode-new-session-isolation-false" 0 \
+  'import json; p="docs/evidence/M5/live-results.json"; d=json.load(open(p)); d[2]["observations"]["opencode_new_session_isolated_unjoined"]=False; json.dump(d,open(p,"w"))'
+
+M5_LEAK="$TMP_WORK/m5-redaction-leak"
+rm -rf "$M5_LEAK"
+cp -R "$M5_FIX" "$M5_LEAK"
+printf '\nleaked path: /Users/bob/private/callyard-m5.log\n' >> "$M5_LEAK/docs/evidence/M5/live-6-harness-matrix.md"
+if out="$(run_verifier_fn "$M5_LEAK" "check_evidence_redacted" 2>&1)"; then
+  die "M5 unredacted personal path leak UNEXPECTEDLY PASSED!"
+fi
+pass_msg "M5 redaction leak rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
 
 echo "==> All verifier regression tests PASSED!"

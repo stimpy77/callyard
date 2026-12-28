@@ -3705,21 +3705,886 @@ PY
   check_evidence_redacted
 }
 
+validate_m5_live_results_json() {
+  local json_path="$1"
+  local ev_dir="$2"
+  local enforce_bin_sha="${3:-0}"
+  local target_ms="${4:-m5}"
+
+  validate_live_results_json "$json_path" "$ev_dir" 5
+
+  python3 - "$json_path" "$ev_dir" "$enforce_bin_sha" "$target_ms" <<'PY' || fail "M5 live evidence validation failed"
+import hashlib, json, math, os, re, sys
+from pathlib import Path
+
+json_path, ev_dir, enforce_bin_sha, target_ms = sys.argv[1:5]
+def die(msg: str) -> None:
+    print(f"FAIL: M5 {msg}", file=sys.stderr)
+    sys.exit(1)
+
+for env_key in ("CALLYARD_SKIP_BIN_SHA_MATCH", "CALLYARD_SKIP_M5_PROVENANCE"):
+    if os.environ.get(env_key):
+        die(f"forbidden provenance bypass env var set: {env_key}")
+
+def _strict_no_dup_pairs_hook(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            die(f"duplicate JSON object key rejected: {k!r}")
+        obj[k] = v
+    return obj
+
+try:
+    data = json.loads(
+        Path(json_path).read_text(encoding="utf-8"),
+        object_pairs_hook=_strict_no_dup_pairs_hook,
+    )
+except SystemExit:
+    raise
+except Exception as exc:
+    die(f"failed to parse M5 live-results.json cleanly: {exc}")
+if not isinstance(data, list) or len(data) != 5:
+    die(f"expected exactly 5 M5 live cases, got {len(data) if isinstance(data, list) else type(data).__name__}")
+
+expected_cases = {
+    "m5-live-pi-full-matrix": "pi",
+    "m5-live-omp-full-matrix": "omp",
+    "m5-live-opencode-full-matrix": "opencode",
+    "m5-live-agy-full-matrix": "agy",
+    "m5-live-six-harness-cross-delivery-and-requalification": "all-6",
+}
+by_id = {}
+for rec in data:
+    cid = rec.get("case_id")
+    if cid not in expected_cases:
+        die(f"unexpected M5 case_id: {cid!r}")
+    if cid in by_id:
+        die(f"duplicate M5 case_id: {cid!r}")
+    if rec.get("harness") != expected_cases[cid]:
+        die(f"case '{cid}' harness={rec.get('harness')!r}, expected {expected_cases[cid]!r}")
+    if rec.get("status") != "pass":
+        die(f"case '{cid}' status={rec.get('status')!r}, expected 'pass'")
+    if rec.get("evidence_file") != "docs/evidence/M5/live-6-harness-matrix.md":
+        die(f"case '{cid}' unexpected evidence_file={rec.get('evidence_file')!r}")
+    by_id[cid] = rec
+
+if set(by_id.keys()) != set(expected_cases.keys()):
+    die(f"missing M5 cases: {sorted(set(expected_cases.keys()) - set(by_id.keys()))}")
+
+def req_bool(cid: str, obs: dict, key: str) -> None:
+    v = obs.get(key)
+    if type(v) is not bool or v is not True:
+        die(f"case '{cid}' observation '{key}'={v!r} (expected strict bool True)")
+
+def req_int_eq(cid: str, obs: dict, key: str, expected: int) -> None:
+    v = obs.get(key)
+    if type(v) is not int or v != expected:
+        die(f"case '{cid}' observation '{key}'={v!r} (expected strict int {expected})")
+
+def req_ms_budget(cid: str, obs: dict, key: str, limit: float = 150.0) -> None:
+    v = obs.get(key)
+    if type(v) not in (int, float) or not math.isfinite(float(v)) or not (0.0 < float(v) <= limit):
+        die(f"case '{cid}' observation '{key}'={v!r} (expected finite number in (0, {limit}])")
+
+prov_keys = (
+    "callyard_bin_sha256",
+    "rust_sources_sha256",
+    "probe_script_sha256",
+    "m5_common_sha256",
+    "pi_extension_index_sha256",
+    "pi_extension_core_sha256",
+    "omp_extension_index_sha256",
+    "omp_extension_core_sha256",
+    "opencode_plugin_index_sha256",
+    "opencode_plugin_core_sha256",
+    "agy_plugin_json_sha256",
+    "agy_hooks_json_sha256",
+    "agy_skill_md_sha256",
+    "agy_sidecar_json_sha256",
+)
+hex64 = re.compile(r"^[0-9a-f]{64}$")
+run_id_re = re.compile(r"^[A-Za-z0-9._-]+$")
+utc_ts_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+ref_prov = {}
+ref_run_id = None
+ref_timestamp_utc = None
+for cid, rec in by_id.items():
+    obs = rec.get("observations")
+    if not isinstance(obs, dict):
+        die(f"case '{cid}' missing observations object")
+    req_bool(cid, obs, "operator_profiles_unchanged")
+    rid = obs.get("run_id")
+    if not isinstance(rid, str) or not run_id_re.match(rid):
+        die(f"case '{cid}' invalid structured run_id={rid!r}")
+    if ref_run_id is not None and ref_run_id != rid:
+        die(f"case '{cid}' run_id={rid!r} disagrees with {ref_run_id!r}")
+    ref_run_id = rid
+    ts = obs.get("timestamp_utc")
+    if not isinstance(ts, str) or not utc_ts_re.match(ts):
+        die(f"case '{cid}' invalid structured timestamp_utc={ts!r}")
+    if ref_timestamp_utc is not None and ref_timestamp_utc != ts:
+        die(f"case '{cid}' timestamp_utc={ts!r} disagrees with {ref_timestamp_utc!r}")
+    ref_timestamp_utc = ts
+    for pk in prov_keys:
+        val = obs.get(pk)
+        if not isinstance(val, str) or not hex64.match(val) or val == ("0" * 64):
+            die(f"case '{cid}' invalid provenance digest '{pk}'={val!r}")
+        if pk in ref_prov and ref_prov[pk] != val:
+            die(f"case '{cid}' provenance '{pk}' disagrees across cases")
+        ref_prov[pk] = val
+
+# Per-case strict typed assertions
+pi_obs = by_id["m5-live-pi-full-matrix"]["observations"]
+for k in (
+    "pi_node_executable_verified_live",
+    "pi_tmux_host_captured",
+    "joined_ok",
+    "idle_delivery_accepted",
+    "ticketed_reply_verified",
+    "incoming_hook_correlated",
+    "outgoing_tool_call_correlated",
+    "live_slash_command_verified",
+    "operator_gating_denied_live",
+    "busy_delivery_verified",
+    "pause_held_verified",
+    "resume_released_and_delivered",
+    "click_to_focus_verified",
+    "service_restart_recovery_verified",
+    "two_window_single_receiver_fence",
+    "two_window_reclaim_blocked_while_second_window_open",
+    "two_window_live_observer_switch_detach_unblocks_reclaim",
+    "subagent_worker_rejected_affirmatively",
+    "brb_planned_restart_resume_note_handback",
+    "post_compaction_guidance_restored_and_acked",
+    "clear_new_reclaim_verified",
+    "offline_resume_cmd_fallback",
+):
+    req_bool("m5-live-pi-full-matrix", pi_obs, k)
+
+omp_obs = by_id["m5-live-omp-full-matrix"]["observations"]
+for k in (
+    "omp_registered_and_tmux_host_captured",
+    "joined_ok",
+    "idle_delivery_and_ticketed_reply",
+    "incoming_hook_correlated",
+    "outgoing_tool_call_correlated",
+    "in_process_task_subagent_blocked_affirmatively",
+    "live_slash_command_verified",
+    "operator_gating_denied_live",
+    "busy_delivery_verified",
+    "pause_held_verified",
+    "resume_released_and_delivered",
+    "click_to_focus_verified",
+    "service_restart_recovery_verified",
+    "two_window_single_receiver_fence",
+    "omp_second_window_autofork_stays_unjoined",
+    "brb_planned_restart_resume_note_handback",
+    "post_compaction_guidance_restored_and_acked",
+    "clear_new_reclaim_verified",
+    "offline_resume_cmd_fallback",
+):
+    req_bool("m5-live-omp-full-matrix", omp_obs, k)
+
+oc_obs = by_id["m5-live-opencode-full-matrix"]["observations"]
+for k in (
+    "third_party_serve_unauth_401",
+    "opencode_registered_and_tmux_host_captured",
+    "slash_command_registered_zero_mcp",
+    "joined_ok",
+    "live_slash_command_verified",
+    "operator_gating_denied_live",
+    "live_slash_error_visible_verified",
+    "synthetic_delivery_and_ticketed_reply",
+    "deterministic_synthetic_id_and_correlation",
+    "outgoing_tool_call_correlated",
+    "opencode_broker_state_idle_after_turn",
+    "busy_delivery_verified",
+    "subagent_parent_id_blocked_affirmatively",
+    "fork_excluded_and_unjoined",
+    "opencode_new_session_isolated_unjoined",
+    "pause_held_verified",
+    "resume_released_and_delivered",
+    "service_restart_recovery_verified",
+    "click_to_focus_verified",
+    "two_window_single_receiver_fence",
+    "all_opencode_servers_unauth_401",
+    "brb_planned_restart_resume_note_handback",
+    "serve_1_port_closed",
+    "restart_recovery_and_compaction_guidance_on_mail_1",
+    "opencode_guidance_debounced_mail_2",
+    "serve_2_port_closed",
+    "offline_resume_cmd_fallback",
+):
+    req_bool("m5-live-opencode-full-matrix", oc_obs, k)
+
+agy_obs = by_id["m5-live-agy-full-matrix"]["observations"]
+for k in (
+    "agy_plugin_validate_strict_passed",
+    "agy_shipped_plugin_loaded_verbatim",
+    "preinvocation_slash_unjoined_acl_intercept",
+    "agy_session_registered_via_shipped_plugin",
+    "agy_tmux_host_captured",
+    "agy_joined_ok",
+    "pause_held_verified",
+    "live_push_failure_kept_visible",
+    "durable_single_envelope_fallback_reached_model_and_confirmed",
+    "agy_pretool_ticket_minted_live",
+    "outgoing_tool_call_correlated",
+    "agy_csrf_absent_from_sqlite",
+    "agy_live_agentapi_push_accepted",
+    "agy_live_reply_verified",
+    "agy_stop_system_message_correlated",
+    "agy_tui_pane_inspected_after_push",
+    "agy_tui_rendered_wake_response",
+    "busy_delivery_verified",
+    "agy_cross_harness_peer_roundtrip_replied",
+    "agy_private_mail_acl_403_verified",
+    "preinvocation_slash_joined_zero_token_intercept",
+    "operator_gating_denied_live",
+    "agy_no_stale_slash_replay_on_agentapi_wakeup",
+    "agy_subagent_blocked_affirmatively",
+    "agy_compaction_checkpoint_guidance_restored_and_acked",
+    "click_to_focus_verified",
+    "agy_service_restart_recovery_verified",
+    "agy_two_window_single_receiver_fence",
+    "agy_brb_planned_restart_resume_note_handback",
+    "agy_clear_fresh_session_unjoined",
+    "agy_hook_within_150ms",
+    "offline_resume_cmd_fallback",
+    "daemon_down_within_150ms",
+    "agy_db_safe_cleanup_all_zero",
+    "agy_preexisting_conversations_intact",
+    "agy_settings_guard_clean",
+):
+    req_bool("m5-live-agy-full-matrix", agy_obs, k)
+req_int_eq("m5-live-agy-full-matrix", agy_obs, "preinvocation_slash_rc", 3)
+if agy_obs.get("agy_tui_title_banner_behavior") not in (
+    "rendered",
+    "silent_system_message_wake_no_title_banner",
+):
+    die(
+        f"M5 case 'm5-live-agy-full-matrix' invalid agy_tui_title_banner_behavior="
+        f"{agy_obs.get('agy_tui_title_banner_behavior')!r}"
+    )
+req_ms_budget("m5-live-agy-full-matrix", agy_obs, "agy_hook_max_ms", 150.0)
+req_ms_budget("m5-live-agy-full-matrix", agy_obs, "daemon_down_fail_open_ms", 150.0)
+
+all6_obs = by_id["m5-live-six-harness-cross-delivery-and-requalification"]["observations"]
+for k in (
+    "daemon_zero_tcp_listening_ports",
+    "daemon_down_used_real_callyard_command",
+    "all_hooks_daemon_down_within_150ms",
+    "ts_adapter_stalled_hook_within_150ms",
+    "unjoined_static_cost_measured",
+    "claude_upgraded_live_idle_push_and_reply",
+    "claude_upgraded_live_requalified",
+    "claude_config_guard_clean",
+    "codex_upgraded_live_idle_push_and_reply",
+    "codex_upgraded_live_requalified",
+    "codex_profile_guard_clean",
+    "live_cross_harness_pi_to_omp_roundtrip_replied",
+    "live_cross_harness_omp_to_opencode_roundtrip_replied",
+    "private_mail_acl_403_verified",
+    "omp_private_mail_acl_403_verified",
+    "opencode_private_mail_acl_403_verified",
+    "opencode_cross_server_auth_401_and_port_closed",
+    "operator_watch_snapshot_works",
+):
+    req_bool("m5-live-six-harness-cross-delivery-and-requalification", all6_obs, k)
+
+dd_map = all6_obs.get("daemon_down_fail_open_ms")
+if not isinstance(dd_map, dict) or set(dd_map.keys()) != {"claude", "codex", "agy"}:
+    die(f"all-6 daemon_down_fail_open_ms must have exact keys claude/codex/agy, got {dd_map!r}")
+for hk, hv in dd_map.items():
+    if type(hv) not in (int, float) or not math.isfinite(float(hv)) or not (0.0 < float(hv) <= 150.0):
+        die(f"all-6 daemon_down_fail_open_ms['{hk}']={hv!r} out of (0, 150] ms budget")
+
+ts_map = all6_obs.get("ts_adapter_stalled_hook_ms")
+req_ts_hooks = {
+    "pi": {"session_start_20mb_stalled", "context_stalled", "tool_call_stalled", "tool_result_stalled"},
+    "omp": {"session_start_20mb_stalled", "context_stalled", "tool_call_unrelated_20mb", "tool_call_stalled", "tool_result_stalled"},
+    "opencode": {"hello_stalled", "record_compaction_stalled", "context_stalled", "execute_before_stalled", "execute_after_stalled"},
+}
+if not isinstance(ts_map, dict) or set(ts_map.keys()) != set(req_ts_hooks.keys()):
+    die(f"all-6 ts_adapter_stalled_hook_ms must have exact keys pi/omp/opencode, got {ts_map!r}")
+for hk, req_sub in req_ts_hooks.items():
+    hmap = ts_map.get(hk)
+    if not isinstance(hmap, dict) or not req_sub.issubset(set(hmap.keys())):
+        die(f"all-6 ts_adapter_stalled_hook_ms['{hk}'] missing required hook timings {sorted(req_sub)}: got {hmap!r}")
+    for subk, hv in hmap.items():
+        if type(hv) not in (int, float) or not math.isfinite(float(hv)) or not (0.0 <= float(hv) <= 150.0):
+            die(f"all-6 ts_adapter_stalled_hook_ms['{hk}']['{subk}']={hv!r} out of [0, 150] ms budget")
+
+ts_hits_map = all6_obs.get("ts_adapter_stalled_hook_hits")
+req_ts_hits = {
+    "pi": {"session_start_20mb_stalled", "context_stalled", "tool_call_stalled", "tool_result_stalled"},
+    "omp": {"session_start_20mb_stalled", "context_stalled", "tool_call_stalled", "tool_result_stalled"},
+    "opencode": {"hello_stalled", "record_compaction_stalled", "context_stalled", "execute_before_stalled", "execute_after_stalled"},
+}
+if not isinstance(ts_hits_map, dict) or set(ts_hits_map.keys()) != set(req_ts_hits.keys()):
+    die(f"all-6 ts_adapter_stalled_hook_hits must have exact keys pi/omp/opencode, got {ts_hits_map!r}")
+for hk, req_sub in req_ts_hits.items():
+    cmap = ts_hits_map.get(hk)
+    if not isinstance(cmap, dict) or not req_sub.issubset(set(cmap.keys())):
+        die(f"all-6 ts_adapter_stalled_hook_hits['{hk}'] missing required stalled hit counts {sorted(req_sub)}: got {cmap!r}")
+    for subk in req_sub:
+        cnt = cmap.get(subk)
+        if type(cnt) is not int or cnt < 1:
+            die(f"all-6 ts_adapter_stalled_hook_hits['{hk}']['{subk}']={cnt!r} must be int >= 1 (disconnected early return forbidden!)")
+
+# Substantively validate `unjoined_static_cost` + Claude/Codex requal proofs (`Astra M1`, `Astra B2`)!
+usc = all6_obs.get("unjoined_static_cost")
+if not isinstance(usc, dict):
+    die(f"all-6 unjoined_static_cost must be a structured dict, got {usc!r}")
+for zero_k in (
+    "claude_mcp_servers",
+    "codex_mcp_servers",
+    "agy_mcp_servers",
+    "pi_mcp_servers",
+    "omp_mcp_servers",
+    "opencode_mcp_servers",
+    "ts_system_prompt_mutations",
+    "claude_unjoined_startup_turns",
+    "pi_unjoined_startup_turns",
+    "omp_unjoined_startup_turns",
+):
+    if type(usc.get(zero_k)) is not int or usc.get(zero_k) != 0:
+        die(f"all-6 unjoined_static_cost['{zero_k}']={usc.get(zero_k)!r} must be strict int 0")
+for pos_k in (
+    "claude_command_bytes",
+    "codex_skill_chars",
+    "agy_skill_chars",
+    "pi_register_command_count",
+    "omp_register_command_count",
+):
+    if type(usc.get(pos_k)) is not int or usc.get(pos_k) <= 0:
+        die(f"all-6 unjoined_static_cost['{pos_k}']={usc.get(pos_k)!r} must be strict int > 0")
+if usc.get("opencode_command_registered") is not True:
+    die(f"all-6 unjoined_static_cost['opencode_command_registered'] must be strict bool True")
+
+for proof_k, req_bool_keys in (
+    (
+        "claude_requal_proof",
+        ("idle_verified_before_send", "autonomous_computed", "in_reply_to_matched", "native_route_matched", "ticket_consumed_for_reply"),
+    ),
+    (
+        "codex_requal_proof",
+        ("idle_verified_before_send", "autonomous_computed", "in_reply_to_matched", "native_route_matched", "relay_matched_reply"),
+    ),
+):
+    pobj = all6_obs.get(proof_k)
+    if not isinstance(pobj, dict):
+        die(f"all-6 {proof_k} must be a structured dict, got {pobj!r}")
+    if type(pobj.get("retries_used")) is not int or pobj.get("retries_used") < 0:
+        die(f"all-6 {proof_k}['retries_used'] must be strict non-negative int")
+    for bk in req_bool_keys:
+        if pobj.get(bk) is not True:
+            die(f"all-6 {proof_k}['{bk}']={pobj.get(bk)!r} must be strict bool True")
+
+# Verify report markdown integrity & EXACT 6-row capability table reconciliation (`A-B1`, `A-H11`, `Astra H10`, `Astra R9-M3`)
+md_path = Path(ev_dir) / "live-6-harness-matrix.md"
+if md_path.is_symlink() or not md_path.is_file() or md_path.stat().st_size < 1500:
+    die(f"missing, symlinked, or undersized M5 report: {md_path}")
+md_raw_bytes = md_path.read_bytes()
+if b"\r" in md_raw_bytes:
+    die(f"M5 report '{md_path}' contains non-canonical CR/CRLF line endings")
+try:
+    md_txt = md_raw_bytes.decode("utf-8")
+except UnicodeDecodeError as exc:
+    die(f"M5 report '{md_path}' is not valid UTF-8: {exc}")
+for required_tok in (
+    "Full 6-Harness Capability Table",
+    "`accepted`",
+    "`approval_pending`",
+    "`visible`",
+    "`next_turn`",
+    "`inbox_only`",
+    "[M5-LIVE]",
+    ref_prov["callyard_bin_sha256"],
+    ref_prov["rust_sources_sha256"],
+    ref_prov["probe_script_sha256"],
+    *expected_cases.keys(),
+):
+    if required_tok not in md_txt:
+        die(f"M5 report '{md_path}' missing required token: {required_tok!r}")
+cap_start = md_txt.find("Full 6-Harness Capability Table")
+cap_end = md_txt.find("## Live Case Verdicts", cap_start)
+if cap_start == -1 or cap_end == -1:
+    die(f"M5 report '{md_path}' missing delimited capability table section")
+header_section = md_txt[:cap_start]
+for hdr_label, hdr_re in (
+    (
+        "Operator Profiles Unchanged (`ProfileWatchdog`): `True`",
+        r"^\s*-\s*\*\*Operator Profiles Unchanged \(`ProfileWatchdog`\):\*\*\s*`True`\s*$",
+    ),
+    (
+        f"Binary SHA-256 (`target/release/callyard`): `{ref_prov['callyard_bin_sha256']}`",
+        rf"^\s*-\s*\*\*Binary SHA-256 \(`target/release/callyard`\):\*\*\s*`{re.escape(ref_prov['callyard_bin_sha256'])}`\s*$",
+    ),
+    (
+        f"Rust Sources SHA-256 (`crates/`): `{ref_prov['rust_sources_sha256']}`",
+        rf"^\s*-\s*\*\*Rust Sources SHA-256 \(`crates/`\):\*\*\s*`{re.escape(ref_prov['rust_sources_sha256'])}`\s*$",
+    ),
+    (
+        f"Probe SHA-256 (`probes/m5/live-6-harness-matrix.py`): `{ref_prov['probe_script_sha256']}`",
+        rf"^\s*-\s*\*\*Probe SHA-256 \(`probes/m5/live-6-harness-matrix\.py`\):\*\*\s*`{re.escape(ref_prov['probe_script_sha256'])}`\s*$",
+    ),
+):
+    matches = re.findall(hdr_re, header_section, re.M)
+    if len(matches) != 1:
+        die(f"M5 report '{md_path}' header missing unique canonical line: {hdr_label}")
+# Reject duplicate/contradictory digest or ProfileWatchdog header lines (`Astra R7-M5`)
+for prefix_label, prefix_re in (
+    ("ProfileWatchdog", r"^\s*-\s*\*\*Operator Profiles Unchanged"),
+    ("Binary SHA-256", r"^\s*-\s*\*\*Binary SHA-256"),
+    ("Rust Sources SHA-256", r"^\s*-\s*\*\*Rust Sources SHA-256"),
+    ("Probe SHA-256", r"^\s*-\s*\*\*Probe SHA-256"),
+):
+    if len(re.findall(prefix_re, header_section, re.M)) != 1:
+        die(f"M5 report '{md_path}' header has duplicate/contradictory '{prefix_label}' entries")
+cap_section = md_txt[cap_start:cap_end]
+if "FAIL (" in cap_section or re.search(r"\bFAIL\b", cap_section):
+    die(f"M5 capability table in '{md_path}' contains failing verdict token(s)")
+if re.search(r"\bN/A\s*\(\s*skipped\s*\)|\bunregistered\b", cap_section, re.IGNORECASE):
+    die(f"M5 capability table in '{md_path}' contains forbidden skipped/unregistered token(s)")
+
+# Parse & cross-reconcile ALL 6 harness versions across per-harness JSON AND aggregate `all-6` JSON (`Astra M3`)
+all6_ver_map = {}
+for item in str(by_id["m5-live-six-harness-cross-delivery-and-requalification"].get("version") or "").split(";"):
+    if "=" in item:
+        k, v = item.split("=", 1)
+        all6_ver_map[k.strip()] = v.strip()
+per_harness_versions = {
+    "agy": str(by_id["m5-live-agy-full-matrix"].get("version") or "").strip(),
+    "pi": str(by_id["m5-live-pi-full-matrix"].get("version") or "").strip(),
+    "omp": str(by_id["m5-live-omp-full-matrix"].get("version") or "").strip(),
+    "opencode": str(by_id["m5-live-opencode-full-matrix"].get("version") or "").strip(),
+}
+expected_versions = {
+    "claude": all6_ver_map.get("claude", ""),
+    "codex": all6_ver_map.get("codex", ""),
+    **per_harness_versions,
+}
+for hk, hv in expected_versions.items():
+    if not hv:
+        die(f"missing recorded version for harness '{hk}' in live-results.json")
+    agg_v = all6_ver_map.get(hk, "")
+    if agg_v != hv:
+        die(
+            f"aggregate all-6 version mismatch for '{hk}': "
+            f"all-6={agg_v!r} != per-harness={hv!r}"
+        )
+
+cap_rows = {}
+for raw_ln in cap_section.splitlines():
+    ln = raw_ln.strip()
+    if not ln.startswith("| `"):
+        continue
+    cells = [c.strip() for c in ln.strip("|").split("|")]
+    if len(cells) != 11:
+        die(f"M5 capability table row must have exact 11 columns (got {len(cells)}): {ln!r}")
+    if any(c == "" for c in cells):
+        die(f"M5 capability table row contains empty cell(s): {ln!r}")
+    h_name = cells[0].strip("`").strip()
+    h_ver = cells[1].strip("`").strip()
+    if h_name in cap_rows:
+        die(f"duplicate harness row '{h_name}' in M5 capability table")
+    cap_rows[h_name] = (h_ver, cells)
+
+expected_harnesses = {"claude", "codex", "agy", "pi", "omp", "opencode"}
+if set(cap_rows.keys()) != expected_harnesses:
+    die(
+        f"M5 capability table must contain exact 6 harness rows {sorted(expected_harnesses)}, "
+        f"got {sorted(cap_rows.keys())}"
+    )
+for hk, exp_ver in expected_versions.items():
+    got_ver, cells = cap_rows[hk]
+    if got_ver != exp_ver:
+        die(
+            f"M5 capability table version mismatch for '{hk}': "
+            f"table={got_ver!r} != live-results.json={exp_ver!r}"
+        )
+    row_joined = " | ".join(cells)
+    if "[M5-LIVE]" not in row_joined:
+        die(f"M5 capability table row for '{hk}' missing [M5-LIVE] evidence marker")
+    # Reconcile dynamic PASS cells + Claude/Codex retry counts + OpenCode registered flag
+    # against structured `live-results.json` (`Opus F4`, `Astra R7-M5`).
+    if hk == "claude":
+        cc_retries = all6_obs["claude_requal_proof"]["retries_used"]
+        m_cc_r = re.search(r"retries=(\d+)", cells[2])
+        if "PASS (" not in cells[2] or not m_cc_r or int(m_cc_r.group(1)) != cc_retries:
+            die(
+                f"M5 capability table claude idle/retries mismatch: "
+                f"cell={cells[2]!r} vs retries_used={cc_retries}"
+            )
+    elif hk == "codex":
+        cdx_retries = all6_obs["codex_requal_proof"]["retries_used"]
+        m_cdx_r = re.search(r"retries=(\d+)", cells[2])
+        if "PASS (" not in cells[2] or not m_cdx_r or int(m_cdx_r.group(1)) != cdx_retries:
+            die(
+                f"M5 capability table codex idle/retries mismatch: "
+                f"cell={cells[2]!r} vs retries_used={cdx_retries}"
+            )
+    elif hk == "agy":
+        for c_idx in range(2, 11):
+            if "PASS (" not in cells[c_idx]:
+                die(f"M5 capability table agy column {c_idx} missing PASS verdict: {cells[c_idx]!r}")
+    elif hk in ("pi", "omp", "opencode"):
+        for c_idx in range(2, 10):
+            if "PASS (" not in cells[c_idx]:
+                die(f"M5 capability table {hk} column {c_idx} missing PASS verdict: {cells[c_idx]!r}")
+        if hk == "opencode" and "PASS (registered)" not in cells[10]:
+            die(f"M5 capability table opencode cost cell missing 'PASS (registered)': {cells[10]!r}")
+    # Reconcile ALL displayed static-cost numbers inside the capability table cell against
+    # `unjoined_static_cost` in `live-results.json` (`Astra R5-M1` / Round 6).
+    cost_cell = cells[10]
+    m_turns = re.search(r"(\d+)\s+unjoined\s+startup\s+turns", cost_cell)
+    if hk in ("claude", "pi", "omp"):
+        if not m_turns or int(m_turns.group(1)) != usc[f"{hk}_unjoined_startup_turns"]:
+            die(
+                f"M5 capability table unjoined startup turns mismatch for '{hk}': "
+                f"cell={cost_cell!r} vs live-results.json={usc[f'{hk}_unjoined_startup_turns']!r}"
+            )
+    elif m_turns and int(m_turns.group(1)) != 0:
+        die(f"M5 capability table reports non-zero unjoined startup turns for '{hk}': {cost_cell!r}")
+    m_mcp = re.search(r"(\d+)\s+(?:parsed\s+MCP\s+servers|validated\s+MCP\s+servers|MCP/tools)", cost_cell)
+    if not m_mcp or int(m_mcp.group(1)) != usc[f"{hk}_mcp_servers"]:
+        die(
+            f"M5 capability table MCP count mismatch for '{hk}': "
+            f"cell={cost_cell!r} vs live-results.json={usc[f'{hk}_mcp_servers']}"
+        )
+    m_mut = re.search(r"(\d+)\s+prompt\s+mutations", cost_cell)
+    if hk in ("pi", "omp", "opencode"):
+        if not m_mut or int(m_mut.group(1)) != usc["ts_system_prompt_mutations"]:
+            die(
+                f"M5 capability table prompt mutation count mismatch for '{hk}': "
+                f"cell={cost_cell!r} vs live-results.json={usc['ts_system_prompt_mutations']}"
+            )
+    elif m_mut and int(m_mut.group(1)) != usc["ts_system_prompt_mutations"]:
+        die(
+            f"M5 capability table prompt mutation count mismatch for '{hk}': "
+            f"table={m_mut.group(1)} != live-results.json={usc['ts_system_prompt_mutations']}"
+        )
+    if hk == "claude":
+        m_bytes = re.search(r"\((\d+)\s+B\)", cost_cell)
+        if not m_bytes or int(m_bytes.group(1)) != usc["claude_command_bytes"]:
+            die(
+                f"M5 capability table claude command bytes mismatch: "
+                f"cell={cost_cell!r} vs live-results.json={usc['claude_command_bytes']}"
+            )
+    elif hk in ("codex", "agy"):
+        m_chars = re.search(r"\((\d+)\s+chars\)", cost_cell)
+        exp_chars = usc[f"{hk}_skill_chars"]
+        if not m_chars or int(m_chars.group(1)) != exp_chars:
+            die(
+                f"M5 capability table {hk} skill chars mismatch: "
+                f"cell={cost_cell!r} vs live-results.json={exp_chars}"
+            )
+    elif hk in ("pi", "omp"):
+        m_reg = re.search(r"`pi\.registerCommand`\s*\((\d+)\)", cost_cell)
+        exp_reg = usc[f"{hk}_register_command_count"]
+        if not m_reg or int(m_reg.group(1)) != exp_reg:
+            die(
+                f"M5 capability table {hk} registerCommand count mismatch: "
+                f"cell={cost_cell!r} vs live-results.json={exp_reg}"
+            )
+
+# FAIL-CLOSED complete canonical Markdown report reconstruction (`Astra R8-M4`, `Opus R8 LOW #1`,
+# `Opus R8 NIT #5`): extract `_yn`, `build_dynamic_capability_table`, and `render_m5_markdown_report`
+# directly from `probes/m5/live-6-harness-matrix.py` (NEVER silently skip if missing/renamed!),
+# validate strict duplicate-key-free JSON fences, reconstruct the COMPLETE canonical report from
+# `live-results.json`, and assert exact byte-for-byte equality (`md_txt == canonical_md`)!
+probe_file = Path("probes/m5/live-6-harness-matrix.py")
+if probe_file.is_symlink() or not probe_file.is_file():
+    die(f"missing or symlinked M5 probe script for canonical report verification: {probe_file}")
+import ast
+probe_src = probe_file.read_text(encoding="utf-8", errors="replace")
+try:
+    tree = ast.parse(probe_src, filename=str(probe_file))
+except SyntaxError as exc:
+    die(f"M5 probe script failed AST parse during canonical report verification: {exc}")
+fn_ns = {"Any": object, "json": json}
+required_fns = ("_yn", "build_dynamic_capability_table", "render_m5_markdown_report")
+for node in tree.body:
+    if isinstance(node, ast.FunctionDef) and node.name in required_fns:
+        mod = ast.Module(body=[node], type_ignores=[])
+        ast.fix_missing_locations(mod)
+        exec(compile(mod, str(probe_file), "exec"), fn_ns)
+missing_fns = [fn for fn in required_fns if fn not in fn_ns]
+if missing_fns:
+    die(
+        f"M5 probe script '{probe_file}' missing required canonical report renderer function(s): {missing_fns}"
+    )
+
+# Bind `run_id` and `timestamp_utc` strictly from structured `live-results.json` (NEVER from the
+# Markdown report being verified!) and compare RAW UTF-8 BYTES (`Astra R9-M3`)!
+md_lines_raw = md_txt.splitlines()
+if len(md_lines_raw) < 10:
+    die(f"M5 report '{md_path}' truncated ({len(md_lines_raw)} lines)")
+# Check EVERY fenced JSON block in `md_txt` with strict duplicate-key rejection before byte comparison
+for fm_idx, fm in enumerate(re.finditer(r"```json\s*\n(.*?)\n```", md_txt, flags=re.DOTALL)):
+    try:
+        json.loads(fm.group(1), object_pairs_hook=_strict_no_dup_pairs_hook)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        die(f"M5 report '{md_path}' fenced JSON block #{fm_idx + 1} invalid: {exc}")
+
+canonical_md = fn_ns["render_m5_markdown_report"](
+    ref_run_id,
+    ref_timestamp_utc,
+    True,
+    ref_prov,
+    expected_versions,
+    data,
+)
+canonical_bytes = canonical_md.encode("utf-8")
+if md_raw_bytes != canonical_bytes:
+    act_lines = md_txt.splitlines()
+    exp_lines = canonical_md.splitlines()
+    diff_line = next(
+        (
+            i + 1
+            for i in range(max(len(act_lines), len(exp_lines)))
+            if (act_lines[i] if i < len(act_lines) else None)
+            != (exp_lines[i] if i < len(exp_lines) else None)
+        ),
+        1,
+    )
+    a_snip = act_lines[diff_line - 1] if diff_line <= len(act_lines) else "<EOF>"
+    e_snip = exp_lines[diff_line - 1] if diff_line <= len(exp_lines) else "<EOF>"
+    die(
+        f"M5 report '{md_path}' diverges from canonical UTF-8 byte report at line {diff_line} "
+        f"(actual_bytes={len(md_raw_bytes)}, expected_bytes={len(canonical_bytes)}):\n"
+        f"  actual:   {a_snip!r}\n"
+        f"  expected: {e_snip!r}"
+    )
+
+# MANDATORY `## Requalified Harness Versions` table reconciliation (`Astra M1`, `Opus Low`)!
+req_ver_start = md_txt.find("## Requalified Harness Versions")
+if req_ver_start == -1:
+    die(f"M5 report '{md_path}' missing required '## Requalified Harness Versions' section")
+req_ver_end = md_txt.find("## ", req_ver_start + 5)
+req_ver_sec = md_txt[req_ver_start : req_ver_end if req_ver_end != -1 else len(md_txt)]
+req_ver_rows = {}
+for raw_ln in req_ver_sec.splitlines():
+    ln = raw_ln.strip()
+    if not ln.startswith("| `"):
+        continue
+    rcells = [c.strip() for c in ln.strip("|").split("|")]
+    if len(rcells) < 3:
+        continue
+    rh = rcells[0].strip("`").strip()
+    rv = rcells[1].strip("`").strip()
+    if rh in req_ver_rows:
+        die(f"M5 Requalified Harness Versions duplicate row for '{rh}'")
+    req_ver_rows[rh] = rv
+if set(req_ver_rows.keys()) != expected_harnesses:
+    die(f"M5 Requalified Harness Versions table missing rows: got {sorted(req_ver_rows.keys())}")
+for hk, exp_ver in expected_versions.items():
+    if req_ver_rows[hk] != exp_ver:
+        die(f"M5 Requalified Harness Versions mismatch for '{hk}': {req_ver_rows[hk]!r} != {exp_ver!r}")
+
+def _strict_json_eq(a, b) -> bool:
+    """Strict type-preserving JSON equality (`Astra M1`: bool True != int 1, float 1.0 != int 1)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return set(a.keys()) == set(b.keys()) and all(_strict_json_eq(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_strict_json_eq(x, y) for x, y in zip(a, b))
+    return a == b
+
+# Parse & reconcile EVERY Markdown `### <case_id>` heading verdict (`PASS`/`FAIL`) AND JSON
+# observation block against `live-results.json`, rejecting contradictory heading verdicts,
+# stray duplicate headings without JSON fences, stray `FAIL` tokens, AND bool/int type spoofs
+# (`Astra M1`, `Astra R5-M1`, `Astra M3`, Round 6)!
+verdicts_section = md_txt[cap_end:]
+verdicts_prose = re.sub(r"```json\s*\n.*?\n```", "", verdicts_section, flags=re.DOTALL)
+if re.search(r"\bFAIL\b", verdicts_prose):
+    die(f"M5 Markdown report '{md_path}' contains contradictory uppercase FAIL verdict token in Live Case Verdicts")
+raw_h3 = re.findall(r"^###\s+(.+)$", verdicts_prose, re.M)
+if len(raw_h3) != len(expected_cases):
+    die(
+        f"M5 Markdown report '{md_path}' has {len(raw_h3)} level-3 headings in Live Case Verdicts "
+        f"(expected exact {len(expected_cases)}; duplicate/emphasized headings forbidden): {raw_h3!r}"
+    )
+seen_headings = set()
+strict_h3_pat = re.compile(r"^`?([a-z0-9-]+)`?\s+[—-]\s+`?PASS`?\s*$")
+for h_line in raw_h3:
+    hm = strict_h3_pat.match(h_line.strip())
+    if not hm:
+        die(
+            f"M5 Markdown heading in '{md_path}' has disallowed/contradictory format: '### {h_line}'"
+        )
+    h_cid = hm.group(1)
+    if h_cid in seen_headings:
+        die(f"M5 Markdown report '{md_path}' contains duplicate heading for '{h_cid}'")
+    seen_headings.add(h_cid)
+if seen_headings != set(expected_cases.keys()):
+    die(
+        f"M5 Markdown report '{md_path}' headings mismatch expected cases: "
+        f"got {sorted(seen_headings)} vs expected {sorted(expected_cases.keys())}"
+    )
+block_pat = re.compile(r"###\s+`?([a-z0-9-]+)`?([^\n]*)\n(?:(?!```json)[^\n]*\n)*?```json\s*\n(.*?)\n```", re.DOTALL)
+md_obs_blocks = {}
+for m in block_pat.finditer(verdicts_section):
+    cid = m.group(1).strip()
+    heading_rest = m.group(2).strip()
+    if cid in md_obs_blocks:
+        die(f"M5 Markdown report '{md_path}' contains duplicate observation JSON block for '{cid}'")
+    if re.search(r"\bFAIL\b", heading_rest, re.IGNORECASE) or not re.search(r"\bPASS\b", heading_rest):
+        die(
+            f"M5 Markdown heading for '{cid}' contradicts passing JSON verdict: "
+            f"'### {cid} {heading_rest}'"
+        )
+    try:
+        parsed_obs = json.loads(m.group(3), object_pairs_hook=_strict_no_dup_pairs_hook)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        die(f"M5 Markdown JSON block for '{cid}' failed to parse: {exc}")
+    md_obs_blocks[cid] = parsed_obs
+for cid in expected_cases:
+    if cid not in md_obs_blocks:
+        die(f"M5 Markdown report '{md_path}' missing fenced JSON observation block for '{cid}'")
+    if not _strict_json_eq(md_obs_blocks[cid], by_id[cid]["observations"]):
+        die(f"M5 Markdown JSON observation block for '{cid}' diverges (or type-mismatches) live-results.json")
+
+def compute_rust_sources_sha256() -> str:
+    h = hashlib.sha256()
+    files = []
+    for top in ("Cargo.toml", "Cargo.lock"):
+        p = Path(top)
+        if p.is_file():
+            files.append(p)
+    crates_dir = Path("crates")
+    if crates_dir.is_dir():
+        for p in sorted(crates_dir.rglob("*")):
+            if p.is_file() and (p.suffix == ".rs" or p.name == "Cargo.toml"):
+                files.append(p)
+    if not files:
+        die("no Rust workspace sources found for rust_sources_sha256 provenance")
+    for p in sorted(set(files)):
+        rel = p.as_posix()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(p.read_bytes())
+        h.update(b"\x00")
+    return h.hexdigest()
+
+if enforce_bin_sha == "1":
+    actual_rust_sha = compute_rust_sources_sha256()
+    if ref_prov["rust_sources_sha256"] != actual_rust_sha:
+        die(
+            f"M5 provenance mismatch on 'rust_sources_sha256': "
+            f"evidence={ref_prov['rust_sources_sha256']} != disk={actual_rust_sha}"
+        )
+    file_bindings = {
+        "callyard_bin_sha256": Path("target/release/callyard"),
+        "probe_script_sha256": Path("probes/m5/live-6-harness-matrix.py"),
+        "m5_common_sha256": Path("probes/m5/_common.py"),
+        "pi_extension_index_sha256": Path("adapters/pi-extension/src/index.ts"),
+        "pi_extension_core_sha256": Path("adapters/pi-extension/src/core.ts"),
+        "omp_extension_index_sha256": Path("adapters/omp-extension/src/index.ts"),
+        "omp_extension_core_sha256": Path("adapters/omp-extension/src/core.ts"),
+        "opencode_plugin_index_sha256": Path("adapters/opencode-plugin/src/index.ts"),
+        "opencode_plugin_core_sha256": Path("adapters/opencode-plugin/src/core.ts"),
+        "agy_plugin_json_sha256": Path("adapters/agy-plugin/plugin.json"),
+        "agy_hooks_json_sha256": Path("adapters/agy-plugin/hooks.json"),
+        "agy_skill_md_sha256": Path("adapters/agy-plugin/skills/callyard/SKILL.md"),
+        "agy_sidecar_json_sha256": Path("adapters/agy-plugin/sidecars/callyard-bridge/sidecar.json"),
+    }
+    for key, fpath in file_bindings.items():
+        if fpath.is_symlink() or not fpath.is_file():
+            die(f"missing or symlinked M5 provenance file for '{key}': {fpath}")
+        actual = hashlib.sha256(fpath.read_bytes()).hexdigest()
+        if ref_prov[key] != actual:
+            die(f"M5 provenance mismatch on '{key}': evidence={ref_prov[key]} != disk={actual} ({fpath})")
+    print(
+        f"    M5 live 14-way provenance verified: callyard={ref_prov['callyard_bin_sha256'][:12]}.. "
+        f"rust={ref_prov['rust_sources_sha256'][:12]}.. probe={ref_prov['probe_script_sha256'][:12]}.."
+    )
+else:
+    print(f"    M5 historical live 14-way provenance verified (target={target_ms}; disk match enforced on m5 only)")
+PY
+}
+
+verify_bun_test_output_zero_skip() {
+  local ext="$1"
+  local min_pass="$2"
+  local test_out="$3"
+  python3 - "$ext" "$min_pass" "$test_out" <<'PY'
+import re, sys
+ext, min_pass_s, out = sys.argv[1], sys.argv[2], sys.argv[3]
+min_pass = int(min_pass_s)
+def die(msg):
+    print(f"FAIL: {msg}", file=sys.stderr)
+    sys.exit(1)
+m_pass = re.search(r"^\s*(\d+)\s+pass\b", out, re.MULTILINE)
+m_fail = re.search(r"^\s*(\d+)\s+fail\b", out, re.MULTILINE)
+m_skip = re.search(r"^\s*(\d+)\s+skip\b", out, re.MULTILINE)
+m_todo = re.search(r"^\s*(\d+)\s+todo\b", out, re.MULTILINE)
+if not m_pass or not m_fail:
+    die(f"could not parse bun test summary for {ext}:\n{out}")
+n_pass = int(m_pass.group(1))
+n_fail = int(m_fail.group(1))
+n_skip = int(m_skip.group(1)) if m_skip else 0
+n_todo = int(m_todo.group(1)) if m_todo else 0
+if n_fail != 0:
+    die(f"{ext} bun test reported {n_fail} failing tests")
+if n_skip != 0 or n_todo != 0:
+    die(f"{ext} bun test reported skipped/todo tests (skip={n_skip}, todo={n_todo}); zero ignored tests allowed")
+if n_pass < min_pass:
+    die(f"{ext} bun test ran only {n_pass} passing tests (expected >= {min_pass})")
+print(f"    {ext}: bun test verified ({n_pass} pass, 0 fail, 0 skip)")
+PY
+}
+
 check_m5() {
-  echo "==> [M5] agy plugin, pi/omp/opencode TS adapters (tsc + bun test) & 6-harness matrix"
+  echo "==> [M5] agy plugin, pi/omp/opencode TS adapters (tsc + zero-skip bun test), .db-safe cleanup & 6-harness matrix"
+  require_nonempty_file "docs/milestones/M5-agy-pi-omp-opencode.md"
+  require_nonempty_file "adapters/agy-plugin/plugin.json"
   require_nonempty_file "adapters/agy-plugin/hooks.json"
   require_nonempty_file "adapters/agy-plugin/skills/callyard/SKILL.md"
   require_nonempty_file "adapters/agy-plugin/sidecars/callyard-bridge/sidecar.json"
-  for ext in adapters/pi-extension adapters/omp-extension adapters/opencode-plugin; do
+  require_executable_probes "probes/m5" live-6-harness-matrix.py
+
+  python3 -B probes/m5/test_common.py || fail "probes/m5/test_common.py (.db-safe agy cleanup unit tests) failed"
+  if command -v agy >/dev/null 2>&1; then
+    agy plugin validate --strict adapters/agy-plugin || fail "agy plugin validate --strict adapters/agy-plugin failed"
+  else
+    fail "agy binary not found in PATH for strict plugin validation"
+  fi
+
+  local ext min_pass bun_out
+  for spec in "adapters/pi-extension:16" "adapters/omp-extension:17" "adapters/opencode-plugin:14"; do
+    ext="${spec%%:*}"
+    min_pass="${spec##*:}"
     require_nonempty_file "$ext/package.json"
     require_nonempty_file "$ext/tsconfig.json"
-    (cd "$ext" && bunx tsc --noEmit && bun test)
+    if grep -En '\b(test|it|describe)\.(skip|todo)\s*\(' "$ext"/test/*.test.ts >/dev/null 2>&1; then
+      fail "$ext contains skipped/todo Bun tests; zero ignored tests allowed"
+    fi
+    (cd "$ext" && bunx tsc --noEmit) || fail "$ext tsc --noEmit failed"
+    bun_out="$(cd "$ext" && bun test 2>&1)" || fail "$ext bun test failed:\n$bun_out"
+    verify_bun_test_output_zero_skip "$ext" "$min_pass" "$bun_out"
   done
   for mod in agy pi omp opencode; do
     require_rust_module "crates/callyard-harnesses/src/${mod}" "${mod} harness adapter"
-    require_executed_tests callyard-harnesses "$mod" 1 "callyard-harnesses::${mod}"
+    require_executed_tests callyard-harnesses "$mod" 2 "callyard-harnesses::${mod}"
   done
-  validate_live_results_json "docs/evidence/M5/live-results.json" "docs/evidence/M5" 4
+  require_executed_tests callyard-daemon "m5_" 12 "callyard-daemon::m5_"
+  require_executed_tests callyard-cli "agy_" 3 "callyard-cli::agy_"
+  require_executed_tests callyard-cli "cli_and_plugin_agent_argv_parsers_" 1 "callyard-cli::cli_and_plugin_agent_argv_parsers_"
+
+  local enforce_bin_sha="0"
+  if [[ "${MILESTONE:-m5}" == "m5" ]]; then
+    enforce_bin_sha="1"
+    # Always verify fresh locked release binary from current Rust sources (`Astra H10`).
+    cargo build -q --release --locked -p callyard-cli || fail "release --locked build of callyard-cli failed"
+  fi
+  validate_m5_live_results_json "docs/evidence/M5/live-results.json" "docs/evidence/M5" "$enforce_bin_sha" "${MILESTONE:-m5}"
   check_evidence_redacted
 }
 

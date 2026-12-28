@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use callyard_harnesses::agy::AgyDeliverer;
 use callyard_harnesses::codex::CodexDeliverer;
 use callyard_harnesses::{DeliveryAttemptOutcome, DeliveryDispatch, HarnessDeliverer};
 use callyard_hosts::CommandRunner;
@@ -258,9 +259,23 @@ impl DaemonServer {
         }
 
         let deliverer: Arc<dyn HarnessDeliverer> = cfg.deliverer.unwrap_or_else(|| {
+            let hub_check = Arc::clone(&plugin_hub);
+            let broker_for_agy = Arc::clone(&broker);
+            let probe_for_agy = Arc::clone(broker.probe());
+            let agy_deliverer = AgyDeliverer::with_sidecar_and_vault(
+                Arc::clone(&plugin_hub) as Arc<dyn HarnessDeliverer>,
+                Arc::new(move |conv_id, att_id| {
+                    broker_for_agy.resolve_agy_bridge_key(conv_id, att_id, |key| {
+                        hub_check.connected_stream_count(key) > 0
+                    })
+                }),
+                broker.agy_creds(),
+                Arc::new(move |pid| probe_for_agy.is_pid_alive(pid)),
+            );
             Arc::new(CompositeDeliverer {
-                claude: Arc::clone(&plugin_hub),
+                plugin_hub: Arc::clone(&plugin_hub),
                 codex: CodexDeliverer::default(),
+                agy: agy_deliverer,
             })
         });
 
@@ -292,7 +307,7 @@ impl DaemonServer {
                 while !shut.load(Ordering::SeqCst) {
                     let now = broker_c.now_secs();
                     match worker.step_once(now) {
-                        Ok(StepOutcome::Idle) | Err(_) => thread::sleep(poll),
+                        Ok(StepOutcome::Idle) | Err(_) => sleep_interruptible(&shut, poll),
                         Ok(_) => {}
                     }
                 }
@@ -328,7 +343,7 @@ impl DaemonServer {
                 while !shut.load(Ordering::SeqCst) {
                     let now = broker_c.now_secs();
                     match worker.step_once(now) {
-                        Ok(StepOutcome::Idle) | Err(_) => thread::sleep(poll),
+                        Ok(StepOutcome::Idle) | Err(_) => sleep_interruptible(&shut, poll),
                         Ok(_) => {}
                     }
                     if last_sweep.elapsed() >= sweep_every
@@ -375,6 +390,14 @@ impl DaemonServer {
                     }
                     if last_tick.elapsed() >= poll {
                         last_tick = Instant::now();
+                        let tick_now = broker_c.now_secs();
+                        // Periodically settle stale `agy-preinv-fallback` `attempting` rows (>90s)
+                        // independently of future harness turns (`Astra H2`, `Opus H2`) and prune
+                        // dead-PID RAM-only Antigravity LS credentials (`Opus M2`, `Astra M6`).
+                        let _ = broker_c
+                            .store()
+                            .settle_stale_agy_fallback_deliveries(tick_now);
+                        let _ = broker_c.prune_dead_agy_credentials();
                         let _ = broker_c.restart_engine().tick(&broker_c);
                     } else {
                         thread::sleep(Duration::from_millis(50));
@@ -461,8 +484,9 @@ impl Drop for DaemonServer {
 }
 
 struct CompositeDeliverer {
-    claude: Arc<PluginHub>,
+    plugin_hub: Arc<PluginHub>,
     codex: CodexDeliverer,
+    agy: AgyDeliverer,
 }
 
 impl HarnessDeliverer for CompositeDeliverer {
@@ -476,20 +500,34 @@ impl HarnessDeliverer for CompositeDeliverer {
         on_handoff_initiated: Box<dyn FnOnce() + Send>,
     ) -> DeliveryAttemptOutcome {
         match dispatch.harness.as_str() {
-            "claude" => self
-                .claude
+            "claude" | "pi" | "omp" | "opencode" => self
+                .plugin_hub
                 .deliver_with_handoff(dispatch, on_handoff_initiated),
             "codex" => self
                 .codex
                 .deliver_with_handoff(dispatch, on_handoff_initiated),
+            "agy" => self
+                .agy
+                .deliver_with_handoff(dispatch, on_handoff_initiated),
             other => {
                 on_handoff_initiated();
                 DeliveryAttemptOutcome::RetryableError {
-                    reason: format!("no native deliverer registered for harness `{other}` in M2a"),
+                    reason: format!("no native deliverer registered for harness `{other}`"),
                     retry_after_secs: 10,
                 }
             }
         }
+    }
+}
+
+fn sleep_interruptible(shutdown: &AtomicBool, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while !shutdown.load(Ordering::SeqCst) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(50)));
     }
 }
 
@@ -927,8 +965,14 @@ fn handle_rpc_connection(
         return;
     }
 
-    let resp = broker.handle_request_on(channel, peer, &req);
-    if let Err(err) = write_frame(&mut stream, &resp) {
+    let (resp, handoff_permit) = broker.handle_request_with_handoff_on(channel, peer, &req);
+    if handoff_permit.is_some() {
+        // Bound write duration strictly while holding the dispatch barrier (`Astra H1`).
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+    }
+    let write_res = write_frame(&mut stream, &resp);
+    drop(handoff_permit);
+    if let Err(err) = write_res {
         let fallback = RpcResponse::failure(
             req.op_id.clone(),
             RpcError::new(

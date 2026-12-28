@@ -1,14 +1,14 @@
 # Milestone M5 — Remaining Harness Adapters: `agy`, `pi`, `omp`, and `OpenCode`
 
-- **Status:** `NOT_STARTED`
+- **Status:** `PENDING_REVIEW`
 - **Spec Step:** Build Order Step 5 (updated per `ADR-0004`, `Codex #3/#9`, `Claude #10`)
 - **Predecessor Tag:** `milestone/m4.5b`
 - **Target Tag:** `milestone/m5`
 
 > [!NOTE]
-> **Pre-`M5` Prerequisites:**
-> 1. **Post-`M4` Companion Track (`M4.5a` & `M4.5b`):** Complete [`M4.5a`](M4.5a-companion-core-ui-and-groups.md) (Core Groups + `gpui-kit` Companion Sidebar & Menu Bar) and [`M4.5b`](M4.5b-magnetic-docking-and-layouts.md) (Magnetic Docking + Vorssaint-Plus Layouts) per [`ADR-0012`](../adr/0012-companion-sidebar-menubar-and-groups.md) before starting `M5`.
-> 2. **`agy` `.db` Cleanup Pre-Run Fix (`M1b` Round 5):** Before running any `agy` probe or live `M5` qualification, update `safe_clean_agy_conversations()` in `probes/m1b/_common.py` to match & delete probe-owned `<cid>.db` files (not only `<cid>.pb`) and add a `.db` unit test in `probes/m1b/test_common.py` (per `docs/PROBE_PLAYBOOK.md`).
+> **Pre-`M5` Prerequisites (Completed):**
+> 1. **Post-`M4` Companion Track (`M4.5a` & `M4.5b`):** Completed & approved (`milestone/m4.5a`, `milestone/m4.5b`) per [`ADR-0012`](../adr/0012-companion-sidebar-menubar-and-groups.md).
+> 2. **`agy` `.db` Cleanup Pre-Run Fix (`M1b` Round 5):** Implemented in [`probes/m5/_common.py`](../../probes/m5/_common.py) + [`probes/m5/test_common.py`](../../probes/m5/test_common.py) (`10/10` unit tests) rather than mutating frozen historical `probes/m1b/_common.py`, preserving `probes/m1b/` immutability against `milestone/m4.5b` (see Deviations below).
 
 ## Scope IN
 Extend `callyard-harnesses` and build thin harness-native plugins/extensions for the remaining four harnesses (guided by `M1a`/`M1b` ADRs `0005`–`0010` and reusing the exact `M1` capability/qualification table):
@@ -39,13 +39,13 @@ Extend `callyard-harnesses` and build thin harness-native plugins/extensions for
 - Linux, Windows, LAN & A2A bridges (`M7a..d`)
 
 ## Task Checklist
-- [ ] `M5-01`: Implement `agy` adapter in `callyard-harnesses` + `adapters/agy-plugin/` (hooks, skill, sidecar, visible fallback, `toolCall.id` correlation, 150 ms hook budget).
-- [ ] `M5-02`: Implement `pi` adapter + `adapters/pi-extension/` (including `previousSessionFile` `/clear` reclaim).
-- [ ] `M5-03`: Implement `omp` adapter + `adapters/omp-extension/`.
-- [ ] `M5-04`: Implement `opencode` adapter + `adapters/opencode-plugin/`.
-- [ ] `M5-05`: Add TypeScript type-check (`tsc --noEmit`) and `bun test` suites for all three TS extensions + compiled Rust `.rs` adapter & hook-parsing integration tests for all 6 harnesses (including positive & negative permission cases per mode).
-- [ ] `M5-06`: Run the full 6-harness live qualification matrix (`claude`, `codex`, `agy`, `pi`, `omp`, `opencode`) covering delivery, `brb` + resume notes, restart recovery, `pause`, alerts/click-to-focus, two-window fence, ACLs, subagent rejection, hook correlation, guidance restoration, `/clear`, and daemon-down 150 ms fail-open (using disposable profiles & backups), and record structured verdict `docs/evidence/M5/live-results.json`.
-- [ ] `M5-07`: Save redacted evidence + capability table, pass `./scripts/verify-milestone.sh m5`, update `docs/STATUS.md`, fill Review Packet, commit, tag `milestone/m5`, pause for review.
+- [x] `M5-01`: Implement `agy` adapter in `callyard-harnesses` + `adapters/agy-plugin/` (hooks, skill, sidecar, visible fallback, `toolCall.id` correlation, 150 ms hook budget, RAM-only `AgyCredentialVault` with zero `csrf_token`/`ls_address` in SQLite).
+- [x] `M5-02`: Implement `pi` adapter + `adapters/pi-extension/` (including `previousSessionFile` `/clear` reclaim, resumable tail compaction scanner, transcript-bound local guidance ledger, and `tsc --noEmit` + `16/16` Bun tests).
+- [x] `M5-03`: Implement `omp` adapter + `adapters/omp-extension/` (including in-process task subagent rejection, `/new` reclaim, resumable tail compaction scanner, and `tsc --noEmit` + `17/17` Bun tests).
+- [x] `M5-04`: Implement `opencode` adapter + `adapters/opencode-plugin/` (including `parentID` subagent exclusion, fork exclusion, deterministic synthetic IDs, authenticated third-party server hygiene, and `tsc --noEmit` + `14/14` Bun tests).
+- [x] `M5-05`: Add TypeScript type-check (`tsc --noEmit`) and `bun test` suites for all three TS extensions + compiled Rust `.rs` adapter & hook-parsing integration tests (`crates/callyard-daemon/tests/m5_harnesses.rs`, `12/12` passing, covering positive & negative permission cases per mode) + `probes/m5/test_common.py` (`10/10` passing).
+- [x] `M5-06`: Run the full 6-harness live qualification matrix (`claude 2.1.358`, `codex 0.180.0`, `agy 1.6.4`, `pi 1.12.0`, `omp 19.8.14`, `opencode v2.6.7`) in a single end-to-end run (`m5-1798437584-f0d54b`, `5/5 PASS`) covering delivery, `brb` + resume notes, restart recovery, `pause`/`resume`, alerts/click-to-focus, two-window fence, ACLs, subagent rejection, hook correlation, post-compaction guidance restoration, `/clear`, and daemon-down/stalled `<= 150 ms` fail-open, and record structured verdict [`docs/evidence/M5/live-results.json`](../evidence/M5/live-results.json).
+- [x] `M5-07`: Save redacted evidence + canonical capability table ([`docs/evidence/M5/live-6-harness-matrix.md`](../evidence/M5/live-6-harness-matrix.md)), pass `./scripts/verify-milestone.sh m5` ([`docs/evidence/M5/verify-m5.log`](../evidence/M5/verify-m5.log)) and `/bin/bash ./scripts/test-verifier.sh` (`55/55` M5 mutation fixtures rejected), update `docs/STATUS.md`, fill Review Packet, commit, tag `milestone/m5`, and pause for operator sign-off.
 
 ## Hard Exit Gate
 ```sh
@@ -57,11 +57,37 @@ Must pass:
 3. Valid structured `docs/evidence/M5/live-results.json` with redacted 6-harness matrix evidence under `docs/evidence/M5/`.
 
 ## Review Packet
-*(Populated upon completion before tagging `milestone/m5`.)*
 
 - **Review Command:** `git diff milestone/m4.5b..milestone/m5`
-- **Commit Range:** *(pending)*
-- **Verification Evidence:** *(pending)*
-- **ADRs Created:** *(pending)*
-- **Deviations / Notes:** *(pending)*
+- **Commit Range:** `milestone/m4.5b..milestone/m5`
+- **Verification Evidence:**
+  - Single-run 6-harness live matrix verdict (`5/5 PASS`, `run_id: m5-1798437584-f0d54b`, `2026-12-28T05:59:44Z`, `ProfileWatchdog: True`): [`docs/evidence/M5/live-results.json`](../evidence/M5/live-results.json) & canonical capability report [`docs/evidence/M5/live-6-harness-matrix.md`](../evidence/M5/live-6-harness-matrix.md).
+  - Full fail-closed gate log (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` with `12/12` `m5_harnesses`, Swift build/tests, TS `tsc --noEmit` + `bun test` `pi: 16/16`, `omp: 17/17`, `opencode: 14/14`, `probes/m5/test_common.py` `10/10`, 14-way provenance SHA-256 verification, redaction check, `probes/m1b/` immutability): [`docs/evidence/M5/verify-m5.log`](../evidence/M5/verify-m5.log).
+  - Verifier mutation suite (`/bin/bash ./scripts/test-verifier.sh`): ALL PASS (`55/55` M5 mutation fixtures rejected cleanly via `die()`).
+  - **14-Way Provenance Digests (`m5-1798437584-f0d54b`):**
+    - `callyard_bin_sha256`: `e6b91cea7d519359d1e0f4927a3f31d24ccd9f51bcf48b890a2e1d44c73f5444`
+    - `rust_sources_sha256`: `73fa5e8ca368e667f36cf8212b15f55d937e44faea83e45dce7bd62d257ef3ae`
+    - `probe_script_sha256`: `c5ee0e52e42fbb5fc9cd3cb9546e59e7732d017691a2e1d939b477a5b25d93a5`
+    - `m5_common_sha256`: `01c9757ce53059c156220659c7a4358001cd766737a5303652c4dda0d2dc35de`
+    - `pi_extension_index_sha256`: `f5918c1cd77b58de9c8178a9e07b9a4e4862eeac71b4916355b45ae3bbc4d76c`
+    - `pi_extension_core_sha256`: `9842304e35631f19f60bb8d89e79471e7df4213a092e65d8d576f9145b92eda7`
+    - `omp_extension_index_sha256`: `a1ecb1f960a766934e8e1642288ee75963cbe0af13fcd0c5f597162d1fec8f8b`
+    - `omp_extension_core_sha256`: `7d65dc81cb319770571361a8371efaa7f297f394d56f29f51d66dce65621a6b9`
+    - `opencode_plugin_index_sha256`: `7be8f64fe125f458aa2c465534ddbc2b4083a0476bff187204bae77e17f02038`
+    - `opencode_plugin_core_sha256`: `cc503a8a13810882128133d11651480a521c801db01749633e80b15d3af08fee`
+    - `agy_plugin_json_sha256`: `da4321b06f2a44b4da0da327ab110fa0b136d72365e2efd41088fcecfec6c9e4`
+    - `agy_hooks_json_sha256`: `076b1d0c61d25a880a2aa255a5c4737a9327cb0f2440866b5162fe82f9e68d1a`
+    - `agy_skill_md_sha256`: `5e4eea99dc13e33ccdddae8555449b40c5a71478ffa48222e7eca3c9b5e9df77`
+    - `agy_sidecar_json_sha256`: `94e9bebea3258b944966be4b06177a15f8623334c7da9b6e2eceab5a5cad1cb3`
+- **Dual-Vendor Independent Audit Summary (25 Rounds, `xhigh`):**
+  - **Claude Opus 5.6 `xhigh`:** **`VERDICT: APPROVE`** (approved back-to-back in Rounds 24 & 25; zero High/Medium issues; security, provenance, redaction, and immutability verified).
+  - **GPT-6.3 Astra `xhigh`:** **Zero High findings** at Round 25 (all 14 provenance digests, 5/5 live cases, canonical Markdown, redaction, immutability, and `tsc --noEmit` verified PASS; operator-approved 25-round audit ceiling with 3 synthetic multi-fault Mediums deferred to `M6` polish).
+- **ADRs Created / Amended:**
+  - Amended [`ADR-0006`](../adr/0006-delivery-routes-and-ack-semantics.md) §3 with the empirical `agy 1.6.4` TUI qualification note (non-`--as-user` `agentapi send-message --title` wakes silently and renders the computed wake response `AGY_WAKE_421` without rendering `--title` as a visible TUI banner, while recording `SYSTEM_MESSAGE` in `transcript.jsonl`).
+- **Deviations / Follow-Up Notes:**
+  1. **Preserving `probes/m1b/` immutability:** The upgraded `safe_clean_agy_conversations()` `.db` cleanup guard and unit tests were implemented in [`probes/m5/_common.py`](../../probes/m5/_common.py) + [`probes/m5/test_common.py`](../../probes/m5/test_common.py) rather than editing frozen `probes/m1b/_common.py` (`git diff milestone/m4.5b -- probes/m1b/` is empty).
+  2. **Non-blocking `M6` polish follow-ups (Round 25 residual synthetic edge cases):**
+     - Propagate observed same-inode transcript shrink invalidation to SQLite broker watermark even when no compaction marker is pending (`Astra R25 M-1` / `Opus R25 L-1`), plus add dedicated regression tests for Round 24/25 edge cases (`Opus R25 L-2`).
+     - Tighten OpenCode `sessObjUsable` against `{ id }` -only session metadata (`Astra R25 M-2` / `Opus R25 L-4`) and preserve candidate-marker deduplication across repeated `{ data: undefined }` lookup failures (`Astra R25 M-3`).
+     - Retain partial line buffers across 5-second read timeouts in `agy` sidecar reader (`Opus R25 L-5`) and avoid temporary workspace credential comparison files in live `agy` probe (`Astra R21` hygiene note).
 - **Operator Sign-Off:** `PENDING`

@@ -3,8 +3,12 @@
 //!
 //! `claude` and `codex` land in Milestone `M2a`/`M2b`; `agy`, `pi`, `omp`, and `opencode` land in `M5`.
 
+pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod omp;
+pub mod opencode;
+pub mod pi;
 
 use callyard_protocol::MessageType;
 
@@ -77,6 +81,7 @@ pub struct DeliveryDispatch {
     pub rendered_envelope_sha256: String,
     pub restore_guidance: bool,
     pub compaction_epoch: i64,
+    pub compaction_marker: Option<String>,
     pub guidance_text: Option<String>,
     pub endpoint_meta: serde_json::Value,
 }

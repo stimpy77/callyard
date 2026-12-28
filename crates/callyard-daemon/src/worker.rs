@@ -574,9 +574,11 @@ impl DeliveryWorker {
                     finish_now,
                 );
                 if status.is_ok() && dispatch.restore_guidance && guidance_delivered {
-                    let _ = self
-                        .store
-                        .ack_guidance(&dispatch.conversation_id, dispatch.compaction_epoch);
+                    let _ = self.store.ack_guidance(
+                        &dispatch.conversation_id,
+                        dispatch.recipient_epoch,
+                        dispatch.compaction_epoch,
+                    );
                 }
                 status
             }
@@ -680,6 +682,7 @@ pub fn build_dispatch(claimed: &ClaimedDelivery) -> DeliveryDispatch {
         rendered_envelope_sha256,
         restore_guidance,
         compaction_epoch: claimed.compaction_epoch,
+        compaction_marker: claimed.compaction_marker.clone(),
         guidance_text,
         endpoint_meta: claimed.endpoint_meta.clone(),
     }

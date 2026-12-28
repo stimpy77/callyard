@@ -38,7 +38,7 @@ pub use launchd::{
     install_launch_agent, launch_agent_status, plist_path_for, render_launch_agent_plist,
     uninstall_launch_agent, validate_launchd_label,
 };
-pub use plugin_http::{DEFAULT_PLUGIN_ACK_TIMEOUT, PluginHub};
+pub use plugin_http::{DEFAULT_PLUGIN_ACK_TIMEOUT, PluginHub, parse_plugin_agent_argv};
 pub use restarts::{RestartEngine, RestartProbeSummary, SLEEP_DETECT_THRESHOLD_SECS};
 pub use server::{
     BROKER_SOCK_NAME, DB_FILE_NAME, DaemonServer, HOOK_SOCK_NAME, LOCK_FILE_NAME, PLUGIN_SOCK_NAME,

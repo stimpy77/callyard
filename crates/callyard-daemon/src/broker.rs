@@ -522,6 +522,17 @@ impl SurfaceLockTable {
     }
 }
 
+/// In-memory authentication record for a live LS-level `agy` sidecar bridge (`Astra B2`).
+/// Stored strictly in daemon RAM (zero fake conversation rows or credentials in SQLite!).
+#[derive(Debug, Clone)]
+pub struct AgyBridgeAuth {
+    pub bridge_id: String,
+    pub root_pid: u32,
+    pub peer_pid: u32,
+    pub token_hash: String,
+    pub harness_version: String,
+}
+
 /// Thread-safe Callyard broker core shared by the UDS JSON-RPC servers (`broker.sock` +
 /// `hook.sock`), the Claude HTTP-over-UDS server (`plugin.sock`), the background delivery workers,
 /// the `execve` event command runner, the authorized operator event stream hub, and tests.
@@ -548,6 +559,11 @@ pub struct Broker {
     /// Per-surface lock table serializing host-surface registration, async enrichment, and
     /// click-to-focus validation/handoff in canonical sorted key order BEFORE `barrier` (`ADR-0012` §8.1, `M10`).
     surface_locks: Arc<SurfaceLockTable>,
+    /// RAM-only vault holding transient `(ANTIGRAVITY_LS_ADDRESS, ANTIGRAVITY_CSRF_TOKEN, root_pid)`
+    /// entries strictly in daemon memory — NEVER written to SQLite `callyard.db` (`O-M5`, `Opus M2`).
+    agy_creds: callyard_harnesses::agy::AgyCredentialVault,
+    /// RAM-only registry of live LS-level `agy` sidecar bridges keyed by `bridge_id` (`Astra B2`).
+    agy_bridges: std::sync::RwLock<HashMap<String, AgyBridgeAuth>>,
     daemon_gen: i64,
     expected_uid: u32,
 }
@@ -588,6 +604,8 @@ impl Broker {
             active_notifier_banners: Arc::new(Mutex::new(std::collections::HashSet::new())),
             alert_pool: AlertDispatchPool::new(),
             surface_locks: Arc::new(SurfaceLockTable::default()),
+            agy_creds: callyard_harnesses::agy::AgyCredentialVault::new(),
+            agy_bridges: std::sync::RwLock::new(HashMap::new()),
             daemon_gen,
             expected_uid: current_euid(),
         })
@@ -710,6 +728,18 @@ impl Broker {
         &self.event_hub
     }
 
+    /// Returns a handle to the daemon's RAM-only Antigravity LS credential vault (`O-M5`).
+    pub fn agy_creds(&self) -> callyard_harnesses::agy::AgyCredentialVault {
+        self.agy_creds.clone()
+    }
+
+    /// Actively prunes RAM-only Antigravity LS credentials whose owner root PID has exited
+    /// (`Opus M2`, `Astra M6`).
+    pub fn prune_dead_agy_credentials(&self) -> usize {
+        self.agy_creds
+            .prune_dead(|pid| self.probe.is_pid_alive(pid))
+    }
+
     /// Drains all committed `event_log` rows newer than the hub's monotonic cursor, publishes
     /// them to live subscribers in strictly ascending `seq` order, and dispatches any matching
     /// operator event commands via `EventStreamHub`'s single post-lock dispatcher (`ADR-0012` §8, `B8`).
@@ -799,68 +829,180 @@ impl Broker {
         )
     }
 
-    /// Registers a Claude in-session plugin attachment on `plugin.sock`, verifying:
+    /// Registers a harness plugin/extension/sidecar attachment on `plugin.sock` (`claude`, `pi`,
+    /// `omp`, `opencode`, `agy`), verifying:
     /// - `peer.uid == expected_uid`
-    /// - `probe.verify_harness_executable(peer.pid, "claude")` (`C2`)
+    /// - verified harness binary (or genuine `callyard` sidecar binary for `agy`) (`C2`, `M5`)
     /// - No unauthorized takeover of a different still-alive `root_pid` (`C2`)
     pub fn register_plugin_session_verified(
         &self,
         peer: PeerCreds,
         params: &RegisterSessionParams,
     ) -> Result<callyard_store::RegisteredAttachment, RpcError> {
+        self.register_plugin_session_verified_with_observer(peer, params)
+            .map_err(|(err, _)| err)
+    }
+
+    /// Like [`Self::register_plugin_session_verified`], but when a live Window 2 takeover is
+    /// refused, also returns the newly recorded detachable `(observer_id, observer_token)` so
+    /// Window 2 can explicitly detach on session switch (`Astra H8`).
+    #[allow(clippy::too_many_lines)]
+    pub fn register_plugin_session_verified_with_observer(
+        &self,
+        peer: PeerCreds,
+        params: &RegisterSessionParams,
+    ) -> Result<callyard_store::RegisteredAttachment, (RpcError, Option<(String, String)>)> {
+        const SUPPORTED_PLUGIN_HARNESSES: &[&str] = &["claude", "pi", "omp", "opencode", "agy"];
         if peer.uid != self.expected_uid {
-            return Err(RpcError::new(
-                ErrorCode::Unauthorized,
-                "peer UID does not match broker owner",
+            return Err((
+                RpcError::new(
+                    ErrorCode::Unauthorized,
+                    "peer UID does not match broker owner",
+                ),
+                None,
             ));
         }
-        if !self.probe.verify_harness_executable(peer.pid, "claude") {
-            return Err(RpcError::new(
-                ErrorCode::Forbidden,
-                format!(
-                    "plugin /hello refused: peer PID {} is not a verified `claude` executable",
-                    peer.pid
+        let harness_lower = params.harness.to_ascii_lowercase();
+        if !SUPPORTED_PLUGIN_HARNESSES.contains(&harness_lower.as_str()) {
+            return Err((
+                RpcError::new(
+                    ErrorCode::Forbidden,
+                    format!("plugin /hello refused: unsupported harness `{harness_lower}`"),
                 ),
+                None,
+            ));
+        }
+        if harness_lower == "agy" {
+            let direct_agy = self.probe.verify_harness_executable(peer.pid, "agy");
+            let self_sidecar = self.probe.is_self_callyard_binary(peer.pid);
+            // Strictly require EITHER direct `agy` binary OR genuine `callyard` sidecar with a
+            // verified live `agy` ancestor (`params.root_pid != peer.pid`, `O-H1`). Never let an
+            // orphan `callyard hook agy sidecar` register as its own root!
+            let sidecar_with_agy_root = self_sidecar
+                && params.root_pid > 0
+                && params.root_pid != peer.pid
+                && self.probe.verify_harness_executable(params.root_pid, "agy")
+                && self.probe.is_pid_descendant_of(params.root_pid, peer.pid);
+            if !direct_agy && !sidecar_with_agy_root {
+                return Err((
+                    RpcError::new(
+                        ErrorCode::Forbidden,
+                        format!(
+                            "plugin /hello refused: agy sidecar peer PID {} lacks a verified live `agy` ancestor root (root_pid={})",
+                            peer.pid, params.root_pid
+                        ),
+                    ),
+                    None,
+                ));
+            }
+        } else if !self
+            .probe
+            .verify_harness_executable(peer.pid, &harness_lower)
+        {
+            return Err((
+                RpcError::new(
+                    ErrorCode::Forbidden,
+                    format!(
+                        "plugin /hello refused: peer PID {} is not a verified `{harness_lower}` executable",
+                        peer.pid
+                    ),
+                ),
+                None,
             ));
         }
         if !self.restart_engine.ensure_boot_transition_recorded(self) {
-            return Err(RpcError::new(
-                ErrorCode::Internal,
-                "daemon startup boot transition still pending; retry registration shortly",
+            return Err((
+                RpcError::new(
+                    ErrorCode::Internal,
+                    "daemon startup boot transition still pending; retry registration shortly",
+                ),
+                None,
             ));
+        }
+        let mut normalized = params.clone();
+        normalized.harness = harness_lower;
+        // Strip secrets (`csrf_token`, `ls_address`) and untrusted `agentapi_bin` before any SQLite write (`O-M4`, `O-M5`, `Opus LOW`).
+        if let Some(obj) = normalized.endpoint_meta.as_object_mut() {
+            obj.remove("csrf_token");
+            obj.remove("ls_address");
+            obj.remove("agentapi_bin");
         }
         let existing = self
             .store
-            .get_active_attachment_by_native(&params.harness, &params.native_session_id)
-            .map_err(store_to_rpc_err)?;
+            .get_active_attachment_by_native(&normalized.harness, &normalized.native_session_id)
+            .map_err(|e| (store_to_rpc_err(e), None))?;
         let allow_takeover = match existing.as_ref() {
             None => true,
             Some(old) => {
-                old.root_pid == params.root_pid
+                old.root_pid == normalized.root_pid
                     || !self.probe.is_pid_alive(old.root_pid)
                     || !self
                         .probe
                         .verify_harness_executable(old.root_pid, &old.harness)
             }
         };
-        let reg = if let Some(old) = existing {
+        let (reg_res, recorded_observer) = if let Some(old) = existing {
             let _permit = self.barrier.acquire(&old.conversation_id);
-            self.store
-                .register_plugin_session(params, allow_takeover)
-                .map_err(store_to_rpc_err)?
+            let recorded_observer = if allow_takeover {
+                None
+            } else {
+                // Record live Window 2 presence as a detachable non-delivering observer BEFORE
+                // rejecting takeover so `ADR-0010` `--reclaim` tracks Window 2 liveness even if
+                // Window 1 runs `/new`, while allowing clean detachment on session switch (`A-H7`, `Astra H8`)!
+                let start_time = self.probe.pid_start_time(normalized.root_pid);
+                self.store
+                    .record_live_window_observer(
+                        &old.conversation_id,
+                        normalized.root_pid,
+                        start_time,
+                        &normalized.harness,
+                        normalized.now,
+                    )
+                    .ok()
+                    .flatten()
+            };
+            (
+                self.store
+                    .register_plugin_session(&normalized, allow_takeover)
+                    .map_err(store_to_rpc_err),
+                recorded_observer,
+            )
         } else {
-            self.store
-                .register_plugin_session(params, allow_takeover)
-                .map_err(store_to_rpc_err)?
+            (
+                self.store
+                    .register_plugin_session(&normalized, allow_takeover)
+                    .map_err(store_to_rpc_err),
+                None,
+            )
         };
+        let mut reg = match reg_res {
+            Ok(r) => r,
+            Err(err) => return Err((err, recorded_observer)),
+        };
+        // Suppress reclaim offer while any live secondary observer window still holds the predecessor (`A-H7`).
+        if let Some(ref cand) = reg.reclaim_candidate {
+            let live_obs = self
+                .prune_and_check_live_observers(&cand.old_conversation_id, normalized.now)
+                .map_err(|e| (e, None))?;
+            if live_obs {
+                reg.reclaim_candidate = None;
+            }
+        }
+        self.spawn_async_host_enrichment(
+            &reg.attachment_id,
+            reg.location_rev,
+            normalized.root_pid,
+            &normalized.cwd,
+            &normalized.endpoint_meta,
+        );
         let _ = self
             .restart_engine
             .on_session_reconnected(self, &reg.conversation_id);
         Ok(reg)
     }
 
-    /// Authenticates a Claude plugin HTTP-over-UDS caller strictly against `plugin_cap_hash` +
-    /// `peer.pid == att.root_pid` + verified `claude` executable (`C3`, `ADR-0008`, `ADR-0009`).
+    /// Authenticates a plugin/extension/sidecar HTTP-over-UDS caller strictly against
+    /// `plugin_cap_hash` + verified PID/ancestry + verified executable (`C3`, `ADR-0008`, `ADR-0009`).
     pub fn authenticate_plugin_token(
         &self,
         peer: PeerCreds,
@@ -868,6 +1010,7 @@ impl Broker {
         attachment_id: &str,
         plugin_token: &str,
     ) -> Result<AttachmentRecord, RpcError> {
+        const SUPPORTED_PLUGIN_HARNESSES: &[&str] = &["claude", "pi", "omp", "opencode", "agy"];
         if peer.uid != self.expected_uid {
             return Err(RpcError::new(
                 ErrorCode::Unauthorized,
@@ -890,18 +1033,32 @@ impl Broker {
                 format!("attachment `{attachment_id}` has been superseded"),
             ));
         }
-        if att.harness != "claude" || att.native_session_id != native_session_id {
+        if !SUPPORTED_PLUGIN_HARNESSES.contains(&att.harness.as_str())
+            || att.native_session_id != native_session_id
+        {
             return Err(RpcError::new(
                 ErrorCode::Forbidden,
                 "session ID or harness does not match authenticated plugin attachment",
             ));
         }
-        if peer.pid != att.root_pid || !self.probe.verify_harness_executable(peer.pid, "claude") {
+        let peer_ok = if att.harness == "agy" {
+            let direct_agy =
+                peer.pid == att.root_pid && self.probe.verify_harness_executable(peer.pid, "agy");
+            let sidecar_ok = self.probe.is_self_callyard_binary(peer.pid)
+                && att.root_pid > 0
+                && peer.pid != att.root_pid
+                && self.probe.verify_harness_executable(att.root_pid, "agy")
+                && self.probe.is_pid_descendant_of(att.root_pid, peer.pid);
+            direct_agy || sidecar_ok
+        } else {
+            peer.pid == att.root_pid && self.probe.verify_harness_executable(peer.pid, &att.harness)
+        };
+        if !peer_ok {
             return Err(RpcError::new(
                 ErrorCode::PeerPidMismatch,
                 format!(
-                    "plugin peer PID {} does not match verified claude root_pid {}",
-                    peer.pid, att.root_pid
+                    "plugin peer PID {} does not match verified {} root_pid {}",
+                    peer.pid, att.harness, att.root_pid
                 ),
             ));
         }
@@ -920,11 +1077,398 @@ impl Broker {
         Ok(att)
     }
 
-    /// Executes a Claude `/callyard` slash command arriving exclusively over `plugin.sock` (`C3`).
+    /// Mints a single-use call ticket for an authenticated `plugin.sock` root attachment
+    /// (`pi`, `omp`, `opencode`, `ADR-0008`, `ADR-0009`).
+    pub fn authorize_call_for_plugin(
+        &self,
+        att: &AttachmentRecord,
+        tool_use_id: &str,
+        command_sha256: &str,
+    ) -> Result<(String, i64), RpcError> {
+        let now = self.now_secs();
+        self.store
+            .mint_call_ticket(
+                &att.conversation_id,
+                &att.attachment_id,
+                tool_use_id,
+                command_sha256,
+                now,
+                60,
+            )
+            .map_err(store_to_rpc_err)
+    }
+
+    /// Increments `compaction_epoch` for an authenticated `plugin.sock` attachment (`ADR-0009`),
+    /// optionally deduplicating on a persistent `compaction_marker` across restarts (`O-M9`, `A-H3`).
+    /// Returns [`callyard_store::CompactionMarkerOutcome`] preserving each marker's ORIGINAL epoch
+    /// and current `guidance_delivered_epoch` (`Astra R5-H3`, `Astra R8-H1`, `Astra R8-H4`).
+    pub fn record_compaction_for_plugin_with_marker(
+        &self,
+        att: &AttachmentRecord,
+        marker: Option<&str>,
+    ) -> Result<callyard_store::CompactionMarkerOutcome, RpcError> {
+        self.record_compaction_for_plugin_with_marker_and_offset(att, marker, None, None, None)
+    }
+
+    pub fn record_compaction_for_plugin_with_marker_and_offset(
+        &self,
+        att: &AttachmentRecord,
+        marker: Option<&str>,
+        line_end_offset: Option<u64>,
+        transcript_gen: Option<&str>,
+        transcript_size: Option<u64>,
+    ) -> Result<callyard_store::CompactionMarkerOutcome, RpcError> {
+        self.store
+            .record_compaction_with_marker_and_offset_and_size(
+                &att.conversation_id,
+                marker,
+                line_end_offset,
+                transcript_gen,
+                transcript_size,
+            )
+            .map_err(store_to_rpc_err)
+    }
+
+    /// Increments `compaction_epoch` for an authenticated `plugin.sock` attachment (`ADR-0009`).
+    pub fn record_compaction_for_plugin(&self, att: &AttachmentRecord) -> Result<i64, RpcError> {
+        self.store
+            .record_compaction(&att.conversation_id)
+            .map_err(store_to_rpc_err)
+    }
+
+    /// Explicitly detaches a secondary observer by authenticated `(observer_id, observer_token)`
+    /// (`Astra H8`: Window 2 switched sessions or closed while staying alive).
+    pub fn detach_observer_for_plugin(
+        &self,
+        peer: PeerCreds,
+        observer_id: &str,
+        observer_token: &str,
+    ) -> Result<bool, RpcError> {
+        if peer.uid != self.expected_uid {
+            return Err(RpcError::new(
+                ErrorCode::Unauthorized,
+                "peer UID does not match broker owner",
+            ));
+        }
+        self.store
+            .detach_observer_by_token(observer_id, observer_token, peer.pid, self.now_secs())
+            .map_err(store_to_rpc_err)
+    }
+
+    /// Registers a live LS-level `agy` sidecar bridge strictly in daemon RAM (`Astra B2`, `O-H1`):
+    /// requires the genuine `callyard` binary AND a verified live `agy` ancestor (`root_pid != peer.pid`).
+    pub fn register_agy_sidecar_bridge(
+        &self,
+        peer: PeerCreds,
+        root_pid: u32,
+        harness_version: &str,
+    ) -> Result<(String, String), RpcError> {
+        if peer.uid != self.expected_uid {
+            return Err(RpcError::new(
+                ErrorCode::Unauthorized,
+                "peer UID does not match broker owner",
+            ));
+        }
+        let valid_sidecar = self.probe.is_self_callyard_binary(peer.pid)
+            && root_pid > 0
+            && root_pid != peer.pid
+            && self.probe.verify_harness_executable(root_pid, "agy")
+            && self.probe.is_pid_descendant_of(root_pid, peer.pid);
+        if !valid_sidecar {
+            return Err(RpcError::new(
+                ErrorCode::Forbidden,
+                format!(
+                    "agy bridge registration refused: peer PID {} lacks verified `agy` ancestor root_pid={root_pid}",
+                    peer.pid
+                ),
+            ));
+        }
+        let bridge_id = format!("agy-bridge-{}", uuid::Uuid::now_v7().simple());
+        let token = format!(
+            "agyb_{}{}",
+            uuid::Uuid::now_v7().simple(),
+            uuid::Uuid::now_v7().simple()
+        );
+        let auth = AgyBridgeAuth {
+            bridge_id: bridge_id.clone(),
+            root_pid,
+            peer_pid: peer.pid,
+            token_hash: sha256_hex(token.as_bytes()),
+            harness_version: harness_version.to_string(),
+        };
+        if let Ok(mut map) = self.agy_bridges.write() {
+            map.retain(|_, b| {
+                self.probe.is_pid_alive(b.root_pid) && self.probe.is_pid_alive(b.peer_pid)
+            });
+            map.insert(bridge_id.clone(), auth);
+        }
+        Ok((bridge_id, token))
+    }
+
+    /// Authenticates an LS-level `agy` sidecar bridge on `/agy-bridge/events` or `/agy-bridge/ack`.
+    pub fn authenticate_agy_sidecar_bridge(
+        &self,
+        peer: PeerCreds,
+        bridge_id: &str,
+        token: &str,
+    ) -> Result<AgyBridgeAuth, RpcError> {
+        if peer.uid != self.expected_uid {
+            return Err(RpcError::new(
+                ErrorCode::Unauthorized,
+                "peer UID does not match broker owner",
+            ));
+        }
+        if !self.probe.is_self_callyard_binary(peer.pid) {
+            return Err(RpcError::new(
+                ErrorCode::Forbidden,
+                "agy bridge requires genuine callyard sidecar binary",
+            ));
+        }
+        let auth = self
+            .agy_bridges
+            .read()
+            .ok()
+            .and_then(|m| m.get(bridge_id).cloned())
+            .ok_or_else(|| RpcError::new(ErrorCode::Unauthorized, "unknown agy sidecar bridge"))?;
+        if auth.peer_pid != peer.pid
+            || auth.token_hash != sha256_hex(token.as_bytes())
+            || !self.probe.is_pid_alive(auth.root_pid)
+        {
+            return Err(RpcError::new(
+                ErrorCode::Forbidden,
+                "agy sidecar bridge credentials or ancestor invalid",
+            ));
+        }
+        Ok(auth)
+    }
+
+    /// Resolves a connected `PluginHub` key for an `agy` conversation: first checks per-attachment
+    /// sidecar streams, then checks live LS-level `agy` sidecar bridges matching the attachment's
+    /// `root_pid` (`Astra B2`).
+    pub fn resolve_agy_bridge_key<F>(
+        &self,
+        conversation_id: &str,
+        attachment_id: &str,
+        is_connected: F,
+    ) -> Option<String>
+    where
+        F: Fn(&str) -> bool,
+    {
+        if is_connected(attachment_id) {
+            return Some(attachment_id.to_string());
+        }
+        let att = self.store.get_attachment(attachment_id).ok().flatten()?;
+        if att.conversation_id != conversation_id || !att.harness.eq_ignore_ascii_case("agy") {
+            return None;
+        }
+        let guard = self.agy_bridges.read().ok()?;
+        guard
+            .values()
+            .find(|b| b.root_pid == att.root_pid && is_connected(&b.bridge_id))
+            .map(|b| b.bridge_id.clone())
+    }
+
+    /// Checks tracked secondary window observers on `conversation_id`, pruning any whose `root_pid`
+    /// has exited OR whose OS process start time changed (PID-reuse guard, `A-H7`, `Opus LOW`),
+    /// returning `true` iff at least one verified secondary window is still active.
+    fn prune_and_check_live_observers(
+        &self,
+        conversation_id: &str,
+        now: i64,
+    ) -> Result<bool, RpcError> {
+        let obs_rows = self
+            .store
+            .list_live_window_observers(conversation_id)
+            .map_err(store_to_rpc_err)?;
+        let mut dead = Vec::new();
+        let mut any_live = false;
+        for (aid, pid, expected_start) in obs_rows {
+            let alive = self.probe.is_pid_alive(pid);
+            let start_ok = match (expected_start, self.probe.pid_start_time(pid)) {
+                (Some(exp), Some(cur)) => exp == cur,
+                _ => true,
+            };
+            if alive && start_ok {
+                any_live = true;
+            } else {
+                dead.push(aid);
+            }
+        }
+        if !dead.is_empty() {
+            let _ = self
+                .store
+                .detach_dead_observers(conversation_id, &dead, now)
+                .map_err(store_to_rpc_err)?;
+        }
+        Ok(any_live)
+    }
+
+    /// Correlates a native incoming mail envelope observed inside an authenticated `plugin.sock`
+    /// extension/plugin (`pi`, `omp`, `opencode`) directly by `(conversation_id, short_id, sha256)`
+    /// WITHOUT `LIMIT 64` truncation (`ADR-0009`, `Astra M1`).
+    pub fn observe_prompt_for_plugin(
+        &self,
+        att: &AttachmentRecord,
+        short_id: &str,
+        envelope_sha256: &str,
+        native_corr_id: &str,
+    ) -> Result<Option<callyard_protocol::DeliveryStatus>, RpcError> {
+        let now = self.now_secs();
+        let normalized_short = parse_short_id(short_id)
+            .map_err(|e| RpcError::new(ErrorCode::BadRequest, e.to_string()))?;
+        let Some(dlv) = self
+            .store
+            .find_observable_delivery_by_short_id_and_sha(
+                &att.conversation_id,
+                &normalized_short,
+                envelope_sha256,
+            )
+            .map_err(store_to_rpc_err)?
+        else {
+            return Ok(None);
+        };
+        let Some(attempt_id) = dlv
+            .uncertain_attempt_id
+            .as_deref()
+            .or(dlv.attempt_id.as_deref())
+        else {
+            return Ok(None);
+        };
+        let (status, _) = self
+            .store
+            .observe_delivery_attempt(
+                &dlv.delivery_id,
+                attempt_id,
+                &att.conversation_id,
+                dlv.recipient_epoch,
+                native_corr_id,
+                envelope_sha256,
+                now,
+            )
+            .map_err(store_to_rpc_err)?;
+        self.drain_committed_events();
+        Ok(Some(status))
+    }
+
+    /// Detaches an authenticated `plugin.sock` attachment cleanly on shutdown or `/new` (`ADR-0010`),
+    /// and triggers the post-`SessionEnd` terminal host-quit check on non-`/clear`/`/new` shutdowns
+    /// so `SIGHUP` host quits (`cmux 2`/`rex`/`tmux`) on `pi`/`omp`/`opencode` are classified as
+    /// `host_quit` and preserve `brb` resume notes just like `claude`/`codex` (`M3-02`, `M5`).
+    pub fn session_end_for_plugin(
+        &self,
+        att: &AttachmentRecord,
+        reason: &str,
+    ) -> Result<callyard_store::SessionEndOutcome, RpcError> {
+        let now = self.now_secs();
+        let _permit = self.barrier.acquire(&att.conversation_id);
+        let detached_host_rec = self
+            .store
+            .list_active_host_attachments()
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|r| r.attachment_id == att.attachment_id)
+            });
+        let outcome = self
+            .store
+            .record_session_end(
+                &att.harness,
+                &att.native_session_id,
+                reason,
+                att.root_pid,
+                now,
+            )
+            .map_err(store_to_rpc_err)?;
+        if outcome.detached_attachments > 0 && att.harness == "agy" {
+            self.agy_creds.remove(&outcome.conversation_id);
+        }
+        if outcome.detached_attachments > 0 {
+            self.emit_event(
+                "session_ended",
+                serde_json::json!({
+                    "conversation_id": outcome.conversation_id,
+                    "harness": att.harness,
+                    "reason": reason,
+                    "clear_lineage_recorded": outcome.clear_lineage_recorded,
+                }),
+                now,
+            );
+            if reason != "clear"
+                && reason != "new"
+                && let Some(host_rec) = detached_host_rec
+            {
+                self.spawn_post_session_end_host_quit_check(host_rec);
+            }
+        }
+        self.drain_committed_events();
+        Ok(outcome)
+    }
+
+    /// Updates execution state (`working`/`idle`/`waiting_approval`) for an authenticated
+    /// `plugin.sock` attachment (`H3`).
+    pub fn report_state_for_plugin(
+        &self,
+        att: &AttachmentRecord,
+        state: &str,
+    ) -> Result<usize, RpcError> {
+        self.report_state_with_tool_correlation_for_plugin(att, state, None, None)
+    }
+
+    /// Updates attachment state and optionally records a correlated `tool_call_completed`
+    /// event when a post-tool hook (`tool_result` / `execute.after`) reports a completed
+    /// outgoing `tool_use_id` (`A-M7`).
+    pub fn report_state_with_tool_correlation_for_plugin(
+        &self,
+        att: &AttachmentRecord,
+        state: &str,
+        tool_use_id: Option<&str>,
+        tool_outcome: Option<&str>,
+    ) -> Result<usize, RpcError> {
+        let now = self.now_secs();
+        let state_update = self
+            .store
+            .update_attachment_state_and_arm_reminders(&att.attachment_id, state, now)
+            .map_err(store_to_rpc_err)?;
+        if state_update.state_changed || state_update.armed_owed_reminders > 0 {
+            self.emit_event(
+                "attachment_state_changed",
+                serde_json::json!({
+                    "conversation_id": att.conversation_id,
+                    "attachment_id": att.attachment_id,
+                    "state": state,
+                    "armed_owed_reminders": state_update.armed_owed_reminders,
+                }),
+                now,
+            );
+        }
+        if let Some(tid) = tool_use_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let (ticket_matched, ticket_consumed, command_sha256) = self
+                .store
+                .lookup_tool_call_correlation(&att.attachment_id, tid)
+                .map_err(store_to_rpc_err)?;
+            self.emit_event(
+                "tool_call_completed",
+                serde_json::json!({
+                    "conversation_id": att.conversation_id,
+                    "attachment_id": att.attachment_id,
+                    "harness": att.harness,
+                    "tool_use_id": tid,
+                    "outcome": tool_outcome.unwrap_or("ok"),
+                    "ticket_matched": ticket_matched,
+                    "ticket_consumed": ticket_consumed,
+                    "command_sha256": command_sha256,
+                }),
+                now,
+            );
+        }
+        Ok(state_update.armed_owed_reminders)
+    }
+
+    /// Executes a slash command arriving exclusively over `plugin.sock` (`C3`).
     ///
-    /// This is the ONLY code path that can grant [`OperatorSurface::ClaudeComposer`], and only
-    /// after [`Self::authenticate_plugin_token`] verified `plugin_cap_hash`, `peer.pid == att.root_pid`,
-    /// and a genuine `claude` binary.
+    /// This is the ONLY code path that can grant [`OperatorSurface::ClaudeComposer`], and ONLY
+    /// for verified `claude` attachments (`att.harness == "claude" && is_composer_origin`).
+    /// Non-Claude harnesses (`pi`, `omp`, `opencode`) ALWAYS execute as `Principal::Agent` (`ADR-0007`).
     #[allow(clippy::too_many_lines)]
     pub fn handle_plugin_composer_cmd(
         &self,
@@ -939,7 +1483,7 @@ impl Broker {
             return RpcResponse::failure(op_id, err);
         }
         let now = self.now_secs();
-        let principal = if is_composer_origin {
+        let principal = if is_composer_origin && att.harness == "claude" {
             Principal::Operator {
                 pid: peer.pid,
                 surface: OperatorSurface::ClaudeComposer {
@@ -1105,6 +1649,7 @@ impl Broker {
             RpcMethod::BrbCancel { run_id } => {
                 self.handle_brb_cancel(&principal, op_id.as_deref(), method, run_id.as_deref(), now)
             }
+            RpcMethod::OpLookup { op_id } => self.handle_op_lookup(&principal, op_id, now),
             RpcMethod::FocusMember {
                 member_name,
                 expected_conversation_id,
@@ -1141,36 +1686,114 @@ impl Broker {
         peer: PeerCreds,
         req: &RpcRequest,
     ) -> RpcResponse {
+        self.handle_request_with_handoff_on(channel, peer, req).0
+    }
+
+    /// Dispatches a versioned JSON-RPC request arriving on an explicit [`SocketChannel`],
+    /// optionally returning a [`crate::worker::PeerDispatchPermit`] that the socket server MUST
+    /// hold across the bounded UDS response write (e.g., `CheckPendingFallbackMail` handoff
+    /// serialization against `pause`/`leave`/`reclaim`/attachment replacement, `Astra H1`).
+    pub fn handle_request_with_handoff_on(
+        &self,
+        channel: SocketChannel,
+        peer: PeerCreds,
+        req: &RpcRequest,
+    ) -> (RpcResponse, Option<crate::worker::PeerDispatchPermit>) {
         let op_id = req.op_id.clone();
         if req.protocol_version != PROTOCOL_VERSION {
-            return RpcResponse::failure(
-                op_id,
-                RpcError::new(
-                    ErrorCode::ProtocolVersionMismatch,
-                    format!(
-                        "unsupported protocol version {}; broker serves v{PROTOCOL_VERSION}",
-                        req.protocol_version
+            return (
+                RpcResponse::failure(
+                    op_id,
+                    RpcError::new(
+                        ErrorCode::ProtocolVersionMismatch,
+                        format!(
+                            "unsupported protocol version {}; broker serves v{PROTOCOL_VERSION}",
+                            req.protocol_version
+                        ),
                     ),
                 ),
+                None,
             );
         }
         if peer.uid != self.expected_uid {
-            return RpcResponse::failure(
-                op_id,
-                RpcError::new(
-                    ErrorCode::Unauthorized,
-                    format!(
-                        "peer UID {} does not match broker UID {}",
-                        peer.uid, self.expected_uid
+            return (
+                RpcResponse::failure(
+                    op_id,
+                    RpcError::new(
+                        ErrorCode::Unauthorized,
+                        format!(
+                            "peer UID {} does not match broker UID {}",
+                            peer.uid, self.expected_uid
+                        ),
                     ),
                 ),
+                None,
             );
         }
 
-        match self.dispatch_method(channel, peer, req) {
-            Ok(result) => RpcResponse::success(op_id, result),
-            Err(err) => RpcResponse::failure(op_id, err),
+        // Fast-path fallback claim holds the peer dispatch barrier (`global_pause` + per-conv)
+        // continuously across `claim_next_agy_fallback_delivery` AND through `server.rs`'s
+        // bounded UDS response write (`ADR-0004`, `Astra H1`).
+        if let RpcMethod::CheckPendingFallbackMail {
+            harness,
+            native_session_id,
+        } = &req.method
+        {
+            return match self.handle_check_pending_fallback_mail(
+                channel,
+                peer,
+                harness,
+                native_session_id,
+            ) {
+                Ok((result, permit)) => (RpcResponse::success(op_id, result), permit),
+                Err(err) => (RpcResponse::failure(op_id, err), None),
+            };
         }
+
+        match self.dispatch_method(channel, peer, req) {
+            Ok(result) => (RpcResponse::success(op_id, result), None),
+            Err(err) => (RpcResponse::failure(op_id, err), None),
+        }
+    }
+
+    fn handle_check_pending_fallback_mail(
+        &self,
+        channel: SocketChannel,
+        peer: PeerCreds,
+        harness: &str,
+        native_session_id: &str,
+    ) -> Result<(RpcResult, Option<crate::worker::PeerDispatchPermit>), RpcError> {
+        self.ensure_sleep_reconciled().map_err(store_to_rpc_err)?;
+        require_hook_channel(channel, "CheckPendingFallbackMail")?;
+        if !harness.eq_ignore_ascii_case("agy") {
+            return Err(RpcError::new(
+                ErrorCode::Forbidden,
+                "CheckPendingFallbackMail is restricted to `agy` hooks",
+            ));
+        }
+        let att = self.authenticate_hook_attachment(peer, harness, native_session_id, None)?;
+        let now = self.now_secs();
+        // Acquire BOTH the shared global-pause permit AND per-conversation exclusive permit
+        // (`ADR-0004`, `Astra H1`) before revalidating attachment_id/attachment_gen and committing
+        // `status = 'attempting'`, holding the permit until `server.rs` completes the bounded write!
+        let permit = self.barrier.acquire_peer_dispatch(&att.conversation_id);
+        let item = self
+            .store
+            .claim_next_agy_fallback_delivery(
+                &att.conversation_id,
+                &att.attachment_id,
+                att.attachment_gen,
+                self.daemon_gen,
+                now,
+            )
+            .map_err(store_to_rpc_err)?;
+        let held_permit = item.is_some().then_some(permit);
+        Ok((
+            RpcResult::PendingFallbackMail {
+                items: item.into_iter().collect(),
+            },
+            held_permit,
+        ))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1317,6 +1940,22 @@ impl Broker {
                                     .verify_harness_executable(old.root_pid, &old.harness)
                         }
                     };
+                let mut clean_meta = endpoint_meta.clone();
+                if let Some(obj) = clean_meta.as_object_mut() {
+                    obj.remove("csrf_token");
+                    obj.remove("ls_address");
+                    obj.remove("agentapi_bin");
+                }
+                if !allow_takeover && let Some(ref old) = existing {
+                    let start_time = self.probe.pid_start_time(*root_pid);
+                    let _ = self.store.record_live_window_observer(
+                        &old.conversation_id,
+                        *root_pid,
+                        start_time,
+                        &harness_lower,
+                        now,
+                    );
+                }
                 let reg = self.register_session_with_barrier(
                     &RegisterSessionParams {
                         harness: harness_lower,
@@ -1333,7 +1972,7 @@ impl Broker {
                         cwd: cwd.clone(),
                         git_branch: git_branch.clone(),
                         model: model.clone(),
-                        endpoint_meta: endpoint_meta.clone(),
+                        endpoint_meta: clean_meta.clone(),
                         start_source: start_source.clone(),
                         derived_from_session_id: derived_from_session_id.clone(),
                         now,
@@ -1345,7 +1984,7 @@ impl Broker {
                     reg.location_rev,
                     *root_pid,
                     cwd,
-                    endpoint_meta,
+                    &clean_meta,
                 );
                 let _ = self
                     .restart_engine
@@ -1420,6 +2059,9 @@ impl Broker {
                     .store
                     .record_session_end(&harness_lower, native_session_id, reason, *root_pid, now)
                     .map_err(store_to_rpc_err)?;
+                if out.detached_attachments > 0 && harness_lower == "agy" {
+                    self.agy_creds.remove(&out.conversation_id);
+                }
                 // Only emit `session_ended` when an attachment was actually detached (`R2-L2`).
                 if out.detached_attachments > 0 {
                     self.emit_event(
@@ -1893,13 +2535,14 @@ impl Broker {
                     native_session_id,
                     attachment_id.as_deref(),
                 )?;
-                let epoch = self
+                let (epoch, mem_epoch) = self
                     .store
-                    .record_compaction(&att.conversation_id)
+                    .record_compaction_with_membership(&att.conversation_id)
                     .map_err(store_to_rpc_err)?;
                 Ok(RpcResult::CompactionRecorded {
                     conversation_id: att.conversation_id,
                     compaction_epoch: epoch,
+                    membership_epoch: mem_epoch,
                 })
             }
             RpcMethod::CheckGuidance {
@@ -1911,14 +2554,16 @@ impl Broker {
                 let aid = (!attachment_id.is_empty()).then_some(attachment_id.as_str());
                 let att =
                     self.authenticate_hook_attachment(peer, harness, native_session_id, aid)?;
-                let (restore, comp, delivered) = self
+                let (restore, comp, delivered, mem_epoch, is_joined) = self
                     .store
-                    .check_guidance(&att.conversation_id)
+                    .check_guidance_with_membership(&att.conversation_id)
                     .map_err(store_to_rpc_err)?;
                 Ok(RpcResult::GuidanceCheck {
                     restore_guidance: restore,
                     compaction_epoch: comp,
                     guidance_delivered_epoch: delivered,
+                    membership_epoch: mem_epoch,
+                    is_joined,
                     guidance_text: restore.then(|| STANDING_GUIDANCE.to_string()),
                 })
             }
@@ -1927,14 +2572,21 @@ impl Broker {
                 native_session_id,
                 attachment_id,
                 epoch,
+                membership_epoch,
             } => {
                 require_hook_channel(channel, "AckGuidance")?;
+                if *membership_epoch <= 0 {
+                    return Err(RpcError::new(
+                        ErrorCode::BadRequest,
+                        "AckGuidance requires a positive originating membership_epoch",
+                    ));
+                }
                 let aid = (!attachment_id.is_empty()).then_some(attachment_id.as_str());
                 let att =
                     self.authenticate_hook_attachment(peer, harness, native_session_id, aid)?;
                 let delivered = self
                     .store
-                    .ack_guidance(&att.conversation_id, *epoch)
+                    .ack_guidance(&att.conversation_id, *membership_epoch, *epoch)
                     .map_err(store_to_rpc_err)?;
                 Ok(RpcResult::GuidanceAcked {
                     conversation_id: att.conversation_id,
@@ -1985,27 +2637,19 @@ impl Broker {
                     self.authenticate_hook_attachment(peer, harness, native_session_id, None)?;
                 let normalized_short = parse_short_id(short_id)
                     .map_err(|e| RpcError::new(ErrorCode::BadRequest, e.to_string()))?;
-                let unknowns = self
+                if let Some(dlv) = self
                     .store
-                    .list_observable_deliveries_for_conversation(&att.conversation_id)
-                    .map_err(store_to_rpc_err)?;
-                for dlv in unknowns {
-                    if dlv.rendered_envelope_sha256.as_deref() != Some(envelope_sha256.as_str()) {
-                        continue;
-                    }
-                    let Ok(msg) = self.store.load_message_by_short_id(&normalized_short) else {
-                        continue;
-                    };
-                    if msg.msg_id != dlv.msg_id {
-                        continue;
-                    }
-                    let Some(attempt_id) = dlv
+                    .find_observable_delivery_by_short_id_and_sha(
+                        &att.conversation_id,
+                        &normalized_short,
+                        envelope_sha256,
+                    )
+                    .map_err(store_to_rpc_err)?
+                    && let Some(attempt_id) = dlv
                         .uncertain_attempt_id
                         .as_deref()
                         .or(dlv.attempt_id.as_deref())
-                    else {
-                        continue;
-                    };
+                {
                     let (status, preserved) = self
                         .store
                         .observe_delivery_attempt(
@@ -2412,6 +3056,41 @@ impl Broker {
                     armed_owed_reminders: state_update.armed_owed_reminders,
                 })
             }
+            RpcMethod::CorrelateToolResult {
+                harness,
+                native_session_id,
+                attachment_id,
+                tool_use_id,
+                outcome,
+                state,
+                agent_id,
+            } => {
+                require_hook_channel(channel, "CorrelateToolResult")?;
+                if agent_id.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    return Err(RpcError::new(
+                        ErrorCode::SubagentDenied,
+                        "subagent tool completion reports are ignored (`ADR-0009`)",
+                    ));
+                }
+                let att = self.authenticate_hook_attachment(
+                    peer,
+                    harness,
+                    native_session_id,
+                    attachment_id.as_deref(),
+                )?;
+                let armed = self.report_state_with_tool_correlation_for_plugin(
+                    &att,
+                    state,
+                    Some(tool_use_id),
+                    Some(outcome),
+                )?;
+                Ok(RpcResult::AttachmentStateUpdated {
+                    conversation_id: att.conversation_id,
+                    attachment_id: att.attachment_id,
+                    state: state.clone(),
+                    armed_owed_reminders: armed,
+                })
+            }
             RpcMethod::CompanionTrust {
                 bundle_path,
                 revoke,
@@ -2657,6 +3336,48 @@ impl Broker {
                     *dismiss,
                     now,
                 )
+            }
+            RpcMethod::CheckPendingFallbackMail {
+                harness,
+                native_session_id,
+            } => {
+                let (res, _permit) = self.handle_check_pending_fallback_mail(
+                    channel,
+                    peer,
+                    harness,
+                    native_session_id,
+                )?;
+                Ok(res)
+            }
+            RpcMethod::ConfirmAgyFallback {
+                harness,
+                native_session_id,
+                delivery_id,
+                attempt_id,
+            } => {
+                require_hook_channel(channel, "ConfirmAgyFallback")?;
+                if !harness.eq_ignore_ascii_case("agy") {
+                    return Err(RpcError::new(
+                        ErrorCode::Forbidden,
+                        "ConfirmAgyFallback is restricted to `agy` hooks",
+                    ));
+                }
+                let att =
+                    self.authenticate_hook_attachment(peer, harness, native_session_id, None)?;
+                let _permit = self.barrier.acquire(&att.conversation_id);
+                let status = self
+                    .store
+                    .confirm_agy_fallback_delivery(
+                        &att.conversation_id,
+                        delivery_id,
+                        attempt_id,
+                        now,
+                    )
+                    .map_err(store_to_rpc_err)?;
+                Ok(RpcResult::FallbackConfirmed {
+                    delivery_id: delivery_id.clone(),
+                    status,
+                })
             }
         }
     }
@@ -3255,6 +3976,12 @@ impl Broker {
             }
             (resolved_pred, held_permits)
         };
+
+        // Prune dead secondary observer windows on predecessor BEFORE checking liveness (`A-H7`),
+        // so live secondary windows block `--reclaim` and dead/closed ones unblock immediately!
+        if reclaim && let Some(ref pred_cid) = predecessor_conv_id {
+            let _ = self.prune_and_check_live_observers(pred_cid, now)?;
+        }
 
         // Capture monotonic latest membership epoch (COALESCE(MAX(epoch), 0)) AND live membership
         // name on target & predecessor for atomic OOB confirmation binding (`M2b-01` / `M2b-06`:
@@ -8570,6 +9297,21 @@ impl Broker {
                         .map_err(store_to_rpc_err)?;
                     return match consumed {
                         TicketConsumeResult::Fresh(att) => {
+                            // Capture transient RAM-only Antigravity LS credentials strictly from a
+                            // cryptographically verified `agy` root ticket call (NEVER persisted to SQLite, `O-M5`, `Opus M2`).
+                            if att.harness == "agy"
+                                && let (Some(addr), Some(csrf)) = (
+                                    claim.agy_ls_address.as_deref(),
+                                    claim.agy_csrf_token.as_deref(),
+                                )
+                            {
+                                self.agy_creds.insert_with_pid(
+                                    att.conversation_id.clone(),
+                                    addr.to_string(),
+                                    csrf.to_string(),
+                                    att.root_pid,
+                                );
+                            }
                             Ok(AuthOutcome::Ready(self.principal_for_attachment(&att)?))
                         }
                         TicketConsumeResult::AlreadyConsumed(att) => Ok(AuthOutcome::ReplayOnly {
@@ -8650,43 +9392,61 @@ impl Broker {
                 ))
             }
             SocketChannel::Hook => {
-                // Outside-sandbox Codex `PreToolUse` relay (`ADR-0005`, `ADR-0008`, `H1`):
-                // authenticates via `hook.sock` + `is_self_callyard_binary` + verified `codex`
-                // root ancestry + atomic single-use `tool_use_id` (zero `hook_token` on disk!).
+                // Outside-sandbox Codex (`PreToolUse`) and `agy` (`PreToolUse` under `--sandbox`
+                // and `PreInvocation` zero-token `/callyard <args>`) relay (`ADR-0005`, `ADR-0008`,
+                // `M5-01`, `H1`): authenticates via `hook.sock` + `is_self_callyard_binary` +
+                // verified harness root ancestry + atomic single-use `tool_use_id` (zero
+                // `hook_token` on disk!). Claude MUST continue to use single-use call tickets on
+                // `broker.sock`.
                 if !self.probe.is_self_callyard_binary(peer.pid) {
                     return Err(RpcError::new(
                         ErrorCode::Forbidden,
                         "hook.sock member relay requires the genuine `callyard` hook binary",
                     ));
                 }
-                let harness = claim.harness.as_deref().unwrap_or("");
-                if !harness.eq_ignore_ascii_case("codex") {
+                let harness_lc = claim.harness.as_deref().unwrap_or("").to_ascii_lowercase();
+                if !matches!(harness_lc.as_str(), "codex" | "agy") {
                     return Err(RpcError::new(
                         ErrorCode::Forbidden,
-                        "hook.sock member relay is restricted to Codex outside-sandbox PreToolUse hooks (Claude must use single-use call tickets on broker.sock)",
+                        "hook.sock member relay is restricted to Codex/agy outside-sandbox hooks (Claude must use single-use call tickets on broker.sock)",
                     ));
                 }
                 let sid = claim.native_session_id.as_deref().ok_or_else(|| {
                     RpcError::new(
                         ErrorCode::Unauthorized,
-                        "Codex hook relay requires native_session_id",
+                        "hook relay requires native_session_id",
                     )
                 })?;
                 let att = self.authenticate_hook_attachment(
                     peer,
-                    "codex",
+                    &harness_lc,
                     sid,
                     claim.attachment_id.as_deref(),
                 )?;
                 let tool_use_id = claim.tool_use_id.as_deref().ok_or_else(|| {
                     RpcError::new(
                         ErrorCode::Unauthorized,
-                        "Codex hook relay requires single-use tool_use_id (`H1`)",
+                        "hook relay requires single-use tool_use_id (`H1`)",
                     )
                 })?;
                 self.store
                     .record_relayed_tool_call(&att.attachment_id, tool_use_id, now)
                     .map_err(store_to_rpc_err)?;
+                // Also capture transient RAM-only `agy` LS credentials from verified outside-sandbox
+                // `--sandbox` `PreToolUse` relay (`Opus M2`, NEVER persisted to SQLite!).
+                if att.harness == "agy"
+                    && let (Some(addr), Some(csrf)) = (
+                        claim.agy_ls_address.as_deref(),
+                        claim.agy_csrf_token.as_deref(),
+                    )
+                {
+                    self.agy_creds.insert_with_pid(
+                        att.conversation_id.clone(),
+                        addr.to_string(),
+                        csrf.to_string(),
+                        att.root_pid,
+                    );
+                }
                 Ok(AuthOutcome::Ready(self.principal_for_attachment(&att)?))
             }
         }

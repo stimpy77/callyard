@@ -11,6 +11,15 @@ Re-run the relevant probe suites on **either** trigger:
    - Any macOS / Linux / Windows OS upgrade affecting Seatbelt, `AF_UNIX`, `launchd`, or `UNUserNotificationCenter`.
    - Before cutting a milestone tag that depends on harness behavior (`M2a`, `M2b`, `M3`, `M4`, `M5`, `M6`, `M7`).
 
+### Rerunning the `M5` Full 6-Harness Live Qualification Suite
+```sh
+# Active M5 6-harness live qualification suite (uses probes/m5/_common.py with .db-safe agy cleanup; probes/m1b/ remains frozen)
+python3 -B ./probes/m5/test_common.py
+python3 -B -u ./probes/m5/live-6-harness-matrix.py
+./scripts/verify-milestone.sh m5
+/bin/bash ./scripts/test-verifier.sh
+```
+
 ### Rerunning the `M1a` & `M1b` Qualification Suites
 ```sh
 # M1a core go/no-go probes
@@ -57,7 +66,7 @@ Every probe script in `probes/` MUST follow these six rules so results remain tr
    - Use short disposable `/tmp/cy-*` temp directories (`os.path.realpath`, keeping `AF_UNIX` paths well under macOS's 104-byte `sun_path` ceiling). All Callyard probe brokers are strictly UDS-only (`RestartableUdsSQLiteBroker` in `01`/`02` and `LocalUdsBroker` in `04` — zero Callyard broker TCP listening ports).
    - Isolate every harness profile: `CODEX_HOME` (copying **only** `auth.json` `0400`), `PI_CODING_AGENT_DIR`, `OMP_CODING_AGENT_DIR` (seeding `setupVersion: 3` in disposable `config.yml`), and OpenCode `HOME` / `XDG_*` / `OPENCODE_DB`. `ProfileWatchdog` snapshots operator profile digests (`9` operator config files + pre-existing `agy` `brain/` IDs) before and after every probe and fails closed on drift.
    - For Claude Code: ALWAYS pass `--strict-mcp-config --setting-sources local --plugin-dir <tmp>` so user hooks/MCPs are never loaded; wrap any `~/.claude.json` workspace-trust mutation inside `ClaudeConfigGuard` (exclusive `fcntl.flock`, `0600` durable backup before mutation, outermost `finally` atomic `0600` restoration with type-sensitive JSON comparison and pre-commit stat-race detection, preservation of external replacements including `{}` on originally-absent files, surgical preservation of concurrent operator edits occurring either before OR after `trust_workspace()`, `~/.claude/settings.json` SHA-256 tamper verification, and `claude purge -y <ws>` cleanup).
-   - For `agy`: wrap interactive workspaces inside `AgySettingsGuard` (type-sensitive JSON comparison + pre-commit stat-race detection so `trustedWorkspaces` strips ONLY disposable probe paths while preserving concurrent operator edits), use a private minimal runtime-env file (never dumping full `ANTIGRAVITY_*` credentials into a workspace), and clean ONLY probe-owned conversations via `safe_clean_agy_conversations()` (primary ownership from workspace-local hooks; secondary fallback enforces that `run_nonce` is strictly independent of `workspace_path` and requires structured `USER_INPUT` JSONL evidence containing `run_nonce` + workspace reference, preserving ambiguous or path-quoting conversations and never touching pre-existing `brain/` directories). **MANDATORY PRE-RUN REQUIREMENT BEFORE ANY FUTURE `agy` PROBE RUN (`M1b` Round 5 finding):** `agy 1.6.1` stores conversations as `<cid>.db` (not `<cid>.pb`) under `~/.gemini/antigravity-cli/conversations/`; before executing any future `agy` probe or re-qualification, update `safe_clean_agy_conversations()` in `probes/m1b/_common.py` to detect & delete probe-owned `<cid>.db` files (alongside `<cid>.pb` and `brain/<cid>/`) AND add a `.db` unit test in `probes/m1b/test_common.py` verifying non-empty `cleanup_rcs` and zero leftover probe `.db` files!
+   - For `agy`: wrap interactive workspaces inside `AgySettingsGuard` (type-sensitive JSON comparison + pre-commit stat-race detection so `trustedWorkspaces` strips ONLY disposable probe paths while preserving concurrent operator edits), use a private minimal runtime-env file (never dumping full `ANTIGRAVITY_*` credentials into a workspace), and clean ONLY probe-owned conversations via `safe_clean_agy_conversations()` in [`probes/m5/_common.py`](../probes/m5/_common.py) (which deletes probe-owned `<cid>.db` + `<cid>.pb` + `brain/<cid>/`, verified by `python3 -B probes/m5/test_common.py`, while leaving historical `probes/m1b/` frozen).
    - For third-party `opencode serve`: document explicitly as a disposable third-party harness loopback listener only (NOT a Callyard broker port — production Callyard daemon opens zero network ports per `AGENTS.md` Rule #4 / `ADR-0004`), enforce generated Basic Auth (verifying unauthenticated `401`), and verify listener shutdown on cleanup.
    - For `tmux` tests: use an isolated server (`tmux -L cy-probe-<rand>`) and `kill-server` in `finally:`. Never inject commands into live `tmux` or `cmux` workspaces.
    - Use fast, low-cost models (`haiku --effort low`, `gpt-6.1-terra` low, `gemini-helium-low`, OpenScale `deepseek/deepseek-v4.1-flash`) for live verification turns.

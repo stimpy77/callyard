@@ -2503,11 +2503,17 @@ fn m2a_plugin_http_uds_auth_and_delivery() {
 
     // 2. Subagent POST /hello (`agent_id` set) MUST return 403 (`C2`)!
     let sub_body = serde_json::to_vec(&PluginHelloRequest {
+        harness: None,
         sid: "claude-sid-sub".to_string(),
         att: "nonce-sub".to_string(),
         agent_id: Some("subagent-9".to_string()),
         cwd: Some("/tmp/ws".to_string()),
         transcript_path: None,
+        session_file: None,
+        previous_session_file: None,
+        start_source: None,
+        derived_from_session_id: None,
+        endpoint_meta: None,
         harness_version: Some("2.1.354".to_string()),
         sandbox_mode: Some("sandbox-enabled".to_string()),
         permission_mode: Some("default".to_string()),
@@ -2530,11 +2536,17 @@ fn m2a_plugin_http_uds_auth_and_delivery() {
 
     // 3. Valid POST /hello registers Claude attachment and returns plugin token.
     let hello_body = serde_json::to_vec(&PluginHelloRequest {
+        harness: None,
         sid: "claude-sid-1".to_string(),
         att: "plugin-nonce-1".to_string(),
         agent_id: None,
         cwd: Some("/tmp/ws".to_string()),
         transcript_path: None,
+        session_file: None,
+        previous_session_file: None,
+        start_source: None,
+        derived_from_session_id: None,
+        endpoint_meta: None,
         harness_version: Some("2.1.354".to_string()),
         sandbox_mode: Some("sandbox-enabled".to_string()),
         permission_mode: Some("default".to_string()),
@@ -3400,11 +3412,17 @@ fn m2a_plugin_error_after_wire_sent_without_pre_enqueue_becomes_unknown() {
 
     // Register Claude plugin over `/hello` and join via composer `/cmd`.
     let hello_body = serde_json::to_vec(&PluginHelloRequest {
+        harness: None,
         sid: "claude-h2".to_string(),
         att: "n1".to_string(),
         agent_id: None,
         cwd: Some("/tmp".to_string()),
         transcript_path: None,
+        session_file: None,
+        previous_session_file: None,
+        start_source: None,
+        derived_from_session_id: None,
+        endpoint_meta: None,
         harness_version: Some("2.1.354".to_string()),
         sandbox_mode: Some("sandbox-enabled".to_string()),
         permission_mode: Some("default".to_string()),

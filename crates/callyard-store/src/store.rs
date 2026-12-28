@@ -271,6 +271,7 @@ pub struct ClaimedDelivery {
     pub endpoint_meta: serde_json::Value,
     pub compaction_epoch: i64,
     pub guidance_delivered_epoch: i64,
+    pub compaction_marker: Option<String>,
 }
 
 /// Outcome of validating and consuming a single-use `PreToolUse` call ticket (`H6`, `M17`).
@@ -1175,15 +1176,14 @@ impl Store {
             )?;
         }
 
-        // Same-process `/clear` predecessor pairing (`ADR-0010`): when `SessionStart(source="clear")`
-        // arrives from a verified PID that just emitted `SessionEnd(reason="clear")`, pair
-        // `new_conv_id -> old_conv_id` (cross-checked against `derived_from_session_id` when
+        // Same-process `/clear` (`claude`) or `/new` (`pi`, `omp`) predecessor pairing (`ADR-0010`):
+        // pair `new_conv_id -> old_conv_id` (cross-checked against `derived_from_session_id` when
         // supplied) and offer one-step `--reclaim`. Never pairs forks or already-joined sessions!
         let mut reclaim_candidate: Option<ReclaimCandidate> = None;
-        if already_joined_as.is_none()
-            && p.start_source.as_deref() == Some("clear")
-            && p.root_pid > 0
-        {
+        let is_clear_source = p.start_source.as_deref() == Some("clear")
+            || ((p.harness == "pi" || p.harness == "omp")
+                && p.start_source.as_deref() == Some("new"));
+        if already_joined_as.is_none() && is_clear_source && p.root_pid > 0 {
             let pending: Option<(String, String, String, String, i64)> = tx
                 .query_row(
                     "SELECT old_conversation_id, old_native_id, old_name, old_description, ended_at
@@ -1278,6 +1278,7 @@ impl Store {
     /// Handles a harness `SessionEnd` lifecycle hook (`ADR-0010`): immediately detaches active
     /// attachments on `native_session_id`, transitions membership to `offline` when zero active
     /// attachments remain, and records same-PID clear lineage when `reason == "clear"`.
+    #[allow(clippy::too_many_lines)]
     pub fn record_session_end(
         &self,
         harness: &str,
@@ -1304,19 +1305,36 @@ impl Store {
             )));
         };
 
-        let detached = if root_pid > 0 {
-            tx.execute(
+        let (detached_primary, detached_obs) = if root_pid > 0 {
+            let n_act = tx.execute(
                 "UPDATE attachments SET active = 0, state = 'detached', updated_at = ?1
                  WHERE conversation_id = ?2 AND active = 1 AND root_pid = ?3",
                 params![now, conv_id, i64::from(root_pid)],
-            )?
+            )?;
+            let n_obs = tx.execute(
+                "UPDATE attachments SET state = 'detached', updated_at = ?1
+                 WHERE conversation_id = ?2 AND active = 0 AND state != 'detached' AND attachment_id LIKE 'obs-%' AND root_pid = ?3",
+                params![now, conv_id, i64::from(root_pid)],
+            )?;
+            (n_act, n_obs)
         } else {
-            tx.execute(
+            let n_act = tx.execute(
                 "UPDATE attachments SET active = 0, state = 'detached', updated_at = ?1
                  WHERE conversation_id = ?2 AND active = 1",
                 params![now, conv_id],
-            )?
+            )?;
+            let n_obs = tx.execute(
+                "UPDATE attachments SET state = 'detached', updated_at = ?1
+                 WHERE conversation_id = ?2 AND active = 0 AND state != 'detached' AND attachment_id LIKE 'obs-%'",
+                params![now, conv_id],
+            )?;
+            (n_act, n_obs)
         };
+        let detached = detached_primary + detached_obs;
+
+        let is_clear_reason = reason.eq_ignore_ascii_case("clear")
+            || ((harness.eq_ignore_ascii_case("pi") || harness.eq_ignore_ascii_case("omp"))
+                && reason.eq_ignore_ascii_case("new"));
 
         let still_active: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM attachments WHERE conversation_id = ?1 AND active = 1)",
@@ -1337,9 +1355,9 @@ impl Store {
             )?;
             crate::brb_store::bump_daemon_alive_tx(&tx, now)?;
             // Immediately flag any pending/wait_pls `brb` response as `departed_mid_run` on a
-            // normal session exit (except `/clear`, which reclaims seamlessly, `R3-M3`) so the
-            // operator is prompted right away instead of waiting for the countdown timeout.
-            if !reason.eq_ignore_ascii_case("clear")
+            // normal session exit (except `/clear` and `pi`/`omp` `/new`, which reclaim seamlessly,
+            // `R3-M3`, `O-L2`) so the operator is prompted right away instead of waiting for timeout.
+            if !is_clear_reason
                 && let Some(ep) = tx
                     .query_row(
                         "SELECT epoch FROM memberships
@@ -1354,9 +1372,11 @@ impl Store {
             }
         }
 
+        // Record `/clear` reclaim lineage ONLY when a primary active attachment (NOT a secondary
+        // Window-2 `obs-*` observer row) detached (`Opus LOW` false-lineage fix).
         let mut clear_lineage_recorded = false;
-        if detached > 0
-            && reason.eq_ignore_ascii_case("clear")
+        if detached_primary > 0
+            && is_clear_reason
             && root_pid > 0
             && let Some(live) = get_live_membership_conn(&tx, &conv_id)?
         {
@@ -1540,6 +1560,42 @@ impl Store {
         Ok((ticket, expires_at))
     }
 
+    /// Looks up whether `tool_use_id` was authorized via `call_tickets` or relayed via
+    /// `relayed_tool_calls` for `attachment_id`, returning `(ticket_matched, ticket_consumed,
+    /// command_sha256)` for post-tool outgoing completion correlation (`A-M7`).
+    pub fn lookup_tool_call_correlation(
+        &self,
+        attachment_id: &str,
+        tool_use_id: &str,
+    ) -> Result<(bool, bool, Option<String>), StoreError> {
+        let conn = self.lock()?;
+        let ticket_row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT command_sha256, consumed
+                 FROM call_tickets
+                 WHERE attachment_id = ?1 AND tool_use_id = ?2
+                 ORDER BY created_at DESC LIMIT 1",
+                params![attachment_id, tool_use_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((cmd_sha, consumed)) = ticket_row {
+            return Ok((true, consumed != 0, Some(cmd_sha)));
+        }
+        let relayed: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM relayed_tool_calls
+                 WHERE attachment_id = ?1 AND tool_use_id = ?2",
+                params![attachment_id, tool_use_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if relayed.is_some() {
+            return Ok((true, true, None));
+        }
+        Ok((false, false, None))
+    }
+
     /// Marks an exited attachment detached and transitions its membership to `'offline'`
     /// if no other active attachment exists (`H3`).
     pub fn mark_attachment_offline(&self, attachment_id: &str, now: i64) -> Result<(), StoreError> {
@@ -1601,8 +1657,195 @@ impl Store {
         Ok(())
     }
 
-    /// Lists `Unknown` and `Attempting` deliveries for a conversation so `UserPromptSubmit`
-    /// (`ObservePrompt`) can observe deliveries regardless of whether the worker has settled (`Medium 1`).
+    /// Records a secondary live window holding the same conversation as a detachable,
+    /// non-delivering observer (`active = 0, state = 'idle', attachment_id = 'obs-...'`) with
+    /// an authenticated `observer_token` and OS `pid_start_time` (`A-H7`, `Astra H8`, `Opus LOW`)
+    /// so the two-window single-receiver fence stays intact while allowing clean detachment on
+    /// session switch even when the process remains alive!
+    pub fn record_live_window_observer(
+        &self,
+        conversation_id: &str,
+        root_pid: u32,
+        pid_start_time: Option<i64>,
+        harness: &str,
+        now: i64,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        if root_pid == 0 {
+            return Ok(None);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let token = format!("obs_{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+        let token_hash = sha256_hex(token.as_bytes());
+        let meta_json = serde_json::json!({
+            "two_window_observer": true,
+            "pid_start_time": pid_start_time,
+        })
+        .to_string();
+
+        let existing_id: Option<String> = tx
+            .query_row(
+                "SELECT attachment_id FROM attachments
+                 WHERE conversation_id = ?1 AND active = 0 AND attachment_id LIKE 'obs-%' AND root_pid = ?2
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![conversation_id, i64::from(root_pid)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let att_id = if let Some(eid) = existing_id {
+            tx.execute(
+                "UPDATE attachments
+                 SET state = 'idle', plugin_cap_hash = ?1, endpoint_meta_json = ?2, updated_at = ?3
+                 WHERE attachment_id = ?4",
+                params![token_hash, meta_json, now, eid],
+            )?;
+            eid
+        } else {
+            let next_gen: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(attachment_gen), 0) + 1 FROM attachments WHERE conversation_id = ?1",
+                [conversation_id],
+                |r| r.get(0),
+            )?;
+            let new_id = format!("obs-{}", Uuid::now_v7().simple());
+            tx.execute(
+                "INSERT INTO attachments
+                    (attachment_id, conversation_id, attachment_gen, auth_cap_hash, plugin_cap_hash,
+                     root_pid, harness, harness_version, sandbox_mode, permission_mode,
+                     host_kind, state, endpoint_meta_json, active, location_rev, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, '', ?4, ?5, ?6, 'unknown', 'default', 'default', 'plain', 'idle', ?7, 0, 0, ?8, ?8)",
+                params![
+                    new_id,
+                    conversation_id,
+                    next_gen,
+                    token_hash,
+                    i64::from(root_pid),
+                    harness,
+                    meta_json,
+                    now
+                ],
+            )?;
+            new_id
+        };
+        tx.commit()?;
+        Ok(Some((att_id, token)))
+    }
+
+    /// Lists all live secondary observers `(attachment_id, root_pid, pid_start_time)` (`A-H7`, `Opus LOW`).
+    pub fn list_live_window_observers(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<(String, u32, Option<i64>)>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT attachment_id, root_pid, endpoint_meta_json FROM attachments
+             WHERE conversation_id = ?1 AND active = 0 AND state != 'detached' AND attachment_id LIKE 'obs-%' AND root_pid > 0",
+        )?;
+        let rows = stmt
+            .query_map([conversation_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .filter_map(Result::ok)
+            .filter_map(|(aid, pid_i64, meta_s)| {
+                let pid = u32::try_from(pid_i64).ok()?;
+                let start_time = serde_json::from_str::<serde_json::Value>(&meta_s)
+                    .ok()
+                    .and_then(|v| v.get("pid_start_time").and_then(serde_json::Value::as_i64));
+                Some((aid, pid, start_time))
+            })
+            .collect();
+        Ok(rows)
+    }
+
+    /// Explicitly detaches a secondary observer by authenticated `(observer_id, token, peer_pid)`
+    /// when Window 2 switches sessions or shuts down while its process stays alive (`Astra H8`).
+    pub fn detach_observer_by_token(
+        &self,
+        observer_id: &str,
+        observer_token: &str,
+        peer_pid: u32,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        if !observer_id.starts_with("obs-") || observer_token.trim().is_empty() {
+            return Ok(false);
+        }
+        let expected_hash = sha256_hex(observer_token.as_bytes());
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE attachments
+             SET state = 'detached', updated_at = ?1
+             WHERE attachment_id = ?2 AND active = 0 AND state != 'detached'
+               AND plugin_cap_hash = ?3 AND root_pid = ?4",
+            params![now, observer_id, expected_hash, i64::from(peer_pid)],
+        )?;
+        tx.commit()?;
+        Ok(updated > 0)
+    }
+
+    /// Marks dead/PID-reused secondary observer IDs as `detached` (`A-H7`, `Opus LOW`).
+    pub fn detach_dead_observers(
+        &self,
+        conversation_id: &str,
+        dead_observer_ids: &[String],
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        if dead_observer_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut count = 0usize;
+        for aid in dead_observer_ids {
+            count += tx.execute(
+                "UPDATE attachments SET state = 'detached', updated_at = ?1
+                 WHERE conversation_id = ?2 AND active = 0 AND state != 'detached' AND attachment_id = ?3",
+                params![now, conversation_id, aid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Directly finds an observable delivery by exact `(conversation_id, short_id, envelope_sha256)`
+    /// WITHOUT `LIMIT 64` truncation (`Astra M1`) while preserving `O-M11` audit immutability!
+    pub fn find_observable_delivery_by_short_id_and_sha(
+        &self,
+        conversation_id: &str,
+        short_id: &str,
+        envelope_sha256: &str,
+    ) -> Result<Option<DeliveryRecord>, StoreError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT d.delivery_id, d.msg_id, d.recipient_conv_id, d.recipient_epoch, d.recipient_seq,
+                    d.lane, d.status, d.held_paused, d.held_dnd, d.claim_owner, d.daemon_gen,
+                    d.expected_attachment_gen, d.attempt_id, d.attempt_count, d.uncertain_attempt_id,
+                    d.uncertain_at, d.observed_at, d.observed_attempt_id, d.observed_native_corr_id,
+                    d.replied_at, d.reply_msg_id, d.inbox_fetched_at, d.native_corr_id,
+                    d.rendered_envelope_sha256
+             FROM deliveries d
+             JOIN messages m ON m.msg_id = d.msg_id
+             WHERE d.recipient_conv_id = ?1
+               AND m.short_id = ?2
+               AND d.rendered_envelope_sha256 = ?3
+               AND (d.status IN ('unknown', 'attempting')
+                    OR (d.status IN ('accepted', 'replied') AND d.observed_at IS NULL))
+             ORDER BY CASE WHEN d.status IN ('unknown', 'attempting') THEN 0 ELSE 1 END ASC,
+                      d.created_at ASC
+             LIMIT 1",
+            params![conversation_id, short_id, envelope_sha256],
+            row_to_delivery,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// Lists observable deliveries for a conversation so native hooks (`ObservePrompt`) can resolve
+    /// `unknown` / `attempting` rows and record first-time `observed_at` on `accepted` rows
+    /// WITHOUT ever overwriting an already-recorded `accepted` observation (`O-M11`).
     pub fn list_observable_deliveries_for_conversation(
         &self,
         conversation_id: &str,
@@ -1616,8 +1859,11 @@ impl Store {
                     replied_at, reply_msg_id, inbox_fetched_at, native_corr_id,
                     rendered_envelope_sha256
              FROM deliveries
-             WHERE recipient_conv_id = ?1 AND status IN ('unknown', 'attempting')
-             ORDER BY created_at ASC",
+             WHERE recipient_conv_id = ?1
+               AND (status IN ('unknown', 'attempting') OR (status IN ('accepted', 'replied') AND observed_at IS NULL))
+             ORDER BY CASE WHEN status IN ('unknown', 'attempting') THEN 0 ELSE 1 END ASC,
+                      created_at ASC
+             LIMIT 64",
         )?;
         let rows = stmt
             .query_map([conversation_id], row_to_delivery)?
@@ -1647,6 +1893,781 @@ impl Store {
             .query_map([conversation_id], row_to_delivery)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Periodically settles any stale `agy-preinv-fallback` `attempting` deliveries to `unknown`
+    /// across ALL conversations (`Astra H2`, `Opus #1`) so a lost `PreInvocation` response or
+    /// crashed turn NEVER wedges the normal delivery worker even if no subsequent `agy` turn occurs!
+    ///
+    /// Active-turn protection (`Opus #1`): while the conversation's active attachment is still
+    /// running a turn (`state IN ('working', 'waiting_approval')`), keep the fallback `attempting`
+    /// up to a 30-minute safety ceiling so >90 s turns still confirm cleanly at `Stop` (starting
+    /// Type-2 owed reminder clocks!). Once idle, detached, or past the 30-minute ceiling, settle
+    /// after 90 s without auto-replay.
+    pub fn settle_stale_agy_fallback_deliveries(&self, now: i64) -> Result<usize, StoreError> {
+        const AGY_FALLBACK_STALE_SECS: i64 = 90;
+        const AGY_FALLBACK_ACTIVE_TURN_CEILING_SECS: i64 = 1800;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stale_cutoff = now.saturating_sub(AGY_FALLBACK_STALE_SECS);
+        let active_ceiling_cutoff = now.saturating_sub(AGY_FALLBACK_ACTIVE_TURN_CEILING_SECS);
+        let stale_rows: Vec<(String, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT d.delivery_id, d.attempt_id
+                 FROM deliveries d
+                 WHERE d.status = 'attempting'
+                   AND d.claim_owner = 'agy-preinv-fallback'
+                   AND (
+                       d.updated_at <= ?2
+                       OR (
+                           d.updated_at <= ?1
+                           AND NOT EXISTS (
+                               SELECT 1 FROM attachments a
+                               WHERE a.conversation_id = d.recipient_conv_id
+                                 AND a.active = 1
+                                 AND a.state IN ('working', 'waiting_approval')
+                           )
+                       )
+                   )",
+            )?;
+            stmt.query_map(params![stale_cutoff, active_ceiling_cutoff], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let count = stale_rows.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        for (stale_dlv, stale_att) in stale_rows {
+            tx.execute(
+                "UPDATE deliveries
+                 SET status = 'unknown',
+                     uncertain_attempt_id = COALESCE(uncertain_attempt_id, ?1),
+                     uncertain_at = COALESCE(uncertain_at, ?2),
+                     updated_at = ?2
+                 WHERE delivery_id = ?3 AND status = 'attempting'",
+                params![stale_att, now, stale_dlv],
+            )?;
+            append_delivery_event_tx(
+                &tx,
+                &stale_dlv,
+                "agy_fallback_stale_unknown",
+                "unknown",
+                now,
+            )?;
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn claim_next_agy_fallback_delivery(
+        &self,
+        conversation_id: &str,
+        expected_attachment_id: &str,
+        expected_attachment_gen: i64,
+        daemon_gen: i64,
+        now: i64,
+    ) -> Result<Option<callyard_protocol::PendingFallbackMailItem>, StoreError> {
+        const AGY_FALLBACK_STALE_SECS: i64 = 90;
+        const AGY_FALLBACK_ACTIVE_TURN_CEILING_SECS: i64 = 1800;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Revalidate exact authenticated attachment identity & generation INSIDE the dispatch
+        // barrier + `BEGIN IMMEDIATE` transaction (`Astra H1`): if this attachment was superseded
+        // or detached while waiting on the barrier, refuse to claim!
+        let att_still_current: bool = tx
+            .query_row(
+                "SELECT 1 FROM attachments
+                 WHERE attachment_id = ?1
+                   AND conversation_id = ?2
+                   AND attachment_gen = ?3
+                   AND active = 1",
+                params![
+                    expected_attachment_id,
+                    conversation_id,
+                    expected_attachment_gen
+                ],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !att_still_current {
+            return Ok(None);
+        }
+        let Some(live) = get_live_membership_conn(&tx, conversation_id)? else {
+            return Ok(None);
+        };
+        let paused: bool = tx
+            .query_row("SELECT value FROM meta WHERE key = 'paused'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .is_some_and(|v| v == "1");
+
+        // 1. Settle any stale `agy-preinv-fallback` `attempting` rows into `unknown` without
+        //    replaying them so a lost PreInvocation response or crashed turn never wedges a lane!
+        //    (New `PreInvocation` on this conversation means any previous turn is no longer active
+        //    if >90s old, so settle at 90s on fresh PreInvocation or 1800s ceiling.)
+        let stale_cutoff = now.saturating_sub(AGY_FALLBACK_STALE_SECS);
+        let active_ceiling_cutoff = now.saturating_sub(AGY_FALLBACK_ACTIVE_TURN_CEILING_SECS);
+        let stale_rows: Vec<(String, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT delivery_id, attempt_id FROM deliveries
+                 WHERE recipient_conv_id = ?1 AND recipient_epoch = ?2
+                   AND status = 'attempting' AND claim_owner = 'agy-preinv-fallback'
+                   AND (updated_at <= ?3 OR updated_at <= ?4)",
+            )?;
+            stmt.query_map(
+                params![
+                    conversation_id,
+                    live.epoch,
+                    stale_cutoff,
+                    active_ceiling_cutoff
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut mut_dirty = !stale_rows.is_empty();
+        for (stale_dlv, stale_att) in stale_rows {
+            tx.execute(
+                "UPDATE deliveries
+                 SET status = 'unknown',
+                     uncertain_attempt_id = COALESCE(uncertain_attempt_id, ?1),
+                     uncertain_at = COALESCE(uncertain_at, ?2),
+                     updated_at = ?2
+                 WHERE delivery_id = ?3 AND status = 'attempting'",
+                params![stale_att, now, stale_dlv],
+            )?;
+            append_delivery_event_tx(
+                &tx,
+                &stale_dlv,
+                "agy_fallback_stale_unknown",
+                "unknown",
+                now,
+            )?;
+        }
+
+        // 2. Select at most ONE eligible delivery with lane-independent in-flight check
+        //    (`status IN ('attempting', 'claimed')` in the SAME lane so later mail cannot overtake
+        //    an active worker claim, `Opus LOW`; `unknown` never blocks subsequent mail per
+        //    ADR-0004; `operator_priority` bypasses `paused`; stale Type-2 owed reminders for
+        //    already-answered requests are dropped atomically instead of injected, `Opus M7`!).
+        let mut chosen = None;
+        for _ in 0..16usize {
+            let row = tx
+                .query_row(
+                    "SELECT d.delivery_id, d.msg_id, m.short_id, m.sender_conv_id, m.sender_name,
+                            m.msg_type, p.short_id AS reply_to_short_id, COALESCE(m.body, ''),
+                            COALESCE(d.last_error, ''), d.attempt_count
+                     FROM deliveries d
+                     JOIN messages m ON m.msg_id = d.msg_id
+                     LEFT JOIN messages p ON p.msg_id = m.reply_to_msg_id
+                     WHERE d.recipient_conv_id = ?1
+                       AND d.recipient_epoch = ?2
+                       AND d.status IN ('stored', 'failed_retryable')
+                       AND d.inbox_fetched_at IS NULL
+                       AND (d.lane = 'operator_priority' OR (?4 = 0 AND d.held_paused = 0))
+                       AND d.held_dnd = 0
+                       AND d.attempt_count >= 1
+                       AND d.last_error IS NOT NULL
+                       AND TRIM(d.last_error) != ''
+                       AND m.expires_at > ?3
+                       AND NOT EXISTS (
+                           SELECT 1 FROM deliveries inflight
+                           WHERE inflight.recipient_conv_id = d.recipient_conv_id
+                             AND inflight.recipient_epoch = d.recipient_epoch
+                             AND inflight.lane = d.lane
+                             AND inflight.status IN ('attempting', 'claimed')
+                       )
+                     ORDER BY CASE WHEN d.lane = 'operator_priority' THEN 0 ELSE 1 END ASC,
+                              d.created_at ASC
+                     LIMIT 1",
+                    params![conversation_id, live.epoch, now, i64::from(paused)],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, i64>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                            r.get::<_, String>(7)?,
+                            r.get::<_, String>(8)?,
+                            r.get::<_, i64>(9)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some(cand) = row else {
+                break;
+            };
+            if crate::m4_store::drop_if_stale_owed_reminder_tx(&tx, &cand.0, &cand.1, now)? {
+                mut_dirty = true;
+                continue;
+            }
+            chosen = Some(cand);
+            break;
+        }
+
+        let Some((
+            delivery_id,
+            msg_id,
+            short_id,
+            sender_conv_id,
+            sender_name,
+            msg_type_raw,
+            reply_to_short_id,
+            body,
+            last_error,
+            attempts_raw,
+        )) = chosen
+        else {
+            if mut_dirty {
+                tx.commit()?;
+            }
+            return Ok(None);
+        };
+
+        let mut others_stmt = tx.prepare(
+            "SELECT mem.name
+             FROM deliveries d
+             JOIN memberships mem
+               ON mem.conversation_id = d.recipient_conv_id AND mem.epoch = d.recipient_epoch
+             WHERE d.msg_id = ?1
+               AND NOT (d.recipient_conv_id = ?2 AND d.recipient_epoch = ?3)
+             ORDER BY mem.name ASC",
+        )?;
+        let other_recipients = others_stmt
+            .query_map(params![msg_id, conversation_id, live.epoch], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        drop(others_stmt);
+
+        let msg_type = MessageType::try_from(u8::try_from(msg_type_raw).unwrap_or(1))
+            .unwrap_or(MessageType::Fyi);
+        let is_operator = sender_conv_id.is_none();
+        let rendered_text = format_message_envelope(
+            is_operator,
+            &sender_name,
+            &short_id,
+            msg_type,
+            reply_to_short_id.as_deref(),
+            &other_recipients,
+            &body,
+            DEFAULT_INLINE_BODY_LIMIT,
+        );
+        let envelope_sha256 = sha256_hex(rendered_text.as_bytes());
+        let attempt_id = format!("agyfb-{}", Uuid::now_v7().simple());
+        let next_attempts = attempts_raw.saturating_add(1);
+
+        tx.execute(
+            "UPDATE deliveries
+             SET status = 'attempting',
+                 claim_owner = 'agy-preinv-fallback',
+                 daemon_gen = ?1,
+                 attempt_id = ?2,
+                 attempt_count = ?3,
+                 rendered_envelope_sha256 = ?4,
+                 updated_at = ?5
+             WHERE delivery_id = ?6",
+            params![
+                daemon_gen,
+                attempt_id,
+                next_attempts,
+                envelope_sha256,
+                now,
+                delivery_id
+            ],
+        )?;
+        // Mark the authenticated attachment as `working` atomically with `attempting` so the
+        // background sweeper does not prematurely settle an active >90 s turn to `unknown` (`Opus #1`)!
+        tx.execute(
+            "UPDATE attachments
+             SET state = 'working', updated_at = ?1
+             WHERE attachment_id = ?2 AND attachment_gen = ?3 AND active = 1",
+            params![now, expected_attachment_id, expected_attachment_gen],
+        )?;
+        append_delivery_event_tx(
+            &tx,
+            &delivery_id,
+            "agy_fallback_attempting",
+            "attempting",
+            now,
+        )?;
+        tx.commit()?;
+
+        let sender_label = if is_operator {
+            "operator".to_string()
+        } else {
+            format!("@{sender_name}")
+        };
+        Ok(Some(callyard_protocol::PendingFallbackMailItem {
+            delivery_id,
+            attempt_id,
+            short_id,
+            sender_label,
+            rendered_text,
+            envelope_sha256,
+            last_error,
+            attempts: u32::try_from(next_attempts.max(1)).unwrap_or(1),
+        }))
+    }
+
+    /// Confirms that a durably claimed `agy` `PreInvocation` fallback delivery finished its turn on
+    /// `Stop`, transitioning `attempting -> accepted` while preserving the original live-push
+    /// failure in `last_error` and unblocking subsequent mail (`O-H2`, `A-H1`).
+    pub fn confirm_agy_fallback_delivery(
+        &self,
+        conversation_id: &str,
+        delivery_id: &str,
+        attempt_id: &str,
+        now: i64,
+    ) -> Result<DeliveryStatus, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = tx
+            .query_row(
+                "SELECT recipient_conv_id, status, attempt_id, COALESCE(last_error, '')
+                 FROM deliveries WHERE delivery_id = ?1",
+                [delivery_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("delivery `{delivery_id}` not found")))?;
+        let (owner_conv, status_str, cur_attempt, orig_err) = row;
+        if owner_conv != conversation_id {
+            return Err(StoreError::Forbidden(
+                "delivery does not belong to caller conversation".to_string(),
+            ));
+        }
+        if cur_attempt.as_deref() != Some(attempt_id) {
+            return Err(StoreError::Forbidden(
+                "fallback confirm attempt_id does not match claimed attempt".to_string(),
+            ));
+        }
+        let cur_status = parse_delivery_status(&status_str)?;
+        // Fail closed (`Astra H3`): ONLY confirm an actively `attempting` fallback row — NEVER
+        // promote an already-settled `unknown` row from a late/unrelated `Stop`!
+        let next_status = match cur_status {
+            DeliveryStatus::Attempting => DeliveryStatus::Accepted,
+            DeliveryStatus::Accepted | DeliveryStatus::Replied => {
+                tx.commit()?;
+                return Ok(cur_status);
+            }
+            other => {
+                return Err(StoreError::InvalidState(format!(
+                    "cannot confirm fallback delivery in status `{}`",
+                    other.display_label(HoldFlags::default())
+                )));
+            }
+        };
+        let corr = format!("agy-fallback-{attempt_id}");
+        let annotated_err = if orig_err.contains("[surfaced via next-turn PreInvocation fallback]")
+        {
+            orig_err
+        } else {
+            format!("{orig_err} [surfaced via next-turn PreInvocation fallback]")
+        };
+        tx.execute(
+            "UPDATE deliveries
+             SET status = 'accepted',
+                 native_corr_id = COALESCE(native_corr_id, ?1),
+                 observed_at = COALESCE(observed_at, ?2),
+                 observed_attempt_id = COALESCE(observed_attempt_id, ?3),
+                 observed_native_corr_id = COALESCE(observed_native_corr_id, ?1),
+                 last_error = ?4,
+                 updated_at = ?2
+             WHERE delivery_id = ?5",
+            params![corr, now, attempt_id, annotated_err, delivery_id],
+        )?;
+        let _ = crate::m4_store::start_owed_reminder_clock_tx(&tx, delivery_id, now)?;
+        append_delivery_event_tx(&tx, delivery_id, "agy_fallback_accepted", "accepted", now)?;
+        tx.commit()?;
+        Ok(next_status)
+    }
+}
+
+/// Result of idempotent marker-scoped compaction recording (`Astra R5-H3`, `Astra R8-H1`, `Astra R8-H4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionMarkerOutcome {
+    /// Original compaction epoch associated with this marker (or newly incremented epoch when `recorded == true`).
+    pub compaction_epoch: i64,
+    /// Current `guidance_delivered_epoch` of the active/offline membership.
+    pub guidance_delivered_epoch: i64,
+    /// Membership epoch that owns this compaction record.
+    pub membership_epoch: i64,
+    /// `true` iff this call actually incremented `compaction_epoch` for a brand-new marker.
+    pub recorded: bool,
+}
+
+/// `(restore_guidance, compaction_epoch, guidance_delivered_epoch, membership_epoch, is_joined, latest_compaction_marker)`.
+pub type GuidanceCheckWithMarker = (bool, i64, i64, i64, bool, Option<String>);
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CompactionMarkerEntry {
+    marker: String,
+    epoch: i64,
+    #[serde(default)]
+    line_end_offset: Option<u64>,
+    #[serde(default)]
+    transcript_gen: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct LocalGuidanceWatermark {
+    transcript_gen: String,
+    offset: u64,
+}
+
+fn load_recent_compaction_markers_conn(
+    conn: &rusqlite::Connection,
+    mem_meta_key: &str,
+    cur_epoch: i64,
+) -> Result<Vec<CompactionMarkerEntry>, StoreError> {
+    // Strictly membership-scoped (`Astra R13-M1`): NEVER fall back to a conversation-wide legacy
+    // key across membership boundaries!
+    let mut recent_markers = Vec::new();
+    let stored_ring: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            [mem_meta_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(raw) = stored_ring {
+        if let Ok(entries) = serde_json::from_str::<Vec<CompactionMarkerEntry>>(&raw) {
+            recent_markers = entries;
+        } else if let Ok(legacy_arr) = serde_json::from_str::<Vec<String>>(&raw) {
+            for s in legacy_arr {
+                recent_markers.push(CompactionMarkerEntry {
+                    marker: s,
+                    epoch: cur_epoch,
+                    line_end_offset: None,
+                    transcript_gen: None,
+                });
+            }
+        } else if !raw.trim().is_empty() {
+            recent_markers.push(CompactionMarkerEntry {
+                marker: raw,
+                epoch: cur_epoch,
+                line_end_offset: None,
+                transcript_gen: None,
+            });
+        }
+    }
+    Ok(recent_markers)
+}
+
+fn load_local_guidance_watermark_conn(
+    conn: &rusqlite::Connection,
+    conversation_id: &str,
+    mem_epoch: i64,
+) -> Result<Option<LocalGuidanceWatermark>, StoreError> {
+    let key = format!("local_guidance_watermark:{conversation_id}:{mem_epoch}");
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", [&key], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(raw
+        .and_then(|s| serde_json::from_str::<LocalGuidanceWatermark>(&s).ok())
+        .filter(|w| !w.transcript_gen.trim().is_empty() && w.offset > 0))
+}
+
+fn latest_compaction_marker_for_epoch_conn(
+    conn: &rusqlite::Connection,
+    conversation_id: &str,
+    mem_epoch: i64,
+    comp_epoch: i64,
+) -> Result<Option<String>, StoreError> {
+    if comp_epoch <= 0 || mem_epoch <= 0 {
+        return Ok(None);
+    }
+    let mem_meta_key = format!("compaction_markers:{conversation_id}:{mem_epoch}");
+    let markers = load_recent_compaction_markers_conn(conn, &mem_meta_key, comp_epoch)?;
+    Ok(markers
+        .into_iter()
+        .rev()
+        .find(|e| e.epoch == comp_epoch)
+        .map(|e| e.marker))
+}
+
+impl Store {
+    /// Idempotently records a compaction transition with an optional persistent deduplication
+    /// marker (e.g., `OpenCode` compaction message ID/timestamp stored in `meta`) so
+    /// restarting the harness process NEVER double-records a historical compaction (`O-M9`, `A-H3`).
+    ///
+    /// Preserves the ORIGINAL `compaction_epoch` associated with each marker inside a bounded
+    /// 16-entry ring per `(conversation_id, membership_epoch)` so retrying an older marker `C1`
+    /// after a newer `C2` committed returns `C1`'s original epoch (`1`, NOT `2`) and NEVER lets
+    /// a delayed `C1` guidance ack suppress `C2`'s required guidance (`Astra R8-H1`, `Opus F3`).
+    pub fn record_compaction_with_marker(
+        &self,
+        conversation_id: &str,
+        marker: Option<&str>,
+    ) -> Result<CompactionMarkerOutcome, StoreError> {
+        self.record_compaction_with_marker_and_offset(conversation_id, marker, None, None)
+    }
+
+    /// Variant of [`Self::record_compaction_with_marker`] that additionally reconciles a
+    /// compaction's immutable JSONL `(line_end_offset, transcript_gen)` against any durably
+    /// recorded transcript-bound local guidance watermark (`local_guidance_watermark`) for the
+    /// exact `(conversation_id, membership_epoch, transcript_gen)`, preserving once-per-epoch
+    /// guidance across process exits while rejecting replaced transcripts and preserving
+    /// outstanding obligations under out-of-order registration (`Astra R12-H1`, `Astra R13-H2`,
+    /// `Opus R13-L2`).
+    pub fn record_compaction_with_marker_and_offset(
+        &self,
+        conversation_id: &str,
+        marker: Option<&str>,
+        line_end_offset: Option<u64>,
+        transcript_gen: Option<&str>,
+    ) -> Result<CompactionMarkerOutcome, StoreError> {
+        self.record_compaction_with_marker_and_offset_and_size(
+            conversation_id,
+            marker,
+            line_end_offset,
+            transcript_gen,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn record_compaction_with_marker_and_offset_and_size(
+        &self,
+        conversation_id: &str,
+        marker: Option<&str>,
+        line_end_offset: Option<u64>,
+        transcript_gen: Option<&str>,
+        transcript_size: Option<u64>,
+    ) -> Result<CompactionMarkerOutcome, StoreError> {
+        const MAX_RECENT_MARKERS: usize = 16;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let clean_marker = marker.map(str::trim).filter(|s| !s.is_empty());
+        let clean_gen = transcript_gen.map(str::trim).filter(|s| !s.is_empty());
+        let clean_end_off = line_end_offset.filter(|&o| o > 0);
+
+        let cur_row: Option<(i64, i64, i64)> = tx
+            .query_row(
+                "SELECT compaction_epoch, guidance_delivered_epoch, epoch FROM memberships
+                 WHERE conversation_id = ?1 AND status IN ('active', 'offline')
+                 ORDER BY epoch DESC LIMIT 1",
+                [conversation_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((cur_epoch, mut cur_del_epoch, cur_mem_epoch)) = cur_row else {
+            tx.commit()?;
+            return Ok(CompactionMarkerOutcome {
+                compaction_epoch: 0,
+                guidance_delivered_epoch: 0,
+                membership_epoch: 0,
+                recorded: false,
+            });
+        };
+
+        let mem_meta_key = format!("compaction_markers:{conversation_id}:{cur_mem_epoch}");
+        let mut recent_markers =
+            load_recent_compaction_markers_conn(&tx, &mem_meta_key, cur_epoch)?;
+        let wm_key = format!("local_guidance_watermark:{conversation_id}:{cur_mem_epoch}");
+        let mut stored_wm =
+            load_local_guidance_watermark_conn(&tx, conversation_id, cur_mem_epoch)?;
+        if let (Some(tgen), Some(wm)) = (clean_gen, stored_wm.as_ref())
+            && (wm.transcript_gen != tgen || transcript_size.is_some_and(|sz| sz < wm.offset))
+        {
+            // Transcript replaced or shrunk in-place under same membership (`Astra R13-H2`,
+            // `Opus R13-L2`, `Astra R23`): discard stale watermark so smaller offsets NEVER auto-ack!
+            tx.execute("DELETE FROM meta WHERE key = ?1", [&wm_key])?;
+            stored_wm = None;
+        }
+        let covered_by_wm = match (
+            clean_end_off,
+            clean_gen,
+            transcript_size,
+            stored_wm.as_ref(),
+        ) {
+            (Some(end_off), Some(tgen), Some(sz), Some(wm)) => {
+                wm.transcript_gen == tgen
+                    && sz >= wm.offset
+                    && sz >= end_off
+                    && wm.offset >= end_off
+            }
+            _ => false,
+        };
+        let all_epochs_covered = |from_excl: i64,
+                                  to_incl: i64,
+                                  entries: &[CompactionMarkerEntry],
+                                  wm: Option<&LocalGuidanceWatermark>|
+         -> bool {
+            let Some(w) = wm else {
+                return false;
+            };
+            if to_incl <= from_excl {
+                return true;
+            }
+            ((from_excl + 1)..=to_incl).all(|ep| {
+                entries.iter().any(|e| {
+                    e.epoch == ep
+                        && e.transcript_gen.as_deref() == Some(w.transcript_gen.as_str())
+                        && e.line_end_offset.is_some_and(|o| o > 0 && o <= w.offset)
+                })
+            })
+        };
+
+        if let Some(m) = clean_marker
+            && let Some(hit_idx) = recent_markers
+                .iter()
+                .position(|existing| existing.marker == m)
+        {
+            let mut mutated_ring = false;
+            if recent_markers[hit_idx].line_end_offset.is_none() && clean_end_off.is_some() {
+                recent_markers[hit_idx].line_end_offset = clean_end_off;
+                mutated_ring = true;
+            }
+            if recent_markers[hit_idx].transcript_gen.is_none() && clean_gen.is_some() {
+                recent_markers[hit_idx].transcript_gen = clean_gen.map(ToString::to_string);
+                mutated_ring = true;
+            }
+            if mutated_ring {
+                let encoded = serde_json::to_string(&recent_markers)?;
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![mem_meta_key, encoded],
+                )?;
+            }
+            let orig_ep = recent_markers[hit_idx].epoch;
+            if covered_by_wm
+                && orig_ep > cur_del_epoch
+                && all_epochs_covered(cur_del_epoch, orig_ep, &recent_markers, stored_wm.as_ref())
+            {
+                tx.execute(
+                    "UPDATE memberships
+                     SET guidance_delivered_epoch = MAX(guidance_delivered_epoch, ?1)
+                     WHERE conversation_id = ?2 AND epoch = ?3 AND status IN ('active', 'offline')",
+                    params![orig_ep, conversation_id, cur_mem_epoch],
+                )?;
+                cur_del_epoch = orig_ep;
+            }
+            tx.commit()?;
+            return Ok(CompactionMarkerOutcome {
+                compaction_epoch: orig_ep,
+                guidance_delivered_epoch: cur_del_epoch,
+                membership_epoch: cur_mem_epoch,
+                recorded: false,
+            });
+        }
+
+        // Out-of-order registration guard (`Astra R13-H2`): when a previously unseen historical
+        // compaction ALREADY covered by `stored_wm` arrives while a newer uncovered compaction
+        // obligation (`cur_epoch > cur_del_epoch`) is outstanding, record it at `cur_del_epoch`
+        // (already covered) without bumping `compaction_epoch`, advancing `guidance_delivered_epoch`,
+        // or clobbering the outstanding compaction's marker!
+        if covered_by_wm && cur_epoch > cur_del_epoch {
+            if let Some(m) = clean_marker {
+                recent_markers.push(CompactionMarkerEntry {
+                    marker: m.to_string(),
+                    epoch: cur_del_epoch,
+                    line_end_offset: clean_end_off,
+                    transcript_gen: clean_gen.map(ToString::to_string),
+                });
+                if recent_markers.len() > MAX_RECENT_MARKERS {
+                    let drop_n = recent_markers.len() - MAX_RECENT_MARKERS;
+                    recent_markers.drain(..drop_n);
+                }
+                let encoded = serde_json::to_string(&recent_markers)?;
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![mem_meta_key, encoded],
+                )?;
+            }
+            tx.commit()?;
+            return Ok(CompactionMarkerOutcome {
+                compaction_epoch: cur_del_epoch,
+                guidance_delivered_epoch: cur_del_epoch,
+                membership_epoch: cur_mem_epoch,
+                recorded: false,
+            });
+        }
+
+        let updated = tx.execute(
+            "UPDATE memberships
+             SET compaction_epoch = compaction_epoch + 1
+             WHERE conversation_id = ?1 AND epoch = ?2 AND status IN ('active', 'offline')",
+            params![conversation_id, cur_mem_epoch],
+        )?;
+        let (next_epoch, mut next_del_epoch, mem_epoch): (i64, i64, i64) = if updated > 0 {
+            tx.query_row(
+                "SELECT compaction_epoch, guidance_delivered_epoch, epoch FROM memberships
+                 WHERE conversation_id = ?1 AND epoch = ?2",
+                params![conversation_id, cur_mem_epoch],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .unwrap_or((0, 0, 0))
+        } else {
+            (0, 0, 0)
+        };
+        // Persist compaction marker + its EXACT assigned epoch strictly inside this membership's
+        // scoped ring (`Astra R13-M1`)!
+        if updated > 0
+            && let Some(m) = clean_marker
+        {
+            recent_markers.push(CompactionMarkerEntry {
+                marker: m.to_string(),
+                epoch: next_epoch,
+                line_end_offset: clean_end_off,
+                transcript_gen: clean_gen.map(ToString::to_string),
+            });
+            if recent_markers.len() > MAX_RECENT_MARKERS {
+                let drop_n = recent_markers.len() - MAX_RECENT_MARKERS;
+                recent_markers.drain(..drop_n);
+            }
+            let encoded = serde_json::to_string(&recent_markers)?;
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![mem_meta_key, encoded],
+            )?;
+        }
+        if updated > 0
+            && covered_by_wm
+            && next_epoch > next_del_epoch
+            && ((clean_marker.is_none() && cur_epoch == cur_del_epoch)
+                || all_epochs_covered(
+                    next_del_epoch,
+                    next_epoch,
+                    &recent_markers,
+                    stored_wm.as_ref(),
+                ))
+        {
+            tx.execute(
+                "UPDATE memberships
+                 SET guidance_delivered_epoch = MAX(guidance_delivered_epoch, ?1)
+                 WHERE conversation_id = ?2 AND epoch = ?3 AND status IN ('active', 'offline')",
+                params![next_epoch, conversation_id, cur_mem_epoch],
+            )?;
+            next_del_epoch = next_epoch;
+        }
+        tx.commit()?;
+        Ok(CompactionMarkerOutcome {
+            compaction_epoch: next_epoch,
+            guidance_delivered_epoch: next_del_epoch,
+            membership_epoch: mem_epoch,
+            recorded: updated > 0,
+        })
     }
 
     /// Atomically verifies PID ancestry + command hash and consumes a single-use call ticket (`ADR-0009`, `H6`, `M17`).
@@ -2372,7 +3393,13 @@ impl Store {
     }
 
     /// Increments `compaction_epoch` for a joined conversation (`ADR-0009`).
-    pub fn record_compaction(&self, conversation_id: &str) -> Result<i64, StoreError> {
+    /// Records a compaction transition and returns `(compaction_epoch, membership_epoch)` so
+    /// callers can bind post-compaction guidance acknowledgments to the exact originating
+    /// membership (`Astra R5-H3`).
+    pub fn record_compaction_with_membership(
+        &self,
+        conversation_id: &str,
+    ) -> Result<(i64, i64), StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let updated = tx.execute(
@@ -2386,58 +3413,175 @@ impl Store {
                 "conversation `{conversation_id}` is not joined"
             )));
         }
-        let epoch: i64 = tx.query_row(
-            "SELECT compaction_epoch FROM memberships
+        let (epoch, mem_epoch): (i64, i64) = tx.query_row(
+            "SELECT compaction_epoch, epoch FROM memberships
              WHERE conversation_id = ?1 AND status IN ('active', 'offline')
              ORDER BY epoch DESC LIMIT 1",
             [conversation_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         tx.commit()?;
-        Ok(epoch)
+        Ok((epoch, mem_epoch))
+    }
+
+    pub fn record_compaction(&self, conversation_id: &str) -> Result<i64, StoreError> {
+        self.record_compaction_with_membership(conversation_id)
+            .map(|(epoch, _)| epoch)
     }
 
     /// Checks whether post-compaction guidance must be restored before the next mail (`ADR-0009`).
     pub fn check_guidance(&self, conversation_id: &str) -> Result<(bool, i64, i64), StoreError> {
+        let (restore, comp, delivered, _, _) =
+            self.check_guidance_with_membership(conversation_id)?;
+        Ok((restore, comp, delivered))
+    }
+
+    /// Returns `(restore_guidance, compaction_epoch, guidance_delivered_epoch, membership_epoch, is_joined)`
+    /// so plugin adapters can scope local guidance debouncing to the active membership epoch
+    /// (`Opus M1`, `Astra M2`) and never inject fallback guidance into unjoined sessions (`Astra M1`).
+    pub fn check_guidance_with_membership(
+        &self,
+        conversation_id: &str,
+    ) -> Result<(bool, i64, i64, i64, bool), StoreError> {
+        let (restore, comp, delivered, mem_epoch, joined, _) =
+            self.check_guidance_with_marker(conversation_id)?;
+        Ok((restore, comp, delivered, mem_epoch, joined))
+    }
+
+    /// Returns `(restore_guidance, compaction_epoch, guidance_delivered_epoch, membership_epoch,
+    /// is_joined, latest_compaction_marker)` atomically under one store lock so adapters can
+    /// reconcile locally delivered guidance against the exact broker-recorded marker identity
+    /// instead of guessing epoch bounds (`Astra R12-H3`, `Astra R12-H4`).
+    pub fn check_guidance_with_marker(
+        &self,
+        conversation_id: &str,
+    ) -> Result<GuidanceCheckWithMarker, StoreError> {
         let conn = self.lock()?;
-        let row: Option<(i64, i64)> = conn
+        let row: Option<(i64, i64, i64)> = conn
             .query_row(
-                "SELECT compaction_epoch, guidance_delivered_epoch
+                "SELECT epoch, compaction_epoch, guidance_delivered_epoch
                  FROM memberships
                  WHERE conversation_id = ?1 AND status IN ('active', 'offline')
                  ORDER BY epoch DESC LIMIT 1",
                 [conversation_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
         match row {
-            Some((comp, delivered)) => Ok((delivered < comp, comp, delivered)),
-            None => Ok((false, 0, 0)),
+            Some((mem_epoch, comp, delivered)) => {
+                let marker = latest_compaction_marker_for_epoch_conn(
+                    &conn,
+                    conversation_id,
+                    mem_epoch,
+                    comp,
+                )?;
+                Ok((delivered < comp, comp, delivered, mem_epoch, true, marker))
+            }
+            None => Ok((false, 0, 0, 0, false, None)),
         }
     }
 
-    /// Advances `guidance_delivered_epoch` monotonically after post-compaction guidance delivery.
-    pub fn ack_guidance(&self, conversation_id: &str, epoch: i64) -> Result<i64, StoreError> {
+    /// Advances `guidance_delivered_epoch` monotonically after post-compaction guidance delivery,
+    /// STRICTLY requiring a positive `membership_epoch` matching the active membership's `epoch`
+    /// (NEVER accepting an omitted/`<= 0` wildcard!) and clamping `epoch <= compaction_epoch` so a
+    /// delayed acknowledgment from a prior membership can NEVER suppress guidance for a new
+    /// membership after leave+rejoin (`Astra H3`, `Astra R5-H3`).
+    pub fn ack_guidance(
+        &self,
+        conversation_id: &str,
+        membership_epoch: i64,
+        epoch: i64,
+    ) -> Result<i64, StoreError> {
+        self.ack_guidance_with_marker(conversation_id, membership_epoch, epoch, None, None, None)
+    }
+
+    /// Variant of [`Self::ack_guidance`] supporting:
+    /// - `expected_marker`: binds the ack strictly to that marker's recorded epoch inside
+    ///   `(conversation_id, membership_epoch)` with ZERO cross-membership legacy fallback
+    ///   (`Astra R12-H3`, `Astra R12-H4`, `Astra R13-M1`).
+    /// - `(guided_through_offset, transcript_gen)`: durably records a transcript-bound local
+    ///   guidance watermark in `meta` so cold restarts reconcile once-per-epoch while rejecting
+    ///   replaced transcripts (`Astra R12-H1`, `Astra R13-H2`, `Opus R13-L2`).
+    pub fn ack_guidance_with_marker(
+        &self,
+        conversation_id: &str,
+        membership_epoch: i64,
+        epoch: i64,
+        expected_marker: Option<&str>,
+        guided_through_offset: Option<u64>,
+        transcript_gen: Option<&str>,
+    ) -> Result<i64, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE memberships
-             SET guidance_delivered_epoch = MAX(guidance_delivered_epoch, ?1)
-             WHERE conversation_id = ?2 AND status IN ('active', 'offline')",
-            params![epoch, conversation_id],
-        )?;
-        let cur: i64 = tx
+        let row: Option<(i64, i64, i64)> = tx
             .query_row(
-                "SELECT guidance_delivered_epoch FROM memberships
+                "SELECT epoch, compaction_epoch, guidance_delivered_epoch
+                 FROM memberships
                  WHERE conversation_id = ?1 AND status IN ('active', 'offline')
                  ORDER BY epoch DESC LIMIT 1",
                 [conversation_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .optional()?
-            .unwrap_or(0);
+            .optional()?;
+        let Some((cur_mem_epoch, cur_comp_epoch, cur_delivered)) = row else {
+            tx.commit()?;
+            return Ok(0);
+        };
+        if membership_epoch <= 0 || membership_epoch != cur_mem_epoch {
+            // Missing/invalid or stale membership epoch -> ignore completely (`Astra R5-H3`)!
+            tx.commit()?;
+            return Ok(cur_delivered);
+        }
+        let clean_gen = transcript_gen.map(str::trim).filter(|s| !s.is_empty());
+        if let (Some(off), Some(tgen)) = (guided_through_offset.filter(|&o| o > 0), clean_gen) {
+            let prev_wm = load_local_guidance_watermark_conn(&tx, conversation_id, cur_mem_epoch)?;
+            let next_wm = match prev_wm {
+                Some(prev) if prev.transcript_gen == tgen => LocalGuidanceWatermark {
+                    transcript_gen: tgen.to_string(),
+                    offset: prev.offset.max(off),
+                },
+                _ => LocalGuidanceWatermark {
+                    transcript_gen: tgen.to_string(),
+                    offset: off,
+                },
+            };
+            let wm_key = format!("local_guidance_watermark:{conversation_id}:{cur_mem_epoch}");
+            let encoded = serde_json::to_string(&next_wm)?;
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![wm_key, encoded],
+            )?;
+        }
+        let clean_marker = expected_marker.map(str::trim).filter(|s| !s.is_empty());
+        let bounded_epoch = if let Some(m) = clean_marker {
+            let mem_meta_key = format!("compaction_markers:{conversation_id}:{cur_mem_epoch}");
+            let markers = load_recent_compaction_markers_conn(&tx, &mem_meta_key, cur_comp_epoch)?;
+            if let Some(hit) = markers.iter().find(|e| e.marker == m && e.epoch > 0) {
+                let bound = if epoch > 0 {
+                    epoch.min(hit.epoch)
+                } else {
+                    hit.epoch
+                };
+                bound.clamp(0, cur_comp_epoch)
+            } else {
+                0
+            }
+        } else {
+            epoch.clamp(0, cur_comp_epoch)
+        };
+        if bounded_epoch <= cur_delivered {
+            tx.commit()?;
+            return Ok(cur_delivered);
+        }
+        tx.execute(
+            "UPDATE memberships
+             SET guidance_delivered_epoch = MAX(guidance_delivered_epoch, ?1)
+             WHERE conversation_id = ?2 AND epoch = ?3 AND status IN ('active', 'offline')",
+            params![bounded_epoch, conversation_id, cur_mem_epoch],
+        )?;
         tx.commit()?;
-        Ok(cur)
+        Ok(bounded_epoch)
     }
 
     // -----------------------------------------------------------------------
@@ -4352,6 +5496,13 @@ impl Store {
             .collect::<Result<Vec<String>, _>>()?;
         drop(others_stmt);
 
+        let compaction_marker = latest_compaction_marker_for_epoch_conn(
+            &tx,
+            &recipient_conv_id,
+            recipient_epoch,
+            compaction_epoch,
+        )?;
+
         tx.commit()?;
 
         let msg_type = MessageType::try_from(u8::try_from(msg_type_raw).unwrap_or(1))
@@ -4383,6 +5534,7 @@ impl Store {
             endpoint_meta,
             compaction_epoch,
             guidance_delivered_epoch,
+            compaction_marker,
         }))
     }
 
@@ -5039,8 +6191,8 @@ impl Store {
             "UPDATE deliveries
              SET status = ?1,
                  observed_at = COALESCE(observed_at, ?2),
-                 observed_attempt_id = ?3,
-                 observed_native_corr_id = ?4,
+                 observed_attempt_id = COALESCE(observed_attempt_id, ?3),
+                 observed_native_corr_id = COALESCE(observed_native_corr_id, ?4),
                  native_corr_id = COALESCE(native_corr_id, ?4),
                  updated_at = ?2
              WHERE delivery_id = ?5",
@@ -6119,14 +7271,17 @@ fn join_conversation_with_events_tx(
             ));
         }
 
-        // Strict attachment-based liveness check (`ADR-0010`): refuse if ANY window/process
-        // still holds an active attachment on the predecessor conversation!
-        let holder_has_active_att: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM attachments WHERE conversation_id = ?1 AND active = 1)",
+        // Strict attachment-based liveness check (`ADR-0010`, `A-H7`): refuse if ANY window/process
+        // still holds an active attachment OR live secondary observer row on the predecessor!
+        let holder_has_live_window: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM attachments
+                WHERE conversation_id = ?1 AND (active = 1 OR (state != 'detached' AND attachment_id LIKE 'obs-%'))
+            )",
             [&holder_conv],
             |r| r.get(0),
         )?;
-        if holder_has_active_att {
+        if holder_has_live_window {
             return Err(StoreError::PredecessorStillActive {
                 conversation_id: holder_conv,
             });

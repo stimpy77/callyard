@@ -3214,6 +3214,10 @@ fn m2b_execve_stalled_daemon_150ms_hook_budget_and_plugin_ack_race() {
                 envelope_sha256: "0".repeat(64),
                 restore_guidance: false,
                 compaction_epoch: 0,
+                compaction_marker: None,
+                membership_epoch: 1,
+                guidance_text: None,
+                target_native_session_id: None,
             };
             let hub_c = Arc::clone(&race_hub);
             let att_c = att_id.clone();

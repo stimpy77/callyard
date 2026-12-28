@@ -17,16 +17,27 @@
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use callyard_daemon::{
-    current_ppid, find_harness_ancestor_pid, process_cmdline, process_start_time_secs,
+    PLUGIN_SOCK_NAME, current_ppid, default_runtime_dir, default_state_dir, ensure_socket_dir,
+    find_harness_ancestor_pid, process_cmdline, process_start_time_secs, verify_client_endpoint,
 };
 use callyard_harnesses::HOOK_BUDGET_MS;
+use callyard_harnesses::agy::{
+    AgentApiRunOutcome, AgyHookInput, AgyPreToolDecision, AgySlashParse, AgySourceMetadata,
+    DEFAULT_AGY_PUSH_TIMEOUT, agy_deny_output, agy_inject_ticket_output, agy_preinvocation_output,
+    agy_relay_output, build_agentapi_send_args, classify_agy_pre_tool_use,
+    extract_agy_stop_incoming_envelopes, format_agy_next_turn_fallback,
+    latest_agy_transcript_input_step, parse_agy_preinvocation_slash, resolve_agentapi_command,
+    run_agentapi_send_bounded,
+};
 use callyard_harnesses::claude::{
     ClaudeHookInput, ClaudePreToolDecision, classify_claude_pre_tool_use, claude_deny_output,
     claude_fail_closed_command_output, claude_inject_ticket_output,
@@ -37,8 +48,10 @@ use callyard_harnesses::codex::{
     codex_relay_output,
 };
 use callyard_protocol::{
-    CallerClaim, ErrorCode, RpcMethod, RpcRequest, RpcResult, canonical_request_digest,
+    CallerClaim, ErrorCode, PluginAckRequest, PluginOutboundEvent, RpcMethod, RpcRequest,
+    RpcResult, canonical_request_digest, sha256_hex,
 };
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::client::{BrokerClient, ClientError};
@@ -114,6 +127,12 @@ fn read_bounded_stdin_with_deadline(deadline: Instant) -> String {
 /// 120 ms internal deadline over both stdin read and broker UDS I/O so total process wall time
 /// stays <= 150 ms even against a stalled daemon or stalled stdin, `R2-M2`).
 pub fn run_hook(harness: &str, event: &str, stdout: &mut impl Write) -> ExitCode {
+    // Long-running `agy` plugin sidecar (`callyard hook agy sidecar`) runs outside the 150 ms
+    // single-turn hook budget (`ADR-0006`, `M5-01`).
+    if harness.eq_ignore_ascii_case("agy") && event.eq_ignore_ascii_case("sidecar") {
+        return run_agy_sidecar();
+    }
+
     let started = Instant::now();
     let deadline = started + Duration::from_millis(HOOK_INTERNAL_DEADLINE_MS.min(HOOK_BUDGET_MS));
 
@@ -122,6 +141,7 @@ pub fn run_hook(harness: &str, event: &str, stdout: &mut impl Write) -> ExitCode
     let (outcome_tag, out_json) = match harness.to_ascii_lowercase().as_str() {
         "claude" => handle_claude_hook(event, &raw_stdin, deadline),
         "codex" => handle_codex_hook(event, &raw_stdin, deadline),
+        "agy" => handle_agy_hook(event, &raw_stdin, deadline),
         _ => ("unknown_harness", serde_json::json!({})),
     };
 
@@ -129,13 +149,106 @@ pub fn run_hook(harness: &str, event: &str, stdout: &mut impl Write) -> ExitCode
     let _ = writeln!(stdout, "{text}");
     let _ = stdout.flush();
 
-    maybe_log_hook_timing(harness, event, outcome_tag, started.elapsed());
+    let hook_cid = extract_timing_cid(&raw_stdin);
+    maybe_log_hook_timing(
+        harness,
+        event,
+        outcome_tag,
+        started.elapsed(),
+        hook_cid.as_deref(),
+    );
     ExitCode::SUCCESS
+}
+
+/// Extracts optional session/conversation ID from raw hook stdin JSON for diagnostic timing logs
+/// (used by live qualification probes to bind subagent denials to exact `cid != root_cid`, `Opus M3`).
+fn extract_timing_cid(raw_stdin: &str) -> Option<String> {
+    let val = serde_json::from_str::<serde_json::Value>(raw_stdin).ok()?;
+    for key in ["conversationId", "session_id", "sessionId"] {
+        if let Some(s) = val
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+/// Extracts actual tool execution outcome (`"ok"` vs `"error"`) from raw `PostToolUse` hook JSON
+/// across `claude`, `codex`, and `agy` rather than hardcoding `"ok"` (`Astra M2`).
+fn extract_post_tool_outcome(raw_stdin: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_stdin) else {
+        return "ok".to_string();
+    };
+    let is_err_obj = |obj: &serde_json::Value| -> bool {
+        if obj
+            .get("is_error")
+            .or_else(|| obj.get("isError"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            return true;
+        }
+        if obj
+            .get("exit_code")
+            .or_else(|| obj.get("exitCode"))
+            .or_else(|| obj.get("code"))
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|c| c != 0)
+        {
+            return true;
+        }
+        if obj
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "error" | "failed" | "failure" | "denied"
+                )
+            })
+        {
+            return true;
+        }
+        if obj
+            .get("error")
+            .is_some_and(|e| !e.is_null() && e.as_str().is_none_or(|s| !s.trim().is_empty()))
+        {
+            return true;
+        }
+        false
+    };
+    if is_err_obj(&val) {
+        return "error".to_string();
+    }
+    for container in [
+        "tool_response",
+        "toolResponse",
+        "tool_result",
+        "toolResult",
+        "result",
+    ] {
+        if let Some(sub) = val.get(container)
+            && is_err_obj(sub)
+        {
+            return "error".to_string();
+        }
+    }
+    "ok".to_string()
 }
 
 /// Optional opt-in timing trace (`CALLYARD_HOOK_TIMING_LOG=<path>`) used by live verification
 /// probes to measure genuine joined `PreToolUse` ticket-mint and relay hook wall-clock latency (`Medium 3`).
-fn maybe_log_hook_timing(harness: &str, event: &str, outcome: &str, elapsed: Duration) {
+fn maybe_log_hook_timing(
+    harness: &str,
+    event: &str,
+    outcome: &str,
+    elapsed: Duration,
+    cid: Option<&str>,
+) {
     let Ok(log_path) = env::var("CALLYARD_HOOK_TIMING_LOG") else {
         return;
     };
@@ -143,12 +256,17 @@ fn maybe_log_hook_timing(harness: &str, event: &str, outcome: &str, elapsed: Dur
         return;
     }
     let elapsed_ms = (elapsed.as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-    let line = serde_json::json!({
+    let mut line = serde_json::json!({
         "harness": harness,
         "event": event,
         "outcome": outcome,
         "elapsed_ms": elapsed_ms,
     });
+    if let Some(c) = cid
+        && let Some(obj) = line.as_object_mut()
+    {
+        obj.insert("cid".to_string(), serde_json::Value::String(c.to_string()));
+    }
     if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(log_path) {
         let _ = writeln!(fh, "{line}");
     }
@@ -432,6 +550,31 @@ fn handle_claude_hook_with_client(
             if input.is_subagent() {
                 return ("subagent_ignored", serde_json::json!({}));
             }
+            let actual_outcome = extract_post_tool_outcome(raw_stdin);
+            let method = if let Some(tid) = input
+                .tool_use_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                RpcMethod::CorrelateToolResult {
+                    harness: "claude".to_string(),
+                    native_session_id: sid.to_string(),
+                    attachment_id: None,
+                    tool_use_id: tid.to_string(),
+                    outcome: actual_outcome,
+                    state: "working".to_string(),
+                    agent_id: input.agent_id.clone(),
+                }
+            } else {
+                RpcMethod::ReportAttachmentState {
+                    harness: "claude".to_string(),
+                    native_session_id: sid.to_string(),
+                    attachment_id: None,
+                    state: "working".to_string(),
+                    agent_id: input.agent_id.clone(),
+                }
+            };
             let req = RpcRequest::new(
                 None,
                 CallerClaim {
@@ -439,13 +582,7 @@ fn handle_claude_hook_with_client(
                     native_session_id: Some(sid.to_string()),
                     ..CallerClaim::default()
                 },
-                RpcMethod::ReportAttachmentState {
-                    harness: "claude".to_string(),
-                    native_session_id: sid.to_string(),
-                    attachment_id: None,
-                    state: "working".to_string(),
-                    agent_id: input.agent_id.clone(),
-                },
+                method,
             );
             let _ = hook_client.call_within_deadline(&req, deadline);
             ("post_tool_working", serde_json::json!({}))
@@ -617,6 +754,48 @@ fn handle_codex_hook(
                 }
             }
         }
+        "post-tool-use" => {
+            if input.is_subagent() {
+                return ("subagent_ignored", serde_json::json!({}));
+            }
+            let actual_outcome = extract_post_tool_outcome(raw_stdin);
+            let client = BrokerClient::for_hook_from_env();
+            let method = if let Some(tid) = input
+                .tool_use_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                RpcMethod::CorrelateToolResult {
+                    harness: "codex".to_string(),
+                    native_session_id: sid.to_string(),
+                    attachment_id: None,
+                    tool_use_id: tid.to_string(),
+                    outcome: actual_outcome,
+                    state: "working".to_string(),
+                    agent_id: input.agent_id.clone(),
+                }
+            } else {
+                RpcMethod::ReportAttachmentState {
+                    harness: "codex".to_string(),
+                    native_session_id: sid.to_string(),
+                    attachment_id: None,
+                    state: "working".to_string(),
+                    agent_id: input.agent_id.clone(),
+                }
+            };
+            let req = RpcRequest::new(
+                None,
+                CallerClaim {
+                    harness: Some("codex".to_string()),
+                    native_session_id: Some(sid.to_string()),
+                    ..CallerClaim::default()
+                },
+                method,
+            );
+            let _ = client.call_within_deadline(&req, deadline);
+            ("post_tool_working", serde_json::json!({}))
+        }
         _ => ("unknown_event", serde_json::json!({})),
     }
 }
@@ -637,6 +816,1703 @@ fn codex_endpoint_meta() -> serde_json::Value {
         );
     }
     serde_json::Value::Object(map)
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct AgyLocalState {
+    #[serde(default)]
+    detected_checkpoint_count: usize,
+    #[serde(default)]
+    recorded_checkpoint_count: usize,
+    #[serde(default)]
+    checkpoint_offset: u64,
+    #[serde(default)]
+    checkpoint_inode: u64,
+    #[serde(default)]
+    pending_unsynced_compaction: bool,
+    #[serde(default)]
+    pending_local_guidance: bool,
+    #[serde(default)]
+    locally_guided_awaiting_stop: bool,
+    #[serde(default)]
+    locally_guided_pending_ack: bool,
+    #[serde(default)]
+    locally_guided_covered_offset: u64,
+    #[serde(default)]
+    locally_guided_covered_inode: u64,
+    #[serde(default)]
+    joined_confirmed: bool,
+    #[serde(default)]
+    pending_guidance_epoch: Option<i64>,
+    #[serde(default)]
+    pending_guidance_membership_epoch: Option<i64>,
+    #[serde(default)]
+    pending_fallback_delivery_id: Option<String>,
+    #[serde(default)]
+    pending_fallback_attempt_id: Option<String>,
+    #[serde(default)]
+    pending_fallback_short_id: Option<String>,
+    #[serde(default)]
+    pending_fallback_envelope_sha256: Option<String>,
+    #[serde(default)]
+    pending_fallback_step_index: Option<i64>,
+    #[serde(default)]
+    pending_fallback_scan_offset: u64,
+    #[serde(default)]
+    pending_fallback_confirmed_locally: bool,
+    #[serde(default)]
+    last_slash_step_index: Option<i64>,
+    #[serde(default)]
+    last_slash_input_sha256: Option<String>,
+    #[serde(default)]
+    observed_short_ids: Vec<String>,
+}
+
+impl AgyLocalState {
+    fn clear_pending_fallback(&mut self) {
+        self.pending_fallback_delivery_id = None;
+        self.pending_fallback_attempt_id = None;
+        self.pending_fallback_short_id = None;
+        self.pending_fallback_envelope_sha256 = None;
+        self.pending_fallback_step_index = None;
+        self.pending_fallback_scan_offset = 0;
+        self.pending_fallback_confirmed_locally = false;
+    }
+}
+
+fn is_terminal_fallback_broker_err(err: &ClientError) -> bool {
+    matches!(
+        err,
+        ClientError::Broker(e)
+            if matches!(
+                e.code,
+                ErrorCode::NotFound | ErrorCode::Forbidden | ErrorCode::BadRequest
+            )
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_AGY_STATE_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Always stores `agy` hook cursor state inside the private `0700` Callyard **state** directory
+/// (`~/.local/state/callyard/agy-hook-state/`, NEVER `/tmp` which `agy --sandbox` can write to
+/// per `ADR-0007` / `Opus H3`, and NEVER `artifactDirectoryPath` per `O-H2`)!
+/// Unit tests inject a disposable temp root via `TEST_AGY_STATE_DIR` (`Astra M7`).
+fn agy_state_file_path(_hook_client: &BrokerClient, cid: &str) -> PathBuf {
+    let short_hash = &sha256_hex(cid.as_bytes())[..16];
+    #[cfg(test)]
+    if let Some(override_root) = TEST_AGY_STATE_DIR.with(|c| c.borrow().clone()) {
+        return override_root
+            .join("agy-hook-state")
+            .join(format!("agy-state-{short_hash}.json"));
+    }
+    default_state_dir()
+        .join("agy-hook-state")
+        .join(format!("agy-state-{short_hash}.json"))
+}
+
+fn load_agy_local_state(path: &Path) -> AgyLocalState {
+    let Ok(mut f) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    else {
+        return AgyLocalState::default();
+    };
+    let mut s = String::new();
+    if f.read_to_string(&mut s).is_err() {
+        return AgyLocalState::default();
+    }
+    serde_json::from_str::<AgyLocalState>(&s).unwrap_or_default()
+}
+
+/// Atomically persists `AgyLocalState` inside a verified `0700` non-symlink state directory using
+/// `O_NOFOLLOW | O_CREAT | O_EXCL` + mode `0600` + random temp filename (`Opus H3`, `Astra M6`).
+fn save_agy_local_state(path: &Path, state: &AgyLocalState) -> io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "agy state path has no parent",
+        ));
+    };
+    if let Some(grandparent) = parent.parent()
+        && let Err(e) = fs::symlink_metadata(grandparent)
+        && e.kind() == ErrorKind::NotFound
+    {
+        ensure_socket_dir(grandparent)?;
+    }
+    ensure_socket_dir(parent)?;
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "refusing to replace symlinked agy state file",
+        ));
+    }
+    let bytes = serde_json::to_vec(state)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+    let tmp_name = format!(
+        ".tmp-{}-{}.json",
+        std::process::id(),
+        Uuid::now_v7().simple()
+    );
+    let tmp = parent.join(tmp_name);
+    let mut fh = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    if let Err(err) = fh.write_all(&bytes).and_then(|()| fh.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(fh);
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Non-secret `agy` metadata persisted to SQLite (`O-M4`, `O-M5`, `Opus LOW`: NEVER stores
+/// `csrf_token`, `ls_address`, or caller-controlled `agentapi_bin` in SQLite!).
+fn agy_endpoint_meta(input: &AgyHookInput) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    if let Some(tp) = input.transcript_path.as_deref() {
+        map.insert(
+            "transcript_path".to_string(),
+            serde_json::Value::String(tp.to_string()),
+        );
+    }
+    if let Some(ad) = input.artifact_directory_path.as_deref() {
+        map.insert(
+            "artifact_directory_path".to_string(),
+            serde_json::Value::String(ad.to_string()),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
+fn handle_agy_hook(
+    event: &str,
+    raw_stdin: &str,
+    deadline: Instant,
+) -> (&'static str, serde_json::Value) {
+    let source_meta = env::var("ANTIGRAVITY_SOURCE_METADATA").ok();
+    handle_agy_hook_with_client(
+        event,
+        raw_stdin,
+        source_meta.as_deref(),
+        deadline,
+        &BrokerClient::for_hook_from_env(),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_agy_hook_with_client(
+    event: &str,
+    raw_stdin: &str,
+    source_metadata_env: Option<&str>,
+    deadline: Instant,
+    hook_client: &BrokerClient,
+) -> (&'static str, serde_json::Value) {
+    let input: AgyHookInput = serde_json::from_str(raw_stdin).unwrap_or_default();
+    let Some(cid) = input
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return ("no_cid", serde_json::json!({}));
+    };
+
+    match event.to_ascii_lowercase().as_str() {
+        "session-start" => {
+            if input.is_subagent(source_metadata_env) {
+                return ("subagent_ignored", serde_json::json!({}));
+            }
+            let _ = register_on_hook_client(
+                hook_client,
+                "agy",
+                cid,
+                input.effective_cwd(),
+                "default",
+                input.model_name.as_deref(),
+                agy_endpoint_meta(&input),
+                None,
+                None,
+                deadline,
+            );
+            ("session_start", serde_json::json!({}))
+        }
+        "pre-tool-use" => {
+            let self_bin = env::current_exe().ok();
+            match classify_agy_pre_tool_use(&input, self_bin.as_deref(), source_metadata_env) {
+                AgyPreToolDecision::Ignore => ("ignored", serde_json::json!({})),
+                AgyPreToolDecision::Deny { reason } => ("denied", agy_deny_output(&reason)),
+                AgyPreToolDecision::AuthorizeRootCall {
+                    argv,
+                    command_sha256: _,
+                } => {
+                    let (mutating, parsed_method) = match parse_relayed_callyard_argv(&argv) {
+                        Ok(m) => m,
+                        Err(msg) => {
+                            return (
+                                "parse_rejected",
+                                agy_deny_output(&format!("callyard hook rejected command: {msg}")),
+                            );
+                        }
+                    };
+                    // Require a real `toolCall.id` from the hook payload or `ANTIGRAVITY_SOURCE_METADATA`
+                    // (fail closed instead of fabricating a random ID on `PreToolUse`, `O-L1`).
+                    let Some(tool_use_id) = input.resolved_tool_call_id(source_metadata_env) else {
+                        return (
+                            "missing_tool_call_id",
+                            agy_deny_output(
+                                "callyard hook denied call: missing required `toolCall.id` (`ADR-0009`)",
+                            ),
+                        );
+                    };
+                    let root_pid = find_harness_ancestor_pid(current_ppid(), "agy")
+                        .unwrap_or_else(current_ppid);
+                    let (sandbox_mode, _) = derive_real_sandbox_and_permission(
+                        "agy",
+                        root_pid,
+                        input.effective_cwd(),
+                        "default",
+                    );
+
+                    // Under `agy --sandbox`, run outside-sandbox UDS relay (`ADR-0005`) so the
+                    // command works cleanly without network access inside the sandbox AND relays
+                    // transient RAM-only LS credentials when present (`Opus M2`)!
+                    if sandbox_mode == "sandbox" {
+                        let op_id = mutating.then(|| format!("op-{}", Uuid::now_v7().simple()));
+                        let agy_ls_address = env::var("ANTIGRAVITY_LS_ADDRESS")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty());
+                        let agy_csrf_token = env::var("ANTIGRAVITY_CSRF_TOKEN")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty());
+                        let req = RpcRequest::new(
+                            op_id,
+                            CallerClaim {
+                                harness: Some("agy".to_string()),
+                                native_session_id: Some(cid.to_string()),
+                                tool_use_id: Some(tool_use_id),
+                                agy_ls_address,
+                                agy_csrf_token,
+                                ..CallerClaim::default()
+                            },
+                            parsed_method,
+                        );
+                        let mut res = hook_client.call_within_deadline(&req, deadline);
+                        if matches!(
+                            &res,
+                            Err(ClientError::Broker(err)) if err.code == ErrorCode::StaleAttachment
+                        ) {
+                            if let Err(reg_err) = register_on_hook_client(
+                                hook_client,
+                                "agy",
+                                cid,
+                                input.effective_cwd(),
+                                "default",
+                                input.model_name.as_deref(),
+                                agy_endpoint_meta(&input),
+                                None,
+                                None,
+                                deadline,
+                            ) {
+                                return (
+                                    "reg_failed",
+                                    agy_relay_output(
+                                        &format!(
+                                            "callyard relay failed (session registration): {reg_err}"
+                                        ),
+                                        false,
+                                    ),
+                                );
+                            }
+                            res = hook_client.call_within_deadline(&req, deadline);
+                        }
+                        return match res {
+                            Ok(val) => (
+                                "relayed",
+                                agy_relay_output(&crate::format_rpc_result(&val), true),
+                            ),
+                            Err(err) => ("relay_error", agy_relay_output(&err.to_string(), false)),
+                        };
+                    }
+
+                    // Default unsandboxed mode: mint single-use call ticket bound to canonical
+                    // `RpcMethod` digest + `toolCall.id` (`ADR-0008`, `ADR-0009`).
+                    let command_sha256 = match canonical_request_digest(&parsed_method) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            return (
+                                "digest_error",
+                                agy_deny_output(&format!("callyard hook digest error: {err}")),
+                            );
+                        }
+                    };
+                    let make_auth_req = || {
+                        RpcRequest::new(
+                            None,
+                            CallerClaim {
+                                harness: Some("agy".to_string()),
+                                native_session_id: Some(cid.to_string()),
+                                ..CallerClaim::default()
+                            },
+                            RpcMethod::AuthorizeCall {
+                                harness: "agy".to_string(),
+                                native_session_id: cid.to_string(),
+                                attachment_id: None,
+                                tool_use_id: tool_use_id.clone(),
+                                command_sha256: command_sha256.clone(),
+                                agent_id: None,
+                                ttl_secs: Some(60),
+                            },
+                        )
+                    };
+                    let mut res = hook_client.call_within_deadline(&make_auth_req(), deadline);
+                    if matches!(
+                        &res,
+                        Err(ClientError::Broker(err)) if err.code == ErrorCode::StaleAttachment
+                    ) {
+                        if let Err(reg_err) = register_on_hook_client(
+                            hook_client,
+                            "agy",
+                            cid,
+                            input.effective_cwd(),
+                            "default",
+                            input.model_name.as_deref(),
+                            agy_endpoint_meta(&input),
+                            None,
+                            None,
+                            deadline,
+                        ) {
+                            return (
+                                "reg_failed",
+                                agy_deny_output(&format!(
+                                    "callyard hook failed closed (session registration): {reg_err}"
+                                )),
+                            );
+                        }
+                        res = hook_client.call_within_deadline(&make_auth_req(), deadline);
+                    }
+                    let callyard_bin = self_bin
+                        .unwrap_or_else(|| PathBuf::from("callyard"))
+                        .to_string_lossy()
+                        .into_owned();
+                    match res {
+                        Ok(RpcResult::CallTicket { ticket, .. }) => (
+                            "ticket_minted",
+                            agy_inject_ticket_output(&callyard_bin, &ticket, &argv),
+                        ),
+                        Ok(_) => (
+                            "unexpected_resp",
+                            agy_deny_output(
+                                "callyard hook: unexpected response while minting call ticket",
+                            ),
+                        ),
+                        Err(err) => (
+                            "auth_denied",
+                            agy_deny_output(&format!(
+                                "callyard hook denied call authorization: {err}"
+                            )),
+                        ),
+                    }
+                }
+            }
+        }
+        "post-tool-use" => {
+            if input.is_subagent(source_metadata_env) {
+                return ("subagent_ignored", serde_json::json!({}));
+            }
+            let actual_outcome = extract_post_tool_outcome(raw_stdin);
+            let method = if let Some(tid) = input
+                .tool_call
+                .as_ref()
+                .and_then(|tc| tc.id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                RpcMethod::CorrelateToolResult {
+                    harness: "agy".to_string(),
+                    native_session_id: cid.to_string(),
+                    attachment_id: None,
+                    tool_use_id: tid.to_string(),
+                    outcome: actual_outcome,
+                    state: "working".to_string(),
+                    agent_id: None,
+                }
+            } else {
+                RpcMethod::ReportAttachmentState {
+                    harness: "agy".to_string(),
+                    native_session_id: cid.to_string(),
+                    attachment_id: None,
+                    state: "working".to_string(),
+                    agent_id: None,
+                }
+            };
+            let req = RpcRequest::new(
+                None,
+                CallerClaim {
+                    harness: Some("agy".to_string()),
+                    native_session_id: Some(cid.to_string()),
+                    ..CallerClaim::default()
+                },
+                method,
+            );
+            let _ = hook_client.call_within_deadline(&req, deadline);
+            ("post_tool_working", serde_json::json!({}))
+        }
+        "pre-invocation" => {
+            if input.is_subagent(source_metadata_env) {
+                return ("subagent_ignored", serde_json::json!({}));
+            }
+            // Enforce strict `invocationNum === 0` integer check (`ADR-0009`).
+            if input.strict_invocation_num() != Some(0) {
+                return ("non_zero_invocation", serde_json::json!({}));
+            }
+
+            let state_path = agy_state_file_path(hook_client, cid);
+            let mut local_state = load_agy_local_state(&state_path);
+
+            // 1. Deterministic zero-token `/callyard <args...>` interception (`M5-01`, `O-H3`, `A-M4`, `Astra M6`):
+            //    - Bare `/callyard` falls through to `SKILL.md` for suggestion.
+            //    - Guard against `agy` echoing a stale `lastUserInput` on a subsequent `agentapi`
+            //      `SYSTEM_MESSAGE` wake-up turn (`O-H3`, `Astra M6`): require EITHER a concrete
+            //      non-`SYSTEM_MESSAGE` transcript step (`latest_step.is_some()`) OR brand-new
+            //      turn 0 (`initial_num_steps == Some(0)` with unseen input digest), and NEVER
+            //      blindly default to step `0` when the transcript is unavailable on later turns!
+            let slash_parse = parse_agy_preinvocation_slash(input.last_user_input.as_deref());
+            if matches!(
+                slash_parse,
+                AgySlashParse::Parsed(_) | AgySlashParse::Malformed(_)
+            ) {
+                let latest_step = input
+                    .transcript_path
+                    .as_deref()
+                    .and_then(|tp| latest_agy_transcript_input_step(Path::new(tp)));
+                let raw_input_sha = sha256_hex(
+                    input
+                        .last_user_input
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .as_bytes(),
+                );
+                let (can_treat_as_fresh_slash, cur_step_idx) = match latest_step.as_ref() {
+                    Some(step) if step.step_type == "SYSTEM_MESSAGE" => (false, step.step_index),
+                    Some(step) if step.step_index >= 0 => (
+                        local_state.last_slash_step_index != Some(step.step_index),
+                        step.step_index,
+                    ),
+                    _ => {
+                        // Transcript absent: ONLY allow fresh slash on brand-new turn 0 (`initial_num_steps == Some(0)`)
+                        // whose exact input digest was not already executed (`Astra M6`)!
+                        let is_turn_zero = input.initial_num_steps == Some(0);
+                        let fresh = is_turn_zero
+                            && local_state.last_slash_step_index != Some(0)
+                            && local_state.last_slash_input_sha256.as_deref()
+                                != Some(raw_input_sha.as_str());
+                        (fresh, 0)
+                    }
+                };
+                if can_treat_as_fresh_slash {
+                    local_state.last_slash_step_index = Some(cur_step_idx);
+                    local_state.last_slash_input_sha256 = Some(raw_input_sha);
+                    let _ = save_agy_local_state(&state_path, &local_state);
+                    let out_msg = match slash_parse {
+                        AgySlashParse::Malformed(err) => format!("callyard: {err}"),
+                        AgySlashParse::Parsed(slash_args) => {
+                            match parse_relayed_callyard_argv(&slash_args) {
+                                Ok((mutating, method)) => {
+                                    let op_id =
+                                        mutating.then(|| format!("op-{}", Uuid::now_v7().simple()));
+                                    let req = RpcRequest::new(
+                                        op_id,
+                                        CallerClaim {
+                                            harness: Some("agy".to_string()),
+                                            native_session_id: Some(cid.to_string()),
+                                            tool_use_id: Some(format!(
+                                                "preinv-{cid}-step-{cur_step_idx}"
+                                            )),
+                                            ..CallerClaim::default()
+                                        },
+                                        method,
+                                    );
+                                    let mut res = hook_client.call_within_deadline(&req, deadline);
+                                    if matches!(
+                                        &res,
+                                        Err(ClientError::Broker(err)) if err.code == ErrorCode::StaleAttachment
+                                    ) && register_on_hook_client(
+                                        hook_client,
+                                        "agy",
+                                        cid,
+                                        input.effective_cwd(),
+                                        "default",
+                                        input.model_name.as_deref(),
+                                        agy_endpoint_meta(&input),
+                                        None,
+                                        None,
+                                        deadline,
+                                    )
+                                    .is_ok()
+                                    {
+                                        res = hook_client.call_within_deadline(&req, deadline);
+                                    }
+                                    match res {
+                                        Ok(val) => crate::format_rpc_result(&val),
+                                        Err(err) => format!("callyard: {err}"),
+                                    }
+                                }
+                                Err(msg) => format!("callyard: {msg}"),
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    return (
+                        "slash_terminated",
+                        agy_preinvocation_output(&[], Some(&out_msg)),
+                    );
+                }
+            }
+
+            let mut state_dirty = false;
+            let mut system_messages: Vec<String> = Vec::new();
+            let mut injected_fallback = false;
+            let mut injected_guidance = false;
+
+            // Helper: call broker with one transparent `StaleAttachment` / `Forbidden` / `PeerPidMismatch`
+            // re-registration attempt (`O-M10`, two-window `obs-*` observer recording on `agy --resume`).
+            let call_with_rereg = |req: &RpcRequest| -> Result<RpcResult, ClientError> {
+                let res = hook_client.call_within_deadline(req, deadline);
+                if matches!(
+                    &res,
+                    Err(ClientError::Broker(err))
+                        if err.code == ErrorCode::StaleAttachment
+                            || err.code == ErrorCode::Forbidden
+                            || err.code == ErrorCode::PeerPidMismatch
+                ) && register_on_hook_client(
+                    hook_client,
+                    "agy",
+                    cid,
+                    input.effective_cwd(),
+                    "default",
+                    input.model_name.as_deref(),
+                    agy_endpoint_meta(&input),
+                    None,
+                    None,
+                    deadline,
+                )
+                .is_ok()
+                {
+                    return hook_client.call_within_deadline(req, deadline);
+                }
+                res
+            };
+
+            // 2. Incrementally detect new `CHECKPOINT` compaction transitions past 16 MiB within
+            //    the 150 ms hook deadline, persisting `detected_checkpoint_count` SEPARATELY from
+            //    `recorded_checkpoint_count` AND preserving `pending_local_guidance` across BOTH
+            //    transcript rotation/replacement and failed RPCs (`ADR-0009`, `Opus M1`, `Astra H5`)!
+            let mut checkpoint_scan_incomplete = false;
+            if let Some(tp) = input.transcript_path.as_deref() {
+                // Reserve 25 ms headroom inside the 150 ms hook budget for RPCs and atomic state save (`Opus R6-L4`, `Astra R7-M4`).
+                let cp_deadline = deadline
+                    .checked_sub(Duration::from_millis(25))
+                    .unwrap_or(deadline);
+                let scan = callyard_harnesses::agy::count_agy_checkpoints_incremental_bounded(
+                    Path::new(tp),
+                    local_state.checkpoint_offset,
+                    local_state.checkpoint_inode,
+                    local_state.detected_checkpoint_count,
+                    cp_deadline,
+                );
+                let (next_off, next_ino, cp_count) = (scan.next_offset, scan.inode, scan.count);
+                checkpoint_scan_incomplete = !scan.completed;
+                let transcript_replaced = local_state.checkpoint_inode != 0
+                    && (next_ino != local_state.checkpoint_inode
+                        || next_off < local_state.checkpoint_offset);
+                if transcript_replaced {
+                    // Transcript file rotated/replaced (`Astra H5`, `Astra R5-H4`, `Opus L3`):
+                    // NEVER silently mark newly scanned checkpoints as recorded without a
+                    // successful broker RPC, AND retain `pending_unsynced_compaction` even if the
+                    // rotated file starts at 0 checkpoints so `RecordCompaction` still runs!
+                    let had_unsynced = local_state.pending_unsynced_compaction
+                        || local_state.detected_checkpoint_count
+                            > local_state.recorded_checkpoint_count;
+                    local_state.checkpoint_offset = next_off;
+                    local_state.checkpoint_inode = next_ino;
+                    local_state.detected_checkpoint_count = cp_count;
+                    local_state.locally_guided_covered_offset = 0;
+                    local_state.locally_guided_covered_inode = 0;
+                    local_state.recorded_checkpoint_count = 0;
+                    if cp_count > 0 || had_unsynced || local_state.pending_local_guidance {
+                        local_state.pending_unsynced_compaction = true;
+                        local_state.pending_local_guidance = true;
+                        if cp_count > 0 {
+                            local_state.locally_guided_awaiting_stop = false;
+                            local_state.locally_guided_pending_ack = false;
+                        }
+                    }
+                    state_dirty = true;
+                } else if next_off != local_state.checkpoint_offset
+                    || next_ino != local_state.checkpoint_inode
+                    || cp_count != local_state.detected_checkpoint_count
+                {
+                    if cp_count > local_state.detected_checkpoint_count {
+                        local_state.pending_unsynced_compaction = true;
+                        // Only treat a newly discovered checkpoint as covered by a prior
+                        // `locally_guided_pending_ack` if it ends within the transcript offset
+                        // & inode captured at injection (`Opus R21-H2`, `Astra R21-H4`)!
+                        let covered_by_prior_injection = local_state.locally_guided_pending_ack
+                            && local_state.locally_guided_covered_inode != 0
+                            && local_state.locally_guided_covered_inode == next_ino
+                            && next_off <= local_state.locally_guided_covered_offset;
+                        if !covered_by_prior_injection {
+                            local_state.pending_local_guidance = true;
+                            local_state.locally_guided_awaiting_stop = false;
+                            local_state.locally_guided_pending_ack = false;
+                        }
+                    }
+                    local_state.checkpoint_offset = next_off;
+                    local_state.checkpoint_inode = next_ino;
+                    local_state.detected_checkpoint_count = cp_count;
+                    local_state.locally_guided_covered_offset = 0;
+                    local_state.locally_guided_covered_inode = 0;
+                    state_dirty = true;
+                }
+                if local_state.pending_unsynced_compaction
+                    || local_state.detected_checkpoint_count > local_state.recorded_checkpoint_count
+                {
+                    let cmp_req = RpcRequest::new(
+                        None,
+                        CallerClaim {
+                            harness: Some("agy".to_string()),
+                            native_session_id: Some(cid.to_string()),
+                            ..CallerClaim::default()
+                        },
+                        RpcMethod::RecordCompaction {
+                            harness: "agy".to_string(),
+                            native_session_id: cid.to_string(),
+                            attachment_id: None,
+                            agent_id: None,
+                        },
+                    );
+                    if let Ok(RpcResult::CompactionRecorded {
+                        compaction_epoch,
+                        membership_epoch,
+                        ..
+                    }) = call_with_rereg(&cmp_req)
+                    {
+                        local_state.recorded_checkpoint_count =
+                            local_state.detected_checkpoint_count;
+                        local_state.pending_unsynced_compaction = false;
+                        if compaction_epoch > 0 {
+                            local_state.joined_confirmed = true;
+                        }
+                        if membership_epoch > 0 {
+                            local_state.pending_guidance_membership_epoch = Some(membership_epoch);
+                        }
+                        state_dirty = true;
+                    }
+                }
+            }
+
+            // 3. Inject standing guidance BEFORE Mail #1 reaches the model; commit `/guidance-ack`
+            //    strictly AFTER `Stop` (`ADR-0009`, `Astra R5-H3`, `Astra R5-H4`). Also fail-safe
+            //    inject local guidance ONCE when `RecordCompaction` or `CheckGuidance` transiently
+            //    fails for a joined session with a detected compaction (`Astra H5`), reconciling
+            //    the ack strictly AFTER the originating `Stop` has run (`locally_guided_pending_ack`)
+            //    so `PreInvocation` NEVER acknowledges before `Stop`!
+            let check_req = RpcRequest::new(
+                None,
+                CallerClaim {
+                    harness: Some("agy".to_string()),
+                    native_session_id: Some(cid.to_string()),
+                    ..CallerClaim::default()
+                },
+                RpcMethod::CheckGuidance {
+                    harness: "agy".to_string(),
+                    native_session_id: cid.to_string(),
+                    attachment_id: String::new(),
+                },
+            );
+            match call_with_rereg(&check_req) {
+                Ok(RpcResult::GuidanceCheck {
+                    restore_guidance: true,
+                    compaction_epoch,
+                    membership_epoch,
+                    is_joined,
+                    guidance_text,
+                    ..
+                }) => {
+                    local_state.joined_confirmed = is_joined || compaction_epoch > 0;
+                    let same_guided_epoch = local_state
+                        .pending_guidance_membership_epoch
+                        .is_none_or(|m| m == membership_epoch)
+                        && local_state
+                            .pending_guidance_epoch
+                            .is_none_or(|e| e >= compaction_epoch);
+                    if !checkpoint_scan_incomplete
+                        && local_state.locally_guided_pending_ack
+                        && membership_epoch > 0
+                        && same_guided_epoch
+                    {
+                        // Originating `Stop` ALREADY confirmed Turn #1 finished after guidance was
+                        // injected (either outage local injection OR failed `Stop` ack, `Astra R5-H4`,
+                        // `Opus R6-L5`): reconcile ack WITHOUT duplicating banner!
+                        let ack_req = RpcRequest::new(
+                            None,
+                            CallerClaim {
+                                harness: Some("agy".to_string()),
+                                native_session_id: Some(cid.to_string()),
+                                ..CallerClaim::default()
+                            },
+                            RpcMethod::AckGuidance {
+                                harness: "agy".to_string(),
+                                native_session_id: cid.to_string(),
+                                attachment_id: String::new(),
+                                epoch: compaction_epoch,
+                                membership_epoch,
+                            },
+                        );
+                        if call_with_rereg(&ack_req).is_ok() {
+                            local_state.locally_guided_pending_ack = false;
+                            local_state.pending_guidance_epoch = None;
+                            local_state.pending_guidance_membership_epoch = None;
+                        } else {
+                            local_state.pending_guidance_epoch = Some(compaction_epoch);
+                            local_state.pending_guidance_membership_epoch = Some(membership_epoch);
+                        }
+                        local_state.pending_local_guidance = false;
+                        state_dirty = true;
+                    } else {
+                        // Either normal post-compaction injection OR prior outage-injected turn
+                        // never reached `Stop` (`locally_guided_awaiting_stop`): inject guidance
+                        // and defer `AckGuidance` strictly until `Stop` (`ADR-0009`, `Astra R5-H4`)!
+                        let g = guidance_text
+                            .unwrap_or_else(|| callyard_harnesses::STANDING_GUIDANCE.to_string());
+                        system_messages.push(g);
+                        local_state.pending_guidance_epoch = Some(compaction_epoch);
+                        local_state.pending_guidance_membership_epoch =
+                            (membership_epoch > 0).then_some(membership_epoch);
+                        local_state.pending_local_guidance = false;
+                        local_state.locally_guided_awaiting_stop = false;
+                        injected_guidance = true;
+                        state_dirty = true;
+                    }
+                }
+                Ok(RpcResult::GuidanceCheck {
+                    restore_guidance: false,
+                    compaction_epoch,
+                    is_joined,
+                    ..
+                }) => {
+                    let joined_now = is_joined || compaction_epoch > 0;
+                    if local_state.joined_confirmed != joined_now {
+                        local_state.joined_confirmed = joined_now;
+                        state_dirty = true;
+                    }
+                    if !checkpoint_scan_incomplete
+                        && !local_state.pending_unsynced_compaction
+                        && local_state.detected_checkpoint_count
+                            == local_state.recorded_checkpoint_count
+                    {
+                        if local_state.pending_local_guidance
+                            || local_state.locally_guided_awaiting_stop
+                            || local_state.locally_guided_pending_ack
+                        {
+                            local_state.pending_local_guidance = false;
+                            local_state.locally_guided_awaiting_stop = false;
+                            local_state.locally_guided_pending_ack = false;
+                            state_dirty = true;
+                        }
+                    } else if (local_state.pending_local_guidance || checkpoint_scan_incomplete)
+                        && !local_state.locally_guided_awaiting_stop
+                        && (!local_state.locally_guided_pending_ack || checkpoint_scan_incomplete)
+                        && joined_now
+                    {
+                        // `RecordCompaction` failed on this turn, so broker still reports
+                        // `restore_guidance: false` even though we detected a new checkpoint on
+                        // a joined session: inject standing guidance ONCE and wait for `Stop` (`Astra R5-H4`).
+                        let cur_file_len = input
+                            .transcript_path
+                            .as_deref()
+                            .and_then(|p| std::fs::metadata(p).ok())
+                            .map_or(local_state.checkpoint_offset, |m| m.len());
+                        system_messages.push(callyard_harnesses::STANDING_GUIDANCE.to_string());
+                        local_state.pending_local_guidance = false;
+                        local_state.locally_guided_awaiting_stop = true;
+                        local_state.locally_guided_covered_offset = cur_file_len;
+                        local_state.locally_guided_covered_inode = local_state.checkpoint_inode;
+                        injected_guidance = true;
+                        state_dirty = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    if (local_state.pending_local_guidance || checkpoint_scan_incomplete)
+                        && !local_state.locally_guided_awaiting_stop
+                        && (!local_state.locally_guided_pending_ack || checkpoint_scan_incomplete)
+                        && local_state.joined_confirmed
+                    {
+                        let cur_file_len = input
+                            .transcript_path
+                            .as_deref()
+                            .and_then(|p| std::fs::metadata(p).ok())
+                            .map_or(local_state.checkpoint_offset, |m| m.len());
+                        system_messages.push(callyard_harnesses::STANDING_GUIDANCE.to_string());
+                        local_state.pending_local_guidance = false;
+                        local_state.locally_guided_awaiting_stop = true;
+                        local_state.locally_guided_covered_offset = cur_file_len;
+                        local_state.locally_guided_covered_inode = local_state.checkpoint_inode;
+                        injected_guidance = true;
+                        state_dirty = true;
+                    }
+                }
+            }
+
+            // 3b. Before claiming any new fallback delivery, reconcile any leftover pending
+            //     fallback confirmation from an interrupted/failed prior `Stop` (`Opus LOW`,
+            //     `Opus #1`, `Opus L4`, `Astra H3`, `Astra H4`, `Astra R5-H2`). Deadline-bounded
+            //     and offset-resumable so large transcripts never breach 150 ms or lose evidence!
+            if let (Some(prev_dlv), Some(prev_att)) = (
+                local_state.pending_fallback_delivery_id.clone(),
+                local_state.pending_fallback_attempt_id.clone(),
+            ) {
+                let prev_short = local_state
+                    .pending_fallback_short_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_string();
+                let prev_sha = local_state
+                    .pending_fallback_envelope_sha256
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_string();
+                let scan_deadline = deadline
+                    .checked_sub(Duration::from_millis(25))
+                    .unwrap_or(deadline);
+                let scan_outcome = if local_state.pending_fallback_confirmed_locally {
+                    callyard_harnesses::agy::AgyFallbackScanResult::Found {
+                        next_offset: local_state.pending_fallback_scan_offset,
+                    }
+                } else if let Some(tp) = input.transcript_path.as_deref() {
+                    callyard_harnesses::agy::transcript_contains_agy_fallback_envelope_bounded(
+                        Path::new(tp),
+                        &prev_short,
+                        &prev_sha,
+                        local_state.pending_fallback_step_index,
+                        local_state.pending_fallback_scan_offset,
+                        scan_deadline,
+                    )
+                } else {
+                    callyard_harnesses::agy::AgyFallbackScanResult::NotFound { next_offset: 0 }
+                };
+                match scan_outcome {
+                    callyard_harnesses::agy::AgyFallbackScanResult::DeadlineExceeded {
+                        next_offset,
+                    } => {
+                        local_state.pending_fallback_scan_offset = next_offset;
+                        state_dirty = true;
+                    }
+                    callyard_harnesses::agy::AgyFallbackScanResult::Found { next_offset } => {
+                        local_state.pending_fallback_scan_offset = next_offset;
+                        let conf_req = RpcRequest::new(
+                            None,
+                            CallerClaim {
+                                harness: Some("agy".to_string()),
+                                native_session_id: Some(cid.to_string()),
+                                ..CallerClaim::default()
+                            },
+                            RpcMethod::ConfirmAgyFallback {
+                                harness: "agy".to_string(),
+                                native_session_id: cid.to_string(),
+                                delivery_id: prev_dlv,
+                                attempt_id: prev_att,
+                            },
+                        );
+                        match call_with_rereg(&conf_req) {
+                            Ok(_) => {
+                                local_state.clear_pending_fallback();
+                                state_dirty = true;
+                            }
+                            Err(ClientError::Broker(e)) if e.code == ErrorCode::BadRequest => {
+                                let obs_req = RpcRequest::new(
+                                    None,
+                                    CallerClaim {
+                                        harness: Some("agy".to_string()),
+                                        native_session_id: Some(cid.to_string()),
+                                        ..CallerClaim::default()
+                                    },
+                                    RpcMethod::ObservePrompt {
+                                        harness: "agy".to_string(),
+                                        native_session_id: cid.to_string(),
+                                        short_id: prev_short,
+                                        envelope_sha256: prev_sha,
+                                        native_corr_id: format!(
+                                            "agy-fallback-late-{}",
+                                            Uuid::now_v7().simple()
+                                        ),
+                                    },
+                                );
+                                match call_with_rereg(&obs_req) {
+                                    Ok(_) => {
+                                        local_state.clear_pending_fallback();
+                                        state_dirty = true;
+                                    }
+                                    Err(obs_err) if is_terminal_fallback_broker_err(&obs_err) => {
+                                        local_state.clear_pending_fallback();
+                                        state_dirty = true;
+                                    }
+                                    Err(_) => {
+                                        local_state.pending_fallback_confirmed_locally = true;
+                                        state_dirty = true;
+                                    }
+                                }
+                            }
+                            Err(err) if is_terminal_fallback_broker_err(&err) => {
+                                local_state.clear_pending_fallback();
+                                state_dirty = true;
+                            }
+                            Err(_) => {
+                                local_state.pending_fallback_confirmed_locally = true;
+                                state_dirty = true;
+                            }
+                        }
+                    }
+                    callyard_harnesses::agy::AgyFallbackScanResult::NotFound { .. } => {
+                        local_state.clear_pending_fallback();
+                        state_dirty = true;
+                    }
+                }
+            }
+
+            // 4. Durable, barrier-serialized, SINGLE-ENVELOPE next-turn fallback (`O-H2`, `A-H1`, `Opus H2`, `Astra H2`):
+            //    Skip claiming if remaining hook deadline is < 35 ms (avoids claiming `attempting`
+            //    right before a local timeout!), and bind confirmation to positive originating-turn
+            //    transcript correlation (`short_id` + `envelope_sha256`, `Astra H3`)!
+            let cur_turn_step = input
+                .transcript_path
+                .as_deref()
+                .and_then(|tp| latest_agy_transcript_input_step(Path::new(tp)))
+                .map(|s| s.step_index)
+                .or(input.initial_num_steps);
+            if local_state.pending_fallback_delivery_id.is_none()
+                && deadline.saturating_duration_since(Instant::now()) >= Duration::from_millis(35)
+            {
+                let fb_req = RpcRequest::new(
+                    None,
+                    CallerClaim {
+                        harness: Some("agy".to_string()),
+                        native_session_id: Some(cid.to_string()),
+                        ..CallerClaim::default()
+                    },
+                    RpcMethod::CheckPendingFallbackMail {
+                        harness: "agy".to_string(),
+                        native_session_id: cid.to_string(),
+                    },
+                );
+                if let Ok(RpcResult::PendingFallbackMail { items }) = call_with_rereg(&fb_req)
+                    && let Some(item) = items.into_iter().next()
+                {
+                    if !injected_guidance
+                        && local_state.pending_local_guidance
+                        && !local_state.locally_guided_awaiting_stop
+                        && !local_state.locally_guided_pending_ack
+                    {
+                        // Joined conversation (it just claimed a fallback delivery!) with a
+                        // failed/unsynced compaction check: prepend guidance BEFORE Mail #1 (`Astra H5`).
+                        system_messages.push(callyard_harnesses::STANDING_GUIDANCE.to_string());
+                        local_state.pending_local_guidance = false;
+                        local_state.locally_guided_awaiting_stop = true;
+                        injected_guidance = true;
+                    }
+                    local_state.joined_confirmed = true;
+                    system_messages.push(format_agy_next_turn_fallback(
+                        &item.sender_label,
+                        &item.short_id,
+                        &item.last_error,
+                        &item.rendered_text,
+                    ));
+                    local_state.pending_fallback_delivery_id = Some(item.delivery_id);
+                    local_state.pending_fallback_attempt_id = Some(item.attempt_id);
+                    local_state.pending_fallback_short_id = Some(item.short_id);
+                    local_state.pending_fallback_envelope_sha256 = Some(item.envelope_sha256);
+                    local_state.pending_fallback_step_index = cur_turn_step;
+                    local_state.pending_fallback_scan_offset = input
+                        .transcript_path
+                        .as_deref()
+                        .and_then(|tp| fs::metadata(tp).ok())
+                        .map_or(0, |m| m.len());
+                    local_state.pending_fallback_confirmed_locally = false;
+                    injected_fallback = true;
+                    state_dirty = true;
+                }
+            }
+
+            if state_dirty && let Err(err) = save_agy_local_state(&state_path, &local_state) {
+                eprintln!("callyard: failed saving agy hook state: {err}");
+            }
+            let tag = match (injected_fallback, injected_guidance) {
+                (true, true) => "pre_invocation_guidance_and_fallback",
+                (true, false) => "pre_invocation_fallback_injected",
+                (false, true) => "pre_invocation_guidance_injected",
+                (false, false) => "pre_invocation_noop",
+            };
+            (tag, agy_preinvocation_output(&system_messages, None))
+        }
+        "stop" => {
+            if input.is_subagent(source_metadata_env) {
+                return ("subagent_ignored", serde_json::json!({}));
+            }
+            let call_with_rereg = |req: &RpcRequest| -> Result<RpcResult, ClientError> {
+                let res = hook_client.call_within_deadline(req, deadline);
+                if matches!(
+                    &res,
+                    Err(ClientError::Broker(err)) if err.code == ErrorCode::StaleAttachment
+                ) && register_on_hook_client(
+                    hook_client,
+                    "agy",
+                    cid,
+                    input.effective_cwd(),
+                    "default",
+                    input.model_name.as_deref(),
+                    agy_endpoint_meta(&input),
+                    None,
+                    None,
+                    deadline,
+                )
+                .is_ok()
+                {
+                    return hook_client.call_within_deadline(req, deadline);
+                }
+                res
+            };
+
+            // 1. Commit pending post-compaction guidance ack AND confirm any claimed next-turn
+            //    fallback delivery strictly AFTER the originating turn finishes (`ADR-0009`, `O-H2`, `A-H1`, `Astra H2`).
+            let state_path = agy_state_file_path(hook_client, cid);
+            let mut local_state = load_agy_local_state(&state_path);
+            let mut dirty = false;
+            if let (Some(ep), Some(mem_ep)) = (
+                local_state.pending_guidance_epoch,
+                local_state.pending_guidance_membership_epoch,
+            ) && mem_ep > 0
+            {
+                let ack_req = RpcRequest::new(
+                    None,
+                    CallerClaim {
+                        harness: Some("agy".to_string()),
+                        native_session_id: Some(cid.to_string()),
+                        ..CallerClaim::default()
+                    },
+                    RpcMethod::AckGuidance {
+                        harness: "agy".to_string(),
+                        native_session_id: cid.to_string(),
+                        attachment_id: String::new(),
+                        epoch: ep,
+                        membership_epoch: mem_ep,
+                    },
+                );
+                if call_with_rereg(&ack_req).is_ok() {
+                    local_state.pending_guidance_epoch = None;
+                    local_state.pending_guidance_membership_epoch = None;
+                    local_state.locally_guided_awaiting_stop = false;
+                    local_state.locally_guided_pending_ack = false;
+                    dirty = true;
+                } else {
+                    // Originating turn already received the guidance banner and reached `Stop`,
+                    // so graduate to `locally_guided_pending_ack` to reconcile after broker
+                    // recovery WITHOUT repeating the banner (`Opus R6-L5`).
+                    local_state.locally_guided_awaiting_stop = false;
+                    local_state.locally_guided_pending_ack = true;
+                    dirty = true;
+                }
+            } else if local_state.locally_guided_awaiting_stop
+                || local_state.locally_guided_pending_ack
+            {
+                let mut resolved_ep = local_state.pending_guidance_epoch.unwrap_or(0);
+                let mut resolved_mem = local_state.pending_guidance_membership_epoch.unwrap_or(0);
+                if local_state.pending_unsynced_compaction
+                    || local_state.detected_checkpoint_count > local_state.recorded_checkpoint_count
+                {
+                    let cmp_req = RpcRequest::new(
+                        None,
+                        CallerClaim {
+                            harness: Some("agy".to_string()),
+                            native_session_id: Some(cid.to_string()),
+                            ..CallerClaim::default()
+                        },
+                        RpcMethod::RecordCompaction {
+                            harness: "agy".to_string(),
+                            native_session_id: cid.to_string(),
+                            attachment_id: None,
+                            agent_id: None,
+                        },
+                    );
+                    if let Ok(RpcResult::CompactionRecorded {
+                        compaction_epoch,
+                        membership_epoch,
+                        ..
+                    }) = call_with_rereg(&cmp_req)
+                    {
+                        local_state.recorded_checkpoint_count =
+                            local_state.detected_checkpoint_count;
+                        local_state.pending_unsynced_compaction = false;
+                        resolved_ep = compaction_epoch;
+                        resolved_mem = membership_epoch;
+                    }
+                }
+                if resolved_ep <= 0 || resolved_mem <= 0 {
+                    let check_req = RpcRequest::new(
+                        None,
+                        CallerClaim {
+                            harness: Some("agy".to_string()),
+                            native_session_id: Some(cid.to_string()),
+                            ..CallerClaim::default()
+                        },
+                        RpcMethod::CheckGuidance {
+                            harness: "agy".to_string(),
+                            native_session_id: cid.to_string(),
+                            attachment_id: String::new(),
+                        },
+                    );
+                    if let Ok(RpcResult::GuidanceCheck {
+                        compaction_epoch,
+                        membership_epoch,
+                        ..
+                    }) = call_with_rereg(&check_req)
+                    {
+                        resolved_ep = compaction_epoch;
+                        resolved_mem = membership_epoch;
+                    }
+                }
+                let mut acked_now = false;
+                if resolved_ep > 0 && resolved_mem > 0 {
+                    let ack_req = RpcRequest::new(
+                        None,
+                        CallerClaim {
+                            harness: Some("agy".to_string()),
+                            native_session_id: Some(cid.to_string()),
+                            ..CallerClaim::default()
+                        },
+                        RpcMethod::AckGuidance {
+                            harness: "agy".to_string(),
+                            native_session_id: cid.to_string(),
+                            attachment_id: String::new(),
+                            epoch: resolved_ep,
+                            membership_epoch: resolved_mem,
+                        },
+                    );
+                    if call_with_rereg(&ack_req).is_ok() {
+                        acked_now = true;
+                    }
+                }
+                if acked_now {
+                    local_state.locally_guided_awaiting_stop = false;
+                    local_state.locally_guided_pending_ack = false;
+                    local_state.pending_local_guidance = false;
+                    local_state.pending_guidance_epoch = None;
+                    local_state.pending_guidance_membership_epoch = None;
+                    dirty = true;
+                } else {
+                    // Broker remained unavailable at `Stop`: mark `Stop` as completed so the next
+                    // `PreInvocation` after recovery reconciles without duplicating the banner.
+                    local_state.locally_guided_awaiting_stop = false;
+                    local_state.locally_guided_pending_ack = true;
+                    if resolved_ep > 0 {
+                        local_state.pending_guidance_epoch = Some(resolved_ep);
+                    }
+                    if resolved_mem > 0 {
+                        local_state.pending_guidance_membership_epoch = Some(resolved_mem);
+                    }
+                    dirty = true;
+                }
+            }
+            if let (Some(fb_dlv), Some(fb_att)) = (
+                local_state.pending_fallback_delivery_id.clone(),
+                local_state.pending_fallback_attempt_id.clone(),
+            ) {
+                // Fail closed & deadline-bounded (`Astra H3`, `Astra H4`, `Astra R5-H2`, `Opus #1`, `Opus L4`):
+                // require POSITIVE originating-turn transcript evidence that the injected fallback
+                // `SYSTEM_MESSAGE` envelope (`short_id` + `envelope_sha256`) actually entered this
+                // conversation's transcript at or after `claimed_step`!
+                // - `DeadlineExceeded`: advance `pending_fallback_scan_offset` and PRESERVE markers!
+                // - `NotFound`: clear markers without confirming (daemon settles to `unknown`).
+                // - `Found` + `BadRequest` (already settled `unknown`): resolve via `ObservePrompt`.
+                // - `Found` + transient transport error: PRESERVE (`pending_fallback_confirmed_locally = true`).
+                let fb_short = local_state
+                    .pending_fallback_short_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_string();
+                let fb_sha = local_state
+                    .pending_fallback_envelope_sha256
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_string();
+                let scan_deadline = deadline
+                    .checked_sub(Duration::from_millis(25))
+                    .unwrap_or(deadline);
+                let scan_outcome = if local_state.pending_fallback_confirmed_locally {
+                    callyard_harnesses::agy::AgyFallbackScanResult::Found {
+                        next_offset: local_state.pending_fallback_scan_offset,
+                    }
+                } else if let Some(tp) = input.transcript_path.as_deref() {
+                    callyard_harnesses::agy::transcript_contains_agy_fallback_envelope_bounded(
+                        Path::new(tp),
+                        &fb_short,
+                        &fb_sha,
+                        local_state.pending_fallback_step_index,
+                        local_state.pending_fallback_scan_offset,
+                        scan_deadline,
+                    )
+                } else {
+                    callyard_harnesses::agy::AgyFallbackScanResult::NotFound { next_offset: 0 }
+                };
+                match scan_outcome {
+                    callyard_harnesses::agy::AgyFallbackScanResult::DeadlineExceeded {
+                        next_offset,
+                    } => {
+                        local_state.pending_fallback_scan_offset = next_offset;
+                        dirty = true;
+                    }
+                    callyard_harnesses::agy::AgyFallbackScanResult::Found { next_offset } => {
+                        local_state.pending_fallback_scan_offset = next_offset;
+                        let conf_req = RpcRequest::new(
+                            None,
+                            CallerClaim {
+                                harness: Some("agy".to_string()),
+                                native_session_id: Some(cid.to_string()),
+                                ..CallerClaim::default()
+                            },
+                            RpcMethod::ConfirmAgyFallback {
+                                harness: "agy".to_string(),
+                                native_session_id: cid.to_string(),
+                                delivery_id: fb_dlv,
+                                attempt_id: fb_att,
+                            },
+                        );
+                        match call_with_rereg(&conf_req) {
+                            Ok(_) => {
+                                local_state.clear_pending_fallback();
+                                dirty = true;
+                            }
+                            Err(ClientError::Broker(e)) if e.code == ErrorCode::BadRequest => {
+                                let obs_req = RpcRequest::new(
+                                    None,
+                                    CallerClaim {
+                                        harness: Some("agy".to_string()),
+                                        native_session_id: Some(cid.to_string()),
+                                        ..CallerClaim::default()
+                                    },
+                                    RpcMethod::ObservePrompt {
+                                        harness: "agy".to_string(),
+                                        native_session_id: cid.to_string(),
+                                        short_id: fb_short,
+                                        envelope_sha256: fb_sha,
+                                        native_corr_id: format!(
+                                            "agy-fallback-late-{}",
+                                            Uuid::now_v7().simple()
+                                        ),
+                                    },
+                                );
+                                match call_with_rereg(&obs_req) {
+                                    Ok(_) => {
+                                        local_state.clear_pending_fallback();
+                                        dirty = true;
+                                    }
+                                    Err(obs_err) if is_terminal_fallback_broker_err(&obs_err) => {
+                                        local_state.clear_pending_fallback();
+                                        dirty = true;
+                                    }
+                                    Err(_) => {
+                                        local_state.pending_fallback_confirmed_locally = true;
+                                        dirty = true;
+                                    }
+                                }
+                            }
+                            Err(err) if is_terminal_fallback_broker_err(&err) => {
+                                local_state.clear_pending_fallback();
+                                dirty = true;
+                            }
+                            Err(_) => {
+                                local_state.pending_fallback_confirmed_locally = true;
+                                dirty = true;
+                            }
+                        }
+                    }
+                    callyard_harnesses::agy::AgyFallbackScanResult::NotFound { .. } => {
+                        // Unconfirmed/ambiguous turn: clear local pending markers so a subsequent
+                        // unrelated turn can never falsely confirm this delivery (daemon settles it to `unknown`).
+                        local_state.clear_pending_fallback();
+                        dirty = true;
+                    }
+                }
+            }
+
+            // 2. Correlate recent unobserved `SYSTEM_MESSAGE` incoming peer envelopes (ignoring
+            //    `USER_INPUT`), caching `short_id` ONLY when the broker confirms a positive match
+            //    (`resolved_delivery_id: Some(_)`, `Astra M1`)!
+            if let Some(tp) = input.transcript_path.as_deref() {
+                let envelopes = extract_agy_stop_incoming_envelopes(Path::new(tp), 6);
+                for (short_id, envelope_sha256) in envelopes {
+                    if local_state
+                        .observed_short_ids
+                        .iter()
+                        .any(|s| s == &short_id)
+                    {
+                        continue;
+                    }
+                    let obs_req = RpcRequest::new(
+                        None,
+                        CallerClaim {
+                            harness: Some("agy".to_string()),
+                            native_session_id: Some(cid.to_string()),
+                            ..CallerClaim::default()
+                        },
+                        RpcMethod::ObservePrompt {
+                            harness: "agy".to_string(),
+                            native_session_id: cid.to_string(),
+                            short_id: short_id.clone(),
+                            envelope_sha256,
+                            native_corr_id: format!("agy-stop-{}", Uuid::now_v7().simple()),
+                        },
+                    );
+                    if let Ok(RpcResult::PromptObserved {
+                        resolved_delivery_id: Some(_),
+                        ..
+                    }) = call_with_rereg(&obs_req)
+                    {
+                        local_state.observed_short_ids.push(short_id);
+                        if local_state.observed_short_ids.len() > 32 {
+                            let drop_n = local_state.observed_short_ids.len() - 32;
+                            local_state.observed_short_ids.drain(..drop_n);
+                        }
+                        dirty = true;
+                    }
+                }
+            }
+            if dirty && let Err(err) = save_agy_local_state(&state_path, &local_state) {
+                eprintln!("callyard: failed saving agy stop state: {err}");
+            }
+
+            // 3. Report `idle` state.
+            let state_req = RpcRequest::new(
+                None,
+                CallerClaim {
+                    harness: Some("agy".to_string()),
+                    native_session_id: Some(cid.to_string()),
+                    ..CallerClaim::default()
+                },
+                RpcMethod::ReportAttachmentState {
+                    harness: "agy".to_string(),
+                    native_session_id: cid.to_string(),
+                    attachment_id: None,
+                    state: "idle".to_string(),
+                    agent_id: None,
+                },
+            );
+            let _ = call_with_rereg(&state_req);
+            ("stop_idle", serde_json::json!({}))
+        }
+        _ => ("unknown_event", serde_json::json!({})),
+    }
+}
+
+fn detect_installed_agy_version() -> String {
+    if let Ok(v) = env::var("ANTIGRAVITY_LS_VERSION")
+        && !v.trim().is_empty()
+    {
+        return v.trim().to_string();
+    }
+    if let Some((bin, _)) = resolve_agentapi_command()
+        && let Ok(out) = Command::new(bin).arg("--version").output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout);
+        if let Some(first) = s.lines().map(str::trim).find(|l| !l.is_empty()) {
+            return first.to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+/// Long-running LS-level `callyard hook agy sidecar` bridge (`adapters/agy-plugin/sidecars/callyard-bridge`).
+///
+/// Authenticates to `plugin.sock` (`/agy-bridge/hello` + `/agy-bridge/events`) under a verified
+/// live `agy` ancestor (`O-H1`), detects real `agy` version (`Opus LOW`), keeps `ANTIGRAVITY_CSRF_TOKEN`
+/// and `ANTIGRAVITY_LS_ADDRESS` strictly in process RAM (`O-M5`), and dynamically delivers live mail
+/// to ANY conversation `ev.target_native_session_id` owned by this `agy` instance across conversation
+/// changes and daemon restarts via trusted local `agentapi send-message` (NEVER `--as-user`, `Astra B2`)!
+#[allow(clippy::too_many_lines)]
+fn run_agy_sidecar() -> ExitCode {
+    #[derive(Deserialize)]
+    struct BridgeHelloResp {
+        ok: bool,
+        bridge_id: String,
+        bridge_token: String,
+    }
+
+    // Refuse to run inside an `agy` subagent (`O-H1`).
+    let fixed_cid = env::var("ANTIGRAVITY_CONVERSATION_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let (Some(cid), Ok(raw_meta)) = (
+        fixed_cid.as_deref(),
+        env::var("ANTIGRAVITY_SOURCE_METADATA"),
+    ) && let Ok(meta) = serde_json::from_str::<AgySourceMetadata>(&raw_meta)
+        && let Some(root) = meta
+            .root_conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && root != cid
+    {
+        return ExitCode::FAILURE;
+    }
+
+    let ls_addr = env::var("ANTIGRAVITY_LS_ADDRESS")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let csrf = env::var("ANTIGRAVITY_CSRF_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let (Some(ls_addr), Some(csrf)) = (ls_addr, csrf) else {
+        // Exit non-zero so `restart_policy: on-failure` retries cleanly if launched before env readiness (`O-M7`).
+        return ExitCode::FAILURE;
+    };
+
+    let agy_version = detect_installed_agy_version();
+    let plugin_sock = default_runtime_dir().join(PLUGIN_SOCK_NAME);
+    let initial_ppid = std::os::unix::process::parent_id();
+    let parent_alive = || -> bool {
+        let cur_ppid = std::os::unix::process::parent_id();
+        cur_ppid > 1 && cur_ppid == initial_ppid && callyard_daemon::is_pid_alive(initial_ppid)
+    };
+    let mut backoff = Duration::from_millis(500);
+
+    loop {
+        if !parent_alive() {
+            // Parent `agy` process exited -> terminate sidecar cleanly (`Opus LOW`).
+            return ExitCode::SUCCESS;
+        }
+        if verify_client_endpoint(&plugin_sock).is_err() {
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(5));
+            continue;
+        }
+        let hello_body = serde_json::json!({
+            "harness_version": agy_version,
+        });
+        let Some(reg) = uds_http_post_json::<_, BridgeHelloResp>(
+            &plugin_sock,
+            "/agy-bridge/hello",
+            None,
+            &hello_body,
+        ) else {
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(5));
+            continue;
+        };
+        if !reg.ok || reg.bridge_id.is_empty() || reg.bridge_token.is_empty() {
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(5));
+            continue;
+        }
+        backoff = Duration::from_millis(500);
+
+        let Ok(mut stream) = UnixStream::connect(&plugin_sock) else {
+            std::thread::sleep(backoff);
+            continue;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let req_head = format!(
+            "GET /agy-bridge/events?bridge_id={} HTTP/1.1\r\nHost: localhost\r\nX-Callyard-Hook-Token: {}\r\nConnection: close\r\n\r\n",
+            reg.bridge_id, reg.bridge_token
+        );
+        if stream.write_all(req_head.as_bytes()).is_err() || stream.flush().is_err() {
+            std::thread::sleep(backoff);
+            continue;
+        }
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        if reader.read_line(&mut status_line).is_err() || !status_line.contains(" 200 ") {
+            std::thread::sleep(backoff);
+            continue;
+        }
+        loop {
+            let mut hdr = String::new();
+            match reader.read_line(&mut hdr) {
+                Ok(0) | Err(_) => break,
+                Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                Ok(_) => {}
+            }
+        }
+        loop {
+            if !parent_alive() {
+                return ExitCode::SUCCESS;
+            }
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(ev) = serde_json::from_str::<PluginOutboundEvent>(trimmed) else {
+                        continue;
+                    };
+                    let target_cid = ev
+                        .target_native_session_id
+                        .as_deref()
+                        .or(fixed_cid.as_deref())
+                        .unwrap_or("");
+                    let ack = dispatch_agy_sidecar_event(
+                        target_cid,
+                        &reg.bridge_id,
+                        &ls_addr,
+                        &csrf,
+                        &ev,
+                    );
+                    let _ = uds_http_post_json::<_, serde_json::Value>(
+                        &plugin_sock,
+                        "/agy-bridge/ack",
+                        Some(&reg.bridge_token),
+                        &ack,
+                    );
+                }
+            }
+        }
+        std::thread::sleep(backoff);
+    }
+}
+
+fn dispatch_agy_sidecar_event(
+    cid: &str,
+    att_id: &str,
+    ls_addr: &str,
+    csrf: &str,
+    ev: &PluginOutboundEvent,
+) -> PluginAckRequest {
+    let Some((agentapi_bin, prefix_args)) = resolve_agentapi_command() else {
+        return PluginAckRequest {
+            delivery_id: ev.delivery_id.clone(),
+            attempt_id: ev.attempt_id.clone(),
+            sid: cid.to_string(),
+            att: att_id.to_string(),
+            ok: false,
+            submit_rejected_before_enqueue: true,
+            native_corr_id: None,
+            error: Some("agy sidecar: trusted agentapi/agy binary not found".to_string()),
+            guidance_included: false,
+            compaction_epoch: ev.compaction_epoch,
+        };
+    };
+    if ls_addr.trim().is_empty() || csrf.trim().is_empty() {
+        return PluginAckRequest {
+            delivery_id: ev.delivery_id.clone(),
+            attempt_id: ev.attempt_id.clone(),
+            sid: cid.to_string(),
+            att: att_id.to_string(),
+            ok: false,
+            submit_rejected_before_enqueue: true,
+            native_corr_id: None,
+            error: Some("agy sidecar: missing ANTIGRAVITY_LS_ADDRESS/CSRF_TOKEN".to_string()),
+            guidance_included: false,
+            compaction_epoch: ev.compaction_epoch,
+        };
+    }
+    let target_cid = ev.target_native_session_id.as_deref().unwrap_or(cid);
+    let send_args = build_agentapi_send_args(target_cid, &ev.short_id, &ev.text);
+    match run_agentapi_send_bounded(
+        &agentapi_bin,
+        &prefix_args,
+        &send_args,
+        ls_addr,
+        csrf,
+        DEFAULT_AGY_PUSH_TIMEOUT,
+        Box::new(|| {}),
+    ) {
+        AgentApiRunOutcome::Accepted => PluginAckRequest {
+            delivery_id: ev.delivery_id.clone(),
+            attempt_id: ev.attempt_id.clone(),
+            sid: cid.to_string(),
+            att: att_id.to_string(),
+            ok: true,
+            submit_rejected_before_enqueue: false,
+            native_corr_id: Some(format!("agy-sc-{}", ev.attempt_id)),
+            error: None,
+            guidance_included: false,
+            compaction_epoch: ev.compaction_epoch,
+        },
+        AgentApiRunOutcome::RejectedBeforeEnqueue(reason) => PluginAckRequest {
+            delivery_id: ev.delivery_id.clone(),
+            attempt_id: ev.attempt_id.clone(),
+            sid: cid.to_string(),
+            att: att_id.to_string(),
+            ok: false,
+            submit_rejected_before_enqueue: true,
+            native_corr_id: None,
+            error: Some(reason),
+            guidance_included: false,
+            compaction_epoch: ev.compaction_epoch,
+        },
+        AgentApiRunOutcome::Uncertain(reason) => PluginAckRequest {
+            delivery_id: ev.delivery_id.clone(),
+            attempt_id: ev.attempt_id.clone(),
+            sid: cid.to_string(),
+            att: att_id.to_string(),
+            ok: false,
+            submit_rejected_before_enqueue: false,
+            native_corr_id: None,
+            error: Some(reason),
+            guidance_included: false,
+            compaction_epoch: ev.compaction_epoch,
+        },
+    }
+}
+
+fn uds_http_post_json<Req: Serialize, Resp: serde::de::DeserializeOwned>(
+    sock: &Path,
+    path: &str,
+    token: Option<&str>,
+    body: &Req,
+) -> Option<Resp> {
+    let payload = serde_json::to_vec(body).ok()?;
+    let mut stream = UnixStream::connect(sock).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let token_hdr = token
+        .map(|t| format!("X-Callyard-Hook-Token: {t}\r\n"))
+        .unwrap_or_default();
+    let req_head = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{token_hdr}Connection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(req_head.as_bytes()).ok()?;
+    stream.write_all(&payload).ok()?;
+    stream.flush().ok()?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).ok()?;
+    let (head, body_str) = raw.split_once("\r\n\r\n")?;
+    if !head.starts_with("HTTP/1.1 200") {
+        return None;
+    }
+    serde_json::from_str(body_str).ok()
 }
 
 /// Derives real harness sandbox & permission modes strictly from actual process CLI arguments
@@ -953,6 +2829,20 @@ fn derive_sandbox_and_permission_from_inputs(
                 layered_sb
             };
             (sandbox, hook_permission_mode.to_string())
+        }
+        "agy" => {
+            let skip_perms = tokens.contains(&"--dangerously-skip-permissions");
+            let perm = if skip_perms {
+                "dangerously-skip-permissions".to_string()
+            } else {
+                hook_permission_mode.to_string()
+            };
+            let sandbox = if tokens.contains(&"--sandbox") {
+                "sandbox".to_string()
+            } else {
+                "default".to_string()
+            };
+            (sandbox, perm)
         }
         _ => ("unknown".to_string(), hook_permission_mode.to_string()),
     }
@@ -1795,5 +3685,1548 @@ mod tests {
             ctx.contains("@alpha") && ctx.contains("joinas --reclaim") && ctx.contains(new_sid),
             "reclaim offer must mention @alpha, joinas --reclaim, and new session id: {ctx}"
         );
+    }
+
+    #[test]
+    fn cli_and_plugin_agent_argv_parsers_match_digests_across_all_commands() {
+        let valid_cases: &[&[&str]] = &[
+            &["list"],
+            &["who"],
+            &["ls"],
+            &["find", "backend"],
+            &["inbox"],
+            &["inbox", "--cursor", "cur-123"],
+            &["show", "k7q"],
+            &["op", "op-abc"],
+            &["send", "@codex", "hello", "world"],
+            &["send", "@codex", "--type", "2", "please", "review"],
+            &["send", "--type=2", "@codex", "@pi", "multi", "req"],
+            &["send", "@codex", "--preview"],
+            &["reply", "k7q", "ready"],
+            &["reply", "k7q", "@extra", "done", "--note", "resume"],
+            &["joinas", "alpha", "--", "frontend", "lead"],
+            &["leave"],
+            &["rename", "beta"],
+            &["describe", "--", "new", "desc"],
+            &["subscribe", "join"],
+            &["unsubscribe", "join"],
+            &["pause", "busy"],
+            &["resume", "--drop-held"],
+            &["brb", "deploying", "--wait", "60"],
+            &["brb", "--status"],
+            &["brb", "--status", "r9k"],
+            &["brb", "--cancel", "r9k"],
+            &["alert", "need", "help"],
+            &["alert", "--urgent", "build", "red"],
+            &["owed"],
+            &["owed", "--all"],
+            &["dnd", "30m"],
+            &["dnd", "off"],
+            &["mute", "10m"],
+            &["show", "#k7q"],
+            &["reply", "#k7q", "ready"],
+            &["send", "@codex", "- bullet item"],
+            &["reply", "k7q", "- hyphen reply"],
+            &["describe", "- leading hyphen desc"],
+            &["pause", "- leading hyphen pause"],
+            &["alert", "- leading hyphen alert"],
+            &["dnd", "1h30m"],
+            &["mute", "2m30s"],
+            &["brb", "--status", "#r9k"],
+            &["brb", "--cancel", "#r9k"],
+            &["group", "list"],
+            &["group", "create", "backend", "--description", "api team"],
+        ];
+
+        for raw in valid_cases {
+            let argv: Vec<String> = raw.iter().map(|s| (*s).to_string()).collect();
+            let (_, cli_method) = parse_relayed_callyard_argv(&argv)
+                .unwrap_or_else(|e| panic!("CLI parser rejected {argv:?}: {e}"));
+            let plugin_method = callyard_daemon::parse_plugin_agent_argv(&argv)
+                .unwrap_or_else(|e| panic!("Plugin parser rejected {argv:?}: {e}"));
+            let d_cli = canonical_request_digest(&cli_method).expect("cli digest");
+            let d_plug = canonical_request_digest(&plugin_method).expect("plugin digest");
+            assert_eq!(
+                d_cli, d_plug,
+                "digest mismatch for {argv:?}:\n  cli={cli_method:?}\n  plugin={plugin_method:?}"
+            );
+        }
+
+        // Operator-only / forbidden commands MUST be rejected by BOTH parsers!
+        let forbidden: &[&[&str]] = &[
+            &["leave", "--for", "@other"],
+            &["joinas", "x", "--reclaim"],
+            &["joinas", "x", "--session", "sid-1"],
+            &["brb", "reboot", "--then", "sudo reboot"],
+            &["alert", "allow-urgent", "@bot"],
+            &["hook", "claude", "stop"],
+            &["daemon", "start"],
+        ];
+        for raw in forbidden {
+            let argv: Vec<String> = raw.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                parse_relayed_callyard_argv(&argv).is_err(),
+                "CLI parser must reject {argv:?}"
+            );
+            assert!(
+                callyard_daemon::parse_plugin_agent_argv(&argv).is_err(),
+                "Plugin parser must reject {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn agy_hooks_subagent_denial_preinvocation_slash_checkpoint_guidance_and_stop_ack() {
+        use callyard_daemon::{
+            DaemonServer, OperatorProbe, OperatorTerminalVerdict, PeerCreds, ServerConfig,
+        };
+
+        struct AgyTestProbe;
+        impl OperatorProbe for AgyTestProbe {
+            fn check_current_process(&self) -> OperatorTerminalVerdict {
+                OperatorTerminalVerdict::allowed(100, "/dev/ttys001")
+            }
+            fn check_peer_pid(&self, _pid: u32) -> OperatorTerminalVerdict {
+                OperatorTerminalVerdict::allowed(100, "/dev/ttys001")
+            }
+            fn is_pid_descendant_of(&self, _a: u32, _d: u32) -> bool {
+                true
+            }
+            fn verify_harness_executable(&self, _pid: u32, _h: &str) -> bool {
+                true
+            }
+            fn is_self_callyard_binary(&self, _pid: u32) -> bool {
+                true
+            }
+            fn is_pid_alive(&self, _pid: u32) -> bool {
+                true
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let _state_guard = AgyStateDirGuard::new(tmp.path().join("agy-test-state"));
+        let rt = tmp.path().join("rt");
+        let st = tmp.path().join("st");
+        let art_dir = tmp.path().join("brain");
+        let tr_path = tmp.path().join("transcript.jsonl");
+        fs::write(
+            &tr_path,
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"/callyard list\"}\n",
+        )
+        .expect("write tr");
+
+        let mut cfg = ServerConfig::with_dirs(rt, st);
+        cfg.broker_config.operator_probe = std::sync::Arc::new(AgyTestProbe);
+        let srv = DaemonServer::start(cfg).expect("start daemon");
+        let hook_client = BrokerClient::new(srv.hook_sock().to_path_buf());
+        let cid = "agy-root-cid-1";
+
+        // 1. SessionStart registers root conversation.
+        let ss = serde_json::json!({
+            "conversationId": cid,
+            "rootConversationId": cid,
+            "cwd": tmp.path().to_string_lossy(),
+            "transcriptPath": tr_path.to_string_lossy(),
+            "artifactDirectoryPath": art_dir.to_string_lossy(),
+        })
+        .to_string();
+        let (tag_ss, _) = handle_agy_hook_with_client(
+            "session-start",
+            &ss,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(tag_ss, "session_start");
+
+        // 2. Subagent PreToolUse MUST be actively denied (`ADR-0009`).
+        let sub_ptu = serde_json::json!({
+            "conversationId": "agy-child-99",
+            "rootConversationId": cid,
+            "toolCall": {
+                "id": "tc-sub-1",
+                "name": "run_command",
+                "args": { "CommandLine": "callyard send @peer spoof" }
+            }
+        })
+        .to_string();
+        let (tag_sub, json_sub) = handle_agy_hook_with_client(
+            "pre-tool-use",
+            &sub_ptu,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(tag_sub, "denied");
+        assert_eq!(json_sub["decision"], "deny");
+
+        // 3. Root PreToolUse mints single-use call ticket cleanly.
+        let root_ptu = serde_json::json!({
+            "conversationId": cid,
+            "rootConversationId": cid,
+            "cwd": tmp.path().to_string_lossy(),
+            "toolCall": {
+                "id": "tc-root-1",
+                "name": "run_command",
+                "args": { "CommandLine": "callyard list" }
+            }
+        })
+        .to_string();
+        let (tag_root, json_root) = handle_agy_hook_with_client(
+            "pre-tool-use",
+            &root_ptu,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(tag_root, "ticket_minted");
+        assert!(
+            json_root["overwrite"]["CommandLine"]
+                .as_str()
+                .is_some_and(|c| c.contains("CALLYARD_CALL_TICKET="))
+        );
+
+        // 4. PreInvocation `/callyard list` intercepts with zero tokens (`terminationBehavior == "terminate"`),
+        //    while bare `/callyard` returns `{}` (falling through to SKILL.md)!
+        let slash_list = serde_json::json!({
+            "conversationId": cid,
+            "rootConversationId": cid,
+            "invocationNum": 0,
+            "lastUserInput": "/callyard list",
+            "transcriptPath": tr_path.to_string_lossy(),
+            "artifactDirectoryPath": art_dir.to_string_lossy(),
+        })
+        .to_string();
+        let (tag_slash, json_slash) = handle_agy_hook_with_client(
+            "pre-invocation",
+            &slash_list,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(tag_slash, "slash_terminated");
+        assert_eq!(json_slash["terminationBehavior"], "terminate");
+
+        let bare_slash = serde_json::json!({
+            "conversationId": cid,
+            "rootConversationId": cid,
+            "invocationNum": 0,
+            "lastUserInput": "/callyard",
+            "transcriptPath": tr_path.to_string_lossy(),
+            "artifactDirectoryPath": art_dir.to_string_lossy(),
+        })
+        .to_string();
+        let (tag_bare, json_bare) = handle_agy_hook_with_client(
+            "pre-invocation",
+            &bare_slash,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(tag_bare, "pre_invocation_noop");
+        assert!(json_bare.get("terminationBehavior").is_none());
+
+        // 5. Join `agy` root, append a real `CHECKPOINT` to `transcript.jsonl`, and verify:
+        //    - PreInvocation(0) injects `STANDING_GUIDANCE` BEFORE Mail #1, WITHOUT acking yet!
+        //    - Stop commits `/guidance-ack` strictly AFTER turn finishes (`ADR-0009`), debouncing next turn!
+        srv.broker()
+            .handle_request(
+                PeerCreds::new(callyard_daemon::current_euid(), std::process::id()),
+                &RpcRequest::new(
+                    None,
+                    CallerClaim::default(),
+                    RpcMethod::JoinAs {
+                        name: Some("agy-main".to_string()),
+                        target_session: Some(cid.to_string()),
+                        reclaim: false,
+                        description: "agy test".to_string(),
+                        confirmation_id: None,
+                    },
+                ),
+            )
+            .into_result()
+            .expect("join agy-main");
+
+        let mut tr_fh = OpenOptions::new()
+            .append(true)
+            .open(&tr_path)
+            .expect("open tr");
+        writeln!(
+            tr_fh,
+            "{{\"type\":\"CHECKPOINT\",\"summary\":\"compacted\"}}"
+        )
+        .expect("cp");
+
+        let pi_after_cp = serde_json::json!({
+            "conversationId": cid,
+            "rootConversationId": cid,
+            "invocationNum": 0,
+            "lastUserInput": "hello",
+            "transcriptPath": tr_path.to_string_lossy(),
+            "artifactDirectoryPath": art_dir.to_string_lossy(),
+        })
+        .to_string();
+        let (tag_cp, json_cp) = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_after_cp,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(tag_cp, "pre_invocation_guidance_injected");
+        assert!(
+            json_cp["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .is_some_and(|s| s.contains("Callyard standing guidance"))
+        );
+
+        // Verify stale `lastUserInput` `/callyard list` is NOT re-executed when a `SYSTEM_MESSAGE`
+        // wake-up turn arrives (`O-H3`)!
+        writeln!(
+            tr_fh,
+            "{{\"step_index\":2,\"type\":\"SYSTEM_MESSAGE\",\"source\":\"SYSTEM\",\"content\":\"callyard @peer #abc type 1: wake\"}}"
+        )
+        .expect("sys");
+        let stale_slash_on_wake = serde_json::json!({
+            "conversationId": cid,
+            "rootConversationId": cid,
+            "invocationNum": 0,
+            "lastUserInput": "/callyard list",
+            "transcriptPath": tr_path.to_string_lossy(),
+            "artifactDirectoryPath": art_dir.to_string_lossy(),
+        })
+        .to_string();
+        let (tag_wake, json_wake) = handle_agy_hook_with_client(
+            "pre-invocation",
+            &stale_slash_on_wake,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_ne!(
+            tag_wake, "slash_terminated",
+            "stale lastUserInput must NEVER re-execute when latest transcript step is SYSTEM_MESSAGE"
+        );
+        assert!(json_wake.get("terminationBehavior").is_none());
+
+        // Before `Stop`, guidance is STILL un-acked in SQLite (`ADR-0009`)!
+        let conv_id = srv
+            .broker()
+            .store()
+            .get_active_attachment_by_native("agy", cid)
+            .expect("get att")
+            .expect("att")
+            .conversation_id;
+        assert!(
+            srv.broker()
+                .store()
+                .check_guidance(&conv_id)
+                .expect("chk")
+                .0,
+            "guidance must NOT be acked before Stop"
+        );
+
+        // Now fire `Stop` -> commits ack -> next PreInvocation is debounced!
+        let stop_ev = serde_json::json!({
+            "conversationId": cid,
+            "rootConversationId": cid,
+            "transcriptPath": tr_path.to_string_lossy(),
+            "artifactDirectoryPath": art_dir.to_string_lossy(),
+        })
+        .to_string();
+        let (tag_stop, _) = handle_agy_hook_with_client(
+            "stop",
+            &stop_ev,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(tag_stop, "stop_idle");
+        assert!(
+            !srv.broker()
+                .store()
+                .check_guidance(&conv_id)
+                .expect("chk2")
+                .0,
+            "guidance must be acked strictly after Stop"
+        );
+
+        let (tag_deb, _) = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_after_cp,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(tag_deb, "pre_invocation_noop");
+
+        let _ = fs::remove_file(agy_state_file_path(&hook_client, cid));
+        srv.shutdown();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn agy_round2_state_symlink_post_tool_outcome_and_checkpoint_retry() {
+        use callyard_daemon::{
+            DaemonServer, OperatorProbe, OperatorTerminalVerdict, PeerCreds, ServerConfig,
+        };
+
+        struct TestAgyProbe;
+        impl OperatorProbe for TestAgyProbe {
+            fn check_current_process(&self) -> OperatorTerminalVerdict {
+                OperatorTerminalVerdict::allowed(10, "/dev/ttys001")
+            }
+            fn check_peer_pid(&self, _pid: u32) -> OperatorTerminalVerdict {
+                OperatorTerminalVerdict::allowed(10, "/dev/ttys001")
+            }
+            fn is_pid_descendant_of(&self, _a: u32, _d: u32) -> bool {
+                true
+            }
+            fn verify_harness_executable(&self, _pid: u32, _harness: &str) -> bool {
+                true
+            }
+            fn is_self_callyard_binary(&self, _pid: u32) -> bool {
+                true
+            }
+            fn is_pid_alive(&self, _pid: u32) -> bool {
+                true
+            }
+        }
+
+        // 1. `extract_post_tool_outcome` distinguishes ok vs error (`Astra M2`).
+        assert_eq!(
+            extract_post_tool_outcome(r#"{"tool_response":{"exit_code":0}}"#),
+            "ok"
+        );
+        assert_eq!(
+            extract_post_tool_outcome(r#"{"tool_response":{"is_error":true,"stderr":"boom"}}"#),
+            "error"
+        );
+        assert_eq!(extract_post_tool_outcome(r#"{"exit_code":2}"#), "error");
+        assert_eq!(
+            extract_post_tool_outcome(r#"{"error":"permission denied"}"#),
+            "error"
+        );
+
+        // 2. State file lives inside a 0700 state dir and rejects symlinked target (`Opus H3`, `Astra M6`).
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _state_guard = AgyStateDirGuard::new(tmp.path().join("agy-test-state"));
+        let state_root = tmp.path().join("state");
+        let state_dir = state_root.join("agy-hook-state");
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, "DO_NOT_OVERWRITE").expect("victim");
+        fs::create_dir_all(&state_dir).expect("mkdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            fs::set_permissions(&state_root, fs::Permissions::from_mode(0o700)).expect("chmod");
+            fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+            let state_path = state_dir.join("agy-state-test.json");
+            symlink(&victim, &state_path).expect("symlink");
+            let st = AgyLocalState {
+                detected_checkpoint_count: 3,
+                ..AgyLocalState::default()
+            };
+            assert!(save_agy_local_state(&state_path, &st).is_err());
+            assert_eq!(
+                fs::read_to_string(&victim).expect("read victim"),
+                "DO_NOT_OVERWRITE"
+            );
+            fs::remove_file(&state_path).expect("unlink");
+            save_agy_local_state(&state_path, &st).expect("clean save");
+            let loaded = load_agy_local_state(&state_path);
+            assert_eq!(loaded.detected_checkpoint_count, 3);
+        }
+
+        // 3. Failed `RecordCompaction` RPC preserves pending `detected_checkpoint_count > recorded_checkpoint_count`
+        //    and retries cleanly on the next invocation even when scan cursor is at EOF (`Opus M1`, `Astra H5`)!
+        let rt = tmp.path().join("rt");
+        let st_dir = tmp.path().join("st");
+        let mut cfg = ServerConfig::with_dirs(rt.clone(), st_dir);
+        cfg.broker_config.operator_probe = std::sync::Arc::new(TestAgyProbe);
+        let srv = DaemonServer::start(cfg).expect("start");
+        let hook_client = BrokerClient::new(srv.hook_sock().to_path_buf());
+        let offline_client = BrokerClient::new(rt.join("missing.sock"));
+
+        let tr_path = tmp.path().join("tr.jsonl");
+        fs::write(&tr_path, "{\"step_index\":0,\"type\":\"USER_INPUT\"}\n").expect("tr");
+        let art_dir = tmp.path().join("art");
+        fs::create_dir_all(&art_dir).expect("art");
+        let cid_retry = format!("agy-r2-cp-retry-{}", Uuid::now_v7().simple());
+        let state_file = agy_state_file_path(&hook_client, &cid_retry);
+        let pi_base = serde_json::json!({
+            "conversationId": cid_retry,
+            "rootConversationId": cid_retry,
+            "invocationNum": 0,
+            "lastUserInput": "hi",
+            "transcriptPath": tr_path.to_string_lossy(),
+            "artifactDirectoryPath": art_dir.to_string_lossy(),
+        })
+        .to_string();
+        let _ = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_base,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        let op_peer = PeerCreds::new(callyard_daemon::current_euid(), std::process::id());
+        srv.broker()
+            .handle_request(
+                op_peer,
+                &RpcRequest::new(
+                    None,
+                    CallerClaim::default(),
+                    RpcMethod::JoinAs {
+                        name: Some("agy-retry".to_string()),
+                        target_session: Some(cid_retry.clone()),
+                        reclaim: false,
+                        description: "cp retry".to_string(),
+                        confirmation_id: None,
+                    },
+                ),
+            )
+            .into_result()
+            .expect("join");
+
+        let mut tr_fh = OpenOptions::new()
+            .append(true)
+            .open(&tr_path)
+            .expect("open tr");
+        writeln!(
+            tr_fh,
+            "{{\"step_index\":1,\"type\":\"CHECKPOINT\",\"summary\":\"compacted\"}}"
+        )
+        .expect("cp");
+        let _ = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_base,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &offline_client,
+        );
+        let conv_id = srv
+            .broker()
+            .store()
+            .get_active_attachment_by_native("agy", &cid_retry)
+            .expect("get")
+            .expect("att")
+            .conversation_id;
+        assert!(
+            !srv.broker()
+                .store()
+                .check_guidance(&conv_id)
+                .expect("chk")
+                .0,
+            "offline call could not record compaction yet"
+        );
+
+        let (tag_live, json_live) = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_base,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(tag_live, "pre_invocation_guidance_injected");
+        assert!(
+            json_live["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .is_some_and(|s| s.contains("Callyard standing guidance"))
+        );
+        assert!(
+            srv.broker()
+                .store()
+                .check_guidance(&conv_id)
+                .expect("chk2")
+                .0
+        );
+
+        // 4. `Astra M6`: unavailable transcript on non-zero turn (`initialNumSteps: 5`) MUST NOT
+        //    execute stale `/callyard list` input!
+        let missing_tr_slash = serde_json::json!({
+            "conversationId": cid_retry,
+            "rootConversationId": cid_retry,
+            "invocationNum": 0,
+            "initialNumSteps": 5,
+            "lastUserInput": "/callyard list",
+            "transcriptPath": tmp.path().join("does-not-exist.jsonl").to_string_lossy(),
+            "artifactDirectoryPath": art_dir.to_string_lossy(),
+        })
+        .to_string();
+        let (tag_missing, json_missing) = handle_agy_hook_with_client(
+            "pre-invocation",
+            &missing_tr_slash,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_ne!(
+            tag_missing, "slash_terminated",
+            "unavailable transcript on later turn must never execute stale slash"
+        );
+        assert!(json_missing.get("terminationBehavior").is_none());
+
+        let _ = fs::remove_file(&state_file);
+        srv.shutdown();
+    }
+
+    struct AgyStateDirGuard {
+        prev: Option<PathBuf>,
+    }
+
+    impl AgyStateDirGuard {
+        fn new(root: PathBuf) -> Self {
+            let prev = TEST_AGY_STATE_DIR.with(|c| c.borrow_mut().replace(root));
+            Self { prev }
+        }
+    }
+
+    impl Drop for AgyStateDirGuard {
+        fn drop(&mut self) {
+            TEST_AGY_STATE_DIR.with(|c| {
+                *c.borrow_mut() = self.prev.take();
+            });
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn agy_round3_isolated_state_unrelated_stop_rejection_rotation_and_failed_rpc_guidance() {
+        use callyard_daemon::{
+            DaemonServer, OperatorProbe, OperatorTerminalVerdict, PeerCreds, ServerConfig,
+        };
+        use callyard_protocol::{DeliveryStatus, MessageType};
+
+        struct R3Probe;
+        impl OperatorProbe for R3Probe {
+            fn check_current_process(&self) -> OperatorTerminalVerdict {
+                OperatorTerminalVerdict::allowed(10, "/dev/ttys001")
+            }
+            fn check_peer_pid(&self, _pid: u32) -> OperatorTerminalVerdict {
+                OperatorTerminalVerdict::allowed(10, "/dev/ttys001")
+            }
+            fn is_pid_descendant_of(&self, _a: u32, _d: u32) -> bool {
+                true
+            }
+            fn verify_harness_executable(&self, _pid: u32, _h: &str) -> bool {
+                true
+            }
+            fn is_self_callyard_binary(&self, _pid: u32) -> bool {
+                true
+            }
+            fn is_pid_alive(&self, _pid: u32) -> bool {
+                true
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let isolated_state_root = tmp.path().join("isolated-agy-state");
+        let _guard = AgyStateDirGuard::new(isolated_state_root.clone());
+
+        let rt = tmp.path().join("rt");
+        let st_dir = tmp.path().join("st");
+        let mut cfg = ServerConfig::with_dirs(rt.clone(), st_dir);
+        cfg.broker_config.operator_probe = std::sync::Arc::new(R3Probe);
+        cfg.worker_poll_interval = Duration::from_secs(600);
+        let srv = DaemonServer::start(cfg).expect("start");
+        let hook_client = BrokerClient::new(srv.hook_sock().to_path_buf());
+        let offline_client = BrokerClient::new(rt.join("offline.sock"));
+        let op_peer = PeerCreds::new(callyard_daemon::current_euid(), std::process::id());
+
+        let cid = "agy-r3-cid";
+        // 1. `Astra M7`: state file MUST live under the disposable temp root, never operator state.
+        let sp = agy_state_file_path(&hook_client, cid);
+        assert!(
+            sp.starts_with(&isolated_state_root),
+            "hook test state must stay isolated inside tempdir: {}",
+            sp.display()
+        );
+
+        let tr_path = tmp.path().join("tr.jsonl");
+        fs::write(
+            &tr_path,
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"init\"}\n",
+        )
+        .expect("tr");
+        let art_dir = tmp.path().join("art");
+        fs::create_dir_all(&art_dir).expect("art");
+
+        let pi_json = serde_json::json!({
+            "conversationId": cid,
+            "rootConversationId": cid,
+            "invocationNum": 0,
+            "lastUserInput": "hi",
+            "transcriptPath": tr_path.to_string_lossy(),
+            "artifactDirectoryPath": art_dir.to_string_lossy(),
+        })
+        .to_string();
+        let _ = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        srv.broker()
+            .handle_request(
+                op_peer,
+                &RpcRequest::new(
+                    None,
+                    CallerClaim::default(),
+                    RpcMethod::JoinAs {
+                        name: Some("agy-r3".to_string()),
+                        target_session: Some(cid.to_string()),
+                        reclaim: false,
+                        description: "r3 test".to_string(),
+                        confirmation_id: None,
+                    },
+                ),
+            )
+            .into_result()
+            .expect("join");
+        // Establish `joined_confirmed = true` via live PreInvocation check.
+        let _ = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+
+        // 2. `Astra H5` (failed RPC guidance): append CHECKPOINT, call with offline broker ->
+        //    MUST immediately inject `STANDING_GUIDANCE` locally for joined session!
+        let mut fh = OpenOptions::new()
+            .append(true)
+            .open(&tr_path)
+            .expect("open");
+        writeln!(
+            fh,
+            "{{\"step_index\":1,\"type\":\"CHECKPOINT\",\"summary\":\"c1\"}}"
+        )
+        .expect("cp");
+        drop(fh);
+        let (tag_off, json_off) = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &offline_client,
+        );
+        assert_eq!(
+            tag_off, "pre_invocation_guidance_injected",
+            "joined agy session must inject local standing guidance even if broker RPC fails"
+        );
+        assert!(
+            json_off["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .is_some_and(|s| s.contains("Callyard standing guidance"))
+        );
+
+        // 2b. `Astra R5-H4`: While originating `Stop` has NOT run yet, `PreInvocation` MUST NOT
+        //     prematurely acknowledge guidance even if the broker is healthy!
+        let conv_id = srv
+            .broker()
+            .store()
+            .get_active_attachment_by_native("agy", cid)
+            .expect("get att")
+            .expect("att")
+            .conversation_id;
+        let stop_json = serde_json::json!({
+            "conversationId": cid,
+            "rootConversationId": cid,
+            "transcriptPath": tr_path.to_string_lossy(),
+            "artifactDirectoryPath": art_dir.to_string_lossy(),
+        })
+        .to_string();
+        // First simulate `Stop` while broker is STILL down -> graduates `awaiting_stop -> pending_ack`
+        let _ = handle_agy_hook_with_client(
+            "stop",
+            &stop_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &offline_client,
+        );
+        let (_, comp_before_rec, del_before_rec) = srv
+            .broker()
+            .store()
+            .check_guidance(&conv_id)
+            .expect("check before recovery");
+        assert_eq!(comp_before_rec, 0);
+        assert_eq!(del_before_rec, 0);
+
+        // Now broker recovers AFTER originating `Stop` has completed (`Astra H5`, `Astra R5-H4`):
+        // `PreInvocation` reconciles `RecordCompaction` + `AckGuidance` WITHOUT duplicating the banner!
+        let (tag_sync, json_sync) = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(
+            tag_sync, "pre_invocation_noop",
+            "broker recovery after completed Stop must ack without duplicate injection (ADR-0009)"
+        );
+        assert!(
+            json_sync.get("injectSteps").is_none(),
+            "no duplicate injectSteps after outage local guidance: {json_sync}"
+        );
+        let (restore_after_sync, comp_ep_after, del_ep_after) = srv
+            .broker()
+            .store()
+            .check_guidance(&conv_id)
+            .expect("check guidance");
+        assert!(!restore_after_sync);
+        assert_eq!(comp_ep_after, 1);
+        assert_eq!(del_ep_after, 1);
+
+        // 2c. `Astra R5-H4` ordering check: another outage compaction injected at `PreInvocation`
+        //     where the broker returns BEFORE `Stop` MUST NOT ack prior to `Stop`!
+        let mut fh2 = OpenOptions::new()
+            .append(true)
+            .open(&tr_path)
+            .expect("open2");
+        writeln!(
+            fh2,
+            "{{\"step_index\":2,\"type\":\"CHECKPOINT\",\"summary\":\"c2\"}}"
+        )
+        .expect("cp2");
+        drop(fh2);
+        let (tag_off2, _) = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &offline_client,
+        );
+        assert_eq!(tag_off2, "pre_invocation_guidance_injected");
+        // Broker comes back BEFORE `Stop` runs; `Stop` itself records & acks cleanly!
+        let _ = handle_agy_hook_with_client(
+            "stop",
+            &stop_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        let (restore_after_stop2, comp_ep2, del_ep2) = srv
+            .broker()
+            .store()
+            .check_guidance(&conv_id)
+            .expect("check guidance after stop2");
+        assert!(!restore_after_stop2);
+        assert_eq!(comp_ep2, 2);
+        assert_eq!(del_ep2, 2);
+
+        // 3. `Astra H5` + `Astra R5-H4` + `Opus L3`:
+        //    (a) Rotate to a 1-checkpoint file -> MUST record & inject guidance.
+        let rotated_tr = tmp.path().join("tr-rotated.jsonl");
+        fs::write(
+            &rotated_tr,
+            "{\"step_index\":0,\"type\":\"CHECKPOINT\",\"summary\":\"rot\"}\n",
+        )
+        .expect("rot");
+        fs::rename(&rotated_tr, &tr_path).expect("rename rot");
+        let (tag_rot, json_rot) = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(
+            tag_rot, "pre_invocation_guidance_injected",
+            "rotated transcript checkpoint must trigger RecordCompaction and guidance injection"
+        );
+        assert!(
+            json_rot["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .is_some_and(|s| s.contains("Callyard standing guidance"))
+        );
+        let _ = handle_agy_hook_with_client(
+            "stop",
+            &stop_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+
+        //    (b) `Opus L3` / `Astra R5-H4`: unsynced compaction followed by rotation to a
+        //        ZERO-checkpoint file while broker is healthy MUST NOT lose the compaction!
+        let mut fh3 = OpenOptions::new()
+            .append(true)
+            .open(&tr_path)
+            .expect("open3");
+        writeln!(
+            fh3,
+            "{{\"step_index\":1,\"type\":\"CHECKPOINT\",\"summary\":\"unsynced-before-zero-rot\"}}"
+        )
+        .expect("cp3");
+        drop(fh3);
+        // Detect checkpoint during outage (unjoined or broker down, so unsynced; we force an
+        // unsynced state via `offline_client` while `joined_confirmed` is temporarily false, or
+        // simply verify that `pending_unsynced_compaction` survives rotation to 0 checkpoints!)
+        let state_path = agy_state_file_path(&hook_client, cid);
+        let mut st_before_rot = load_agy_local_state(&state_path);
+        st_before_rot.detected_checkpoint_count += 1;
+        st_before_rot.pending_unsynced_compaction = true;
+        st_before_rot.pending_local_guidance = true;
+        save_agy_local_state(&state_path, &st_before_rot).expect("save st");
+        let zero_rot = tmp.path().join("tr-zero-rot.jsonl");
+        fs::write(
+            &zero_rot,
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"fresh rotated file\"}\n",
+        )
+        .expect("zero rot");
+        fs::rename(&zero_rot, &tr_path).expect("rename zero rot");
+        let (tag_empty_rot, json_empty_rot) = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(
+            tag_empty_rot, "pre_invocation_guidance_injected",
+            "unsynced compaction surviving rotation to 0 checkpoints must still record & inject guidance (`Astra R5-H4`, `Opus L3`)"
+        );
+        assert!(
+            json_empty_rot["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .is_some_and(|s| s.contains("Callyard standing guidance"))
+        );
+        let _ = handle_agy_hook_with_client(
+            "stop",
+            &stop_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+
+        // 4. `Astra H3`: Enqueue a failed-live-push delivery eligible for fallback, claim it via
+        //    PreInvocation, then fire an UNRELATED `Stop` (transcript has NO matching SYSTEM_MESSAGE).
+        //    Delivery MUST remain `Attempting` (NOT falsely promoted to `Accepted`)!
+        let RpcResult::MessageSent {
+            short_id,
+            delivery_ids,
+            ..
+        } = srv
+            .broker()
+            .handle_request(
+                op_peer,
+                &RpcRequest::new(
+                    None,
+                    CallerClaim::default(),
+                    RpcMethod::Send {
+                        msg_type: MessageType::Fyi,
+                        recipients: vec!["@agy-r3".to_string()],
+                        body: "fallback correlation test".to_string(),
+                    },
+                ),
+            )
+            .into_result()
+            .expect("send")
+        else {
+            panic!("expected MessageSent");
+        };
+        let dlv_id = delivery_ids[0].clone();
+        // Mark last_error so `claim_next_agy_fallback_delivery` picks it up as live-push-failed.
+        let store = srv.broker().store();
+        let now = srv.broker().now_secs();
+        let c1 = store
+            .claim_next_delivery("test-w", 1, now, Some(callyard_store::DeliveryLane::Peer))
+            .expect("claim1")
+            .expect("c1");
+        assert_eq!(c1.delivery_id, dlv_id);
+        assert!(
+            store
+                .commit_attempting(
+                    &dlv_id,
+                    "test-w",
+                    1,
+                    c1.expected_attachment_gen,
+                    "atm-live-fail",
+                    &"a".repeat(64),
+                    now,
+                )
+                .expect("commit1")
+        );
+        store
+            .record_attempt_retryable(
+                &dlv_id,
+                "atm-live-fail",
+                "agy live credentials unavailable",
+                now + 60,
+                now,
+            )
+            .expect("retryable1");
+
+        let (tag_fb, json_fb) = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(tag_fb, "pre_invocation_fallback_injected");
+        let injected_text = json_fb["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("injected fallback text")
+            .to_string();
+        assert!(injected_text.contains(&short_id));
+
+        // Append an UNRELATED turn (USER_INPUT + PLANNER_RESPONSE, NO injected fallback SYSTEM_MESSAGE)
+        // and fire `Stop`: MUST NOT confirm delivery!
+        let mut fh = OpenOptions::new()
+            .append(true)
+            .open(&tr_path)
+            .expect("open");
+        writeln!(
+            fh,
+            "{{\"step_index\":2,\"type\":\"USER_INPUT\",\"content\":\"unrelated\"}}"
+        )
+        .expect("u");
+        writeln!(
+            fh,
+            "{{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"content\":\"unrelated reply\"}}"
+        )
+        .expect("p");
+        drop(fh);
+        let _ = handle_agy_hook_with_client(
+            "stop",
+            &stop_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        let d_after_unrelated = store.get_delivery(&dlv_id).expect("get").expect("exists");
+        assert_eq!(
+            d_after_unrelated.status,
+            DeliveryStatus::Attempting,
+            "unrelated Stop without transcript envelope MUST NOT promote Attempting -> Accepted"
+        );
+
+        // Now test positive correlation with a fresh second delivery whose injected SYSTEM_MESSAGE
+        // DOES appear in transcript.jsonl at step_index >= claimed_step!
+        // First settle the earlier stale attempt to `unknown` so the lane unblocks cleanly.
+        assert_eq!(
+            store
+                .settle_stale_agy_fallback_deliveries(now + 200)
+                .expect("settle"),
+            1
+        );
+        assert_eq!(
+            store
+                .get_delivery(&dlv_id)
+                .expect("get")
+                .expect("ex")
+                .status,
+            DeliveryStatus::Unknown
+        );
+
+        let RpcResult::MessageSent {
+            delivery_ids: delivery_ids2,
+            ..
+        } = srv
+            .broker()
+            .handle_request(
+                op_peer,
+                &RpcRequest::new(
+                    None,
+                    CallerClaim::default(),
+                    RpcMethod::Send {
+                        msg_type: MessageType::Fyi,
+                        recipients: vec!["@agy-r3".to_string()],
+                        body: "fallback positive correlation".to_string(),
+                    },
+                ),
+            )
+            .into_result()
+            .expect("send2")
+        else {
+            panic!("expected MessageSent");
+        };
+        let dlv_id2 = delivery_ids2[0].clone();
+        let c2 = store
+            .claim_next_delivery(
+                "test-w",
+                1,
+                now + 201,
+                Some(callyard_store::DeliveryLane::Peer),
+            )
+            .expect("claim2")
+            .expect("c2");
+        assert_eq!(c2.delivery_id, dlv_id2);
+        assert!(
+            store
+                .commit_attempting(
+                    &dlv_id2,
+                    "test-w",
+                    1,
+                    c2.expected_attachment_gen,
+                    "atm-live-fail-2",
+                    &"b".repeat(64),
+                    now + 201,
+                )
+                .expect("commit2")
+        );
+        store
+            .record_attempt_retryable(
+                &dlv_id2,
+                "atm-live-fail-2",
+                "agy live credentials unavailable",
+                now + 260,
+                now + 201,
+            )
+            .expect("retryable2");
+        let (tag_fb2, json_fb2) = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(tag_fb2, "pre_invocation_fallback_injected");
+        let injected2 = json_fb2["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("injected2");
+        let mut fh = OpenOptions::new()
+            .append(true)
+            .open(&tr_path)
+            .expect("open");
+        writeln!(
+            fh,
+            "{}",
+            serde_json::json!({
+                "step_index": 4,
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM",
+                "content": injected2
+            })
+        )
+        .expect("sys");
+        drop(fh);
+        let _ = handle_agy_hook_with_client(
+            "stop",
+            &stop_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        let d2 = store.get_delivery(&dlv_id2).expect("get2").expect("ex2");
+        assert_eq!(
+            d2.status,
+            DeliveryStatus::Accepted,
+            "Stop with matching originating-turn SYSTEM_MESSAGE envelope MUST confirm delivery"
+        );
+
+        // 5. `Astra H4` + `Opus #1`: Transient RPC outage during confirmed `Stop` MUST preserve
+        //    confirmed pending markers (`pending_fallback_confirmed_locally = true`) across the
+        //    outage AND reconcile cleanly on the next `PreInvocation` when the broker returns —
+        //    AND even if the delivery was already settled `unknown` (e.g. >90s / ceiling),
+        //    `ObservePrompt` resolves it via exact attempt+SHA-bound native evidence!
+        let RpcResult::MessageSent {
+            delivery_ids: delivery_ids3,
+            ..
+        } = srv
+            .broker()
+            .handle_request(
+                op_peer,
+                &RpcRequest::new(
+                    None,
+                    CallerClaim::default(),
+                    RpcMethod::Send {
+                        msg_type: MessageType::Fyi,
+                        recipients: vec!["@agy-r3".to_string()],
+                        body: "fallback transient outage + late ObservePrompt".to_string(),
+                    },
+                ),
+            )
+            .into_result()
+            .expect("send3")
+        else {
+            panic!("expected MessageSent");
+        };
+        let dlv_id3 = delivery_ids3[0].clone();
+        let c3 = store
+            .claim_next_delivery(
+                "test-w",
+                1,
+                now + 300,
+                Some(callyard_store::DeliveryLane::Peer),
+            )
+            .expect("claim3")
+            .expect("c3");
+        assert_eq!(c3.delivery_id, dlv_id3);
+        assert!(
+            store
+                .commit_attempting(
+                    &dlv_id3,
+                    "test-w",
+                    1,
+                    c3.expected_attachment_gen,
+                    "atm-live-fail-3",
+                    &"c".repeat(64),
+                    now + 300,
+                )
+                .expect("commit3")
+        );
+        store
+            .record_attempt_retryable(
+                &dlv_id3,
+                "atm-live-fail-3",
+                "agy live credentials unavailable",
+                now + 360,
+                now + 300,
+            )
+            .expect("retryable3");
+        let (tag_fb3, json_fb3) = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(tag_fb3, "pre_invocation_fallback_injected");
+        let injected3 = json_fb3["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("injected3");
+        let mut fh = OpenOptions::new()
+            .append(true)
+            .open(&tr_path)
+            .expect("open3");
+        writeln!(
+            fh,
+            "{}",
+            serde_json::json!({
+                "step_index": 5,
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM_SDK",
+                "content": format!("<SYSTEM_MESSAGE>\n{injected3}\n</SYSTEM_MESSAGE>")
+            })
+        )
+        .expect("sys3");
+        drop(fh);
+        // Fire `Stop` while broker is OFFLINE -> confirmed pending state MUST be preserved!
+        let _ = handle_agy_hook_with_client(
+            "stop",
+            &stop_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &offline_client,
+        );
+        let saved_after_off = load_agy_local_state(&agy_state_file_path(&hook_client, cid));
+        assert_eq!(
+            saved_after_off.pending_fallback_delivery_id.as_deref(),
+            Some(dlv_id3.as_str()),
+            "confirmed fallback marker MUST survive transient RPC outage on Stop (Astra H4)"
+        );
+        assert!(saved_after_off.pending_fallback_confirmed_locally);
+        // Simulate periodic sweeper hitting the 30-min ceiling -> settles d3 to `Unknown`
+        assert_eq!(
+            store
+                .settle_stale_agy_fallback_deliveries(now + 3000)
+                .expect("settle ceiling"),
+            1
+        );
+        assert_eq!(
+            store
+                .get_delivery(&dlv_id3)
+                .expect("get3")
+                .expect("ex3")
+                .status,
+            DeliveryStatus::Unknown
+        );
+        // When broker comes back on next `PreInvocation`, Step 3b sees `InvalidState` on
+        // `ConfirmAgyFallback` and resolves `Unknown -> Accepted` via exact SHA `ObservePrompt` (`Opus #1`)!
+        let _ = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        let d3_final = store.get_delivery(&dlv_id3).expect("g3f").expect("e3f");
+        assert_eq!(
+            d3_final.status,
+            DeliveryStatus::Accepted,
+            "late ObservePrompt with exact SYSTEM_SDK SHA-256 must resolve settled unknown fallback (Opus #1)"
+        );
+
+        // 6. `Astra R5-H1`: Full hook-to-store negative control — missing `step_index` and
+        //    missing `[Callyard next-turn fallback ...]` prefix `SYSTEM_SDK` fixtures MUST NOT
+        //    settle `attempting` or `unknown` deliveries to `Accepted` via generic `Stop` observation!
+        let RpcResult::MessageSent {
+            delivery_ids: delivery_ids4,
+            ..
+        } = srv
+            .broker()
+            .handle_request(
+                op_peer,
+                &RpcRequest::new(
+                    None,
+                    CallerClaim::default(),
+                    RpcMethod::Send {
+                        msg_type: MessageType::Fyi,
+                        recipients: vec!["@agy-r3".to_string()],
+                        body: "fallback missing step_index".to_string(),
+                    },
+                ),
+            )
+            .into_result()
+            .expect("send4")
+        else {
+            panic!("expected MessageSent");
+        };
+        let dlv_bad_idx = delivery_ids4[0].clone();
+        let c4 = store
+            .claim_next_delivery(
+                "test-w",
+                1,
+                now + 3100,
+                Some(callyard_store::DeliveryLane::Peer),
+            )
+            .expect("claim4")
+            .expect("c4");
+        assert_eq!(c4.delivery_id, dlv_bad_idx);
+        assert!(
+            store
+                .commit_attempting(
+                    &dlv_bad_idx,
+                    "test-w",
+                    1,
+                    c4.expected_attachment_gen,
+                    "atm-live-fail-4",
+                    &"d".repeat(64),
+                    now + 3100,
+                )
+                .expect("commit4")
+        );
+        store
+            .record_attempt_retryable(
+                &dlv_bad_idx,
+                "atm-live-fail-4",
+                "agy live credentials unavailable",
+                now + 3160,
+                now + 3100,
+            )
+            .expect("retryable4");
+        let (tag_bi, json_bi) = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(tag_bi, "pre_invocation_fallback_injected");
+        let inj_bi = json_bi["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("inj_bi");
+        // Write BOTH bad fixtures: missing `step_index`, AND valid `step_index` without fallback prefix!
+        let bare_env_bi = inj_bi.split_once('\n').map_or(inj_bi, |(_, rest)| rest);
+        let mut fh_bi = OpenOptions::new()
+            .append(true)
+            .open(&tr_path)
+            .expect("open bi");
+        writeln!(
+            fh_bi,
+            "{}",
+            serde_json::json!({
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM_SDK",
+                "content": format!("<SYSTEM_MESSAGE>\n{inj_bi}\n</SYSTEM_MESSAGE>")
+            })
+        )
+        .expect("bad missing idx");
+        writeln!(
+            fh_bi,
+            "{}",
+            serde_json::json!({
+                "step_index": 9,
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM_SDK",
+                "content": format!("<SYSTEM_MESSAGE>\n{bare_env_bi}\n</SYSTEM_MESSAGE>")
+            })
+        )
+        .expect("bad missing prefix");
+        drop(fh_bi);
+        let _ = handle_agy_hook_with_client(
+            "stop",
+            &stop_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        let d_bi = store.get_delivery(&dlv_bad_idx).expect("gbi").expect("ebi");
+        assert_eq!(
+            d_bi.status,
+            DeliveryStatus::Attempting,
+            "missing step_index / missing fallback prefix SYSTEM_SDK steps must NEVER settle via generic Stop observation (`Astra R5-H1`)"
+        );
+
+        // 7. `Astra R5-H2` / `Opus L4`: DeadlineExceeded during Stop fallback scan MUST preserve
+        //    pending fallback markers so the next hook confirms cleanly!
+        // Settle the earlier unconfirmed `dlv_bad_idx` delivery so `dlv_dl` is next in line.
+        store
+            .settle_stale_agy_fallback_deliveries(now + 8000)
+            .expect("settle prev");
+        let RpcResult::MessageSent {
+            delivery_ids: delivery_ids5,
+            ..
+        } = srv
+            .broker()
+            .handle_request(
+                op_peer,
+                &RpcRequest::new(
+                    None,
+                    CallerClaim::default(),
+                    RpcMethod::Send {
+                        msg_type: MessageType::Fyi,
+                        recipients: vec!["@agy-r3".to_string()],
+                        body: "fallback deadline preservation check".to_string(),
+                    },
+                ),
+            )
+            .into_result()
+            .expect("send5")
+        else {
+            panic!("expected MessageSent");
+        };
+        let dlv_dl = delivery_ids5[0].clone();
+        let c5 = store
+            .claim_next_delivery(
+                "test-w",
+                1,
+                now + 8100,
+                Some(callyard_store::DeliveryLane::Peer),
+            )
+            .expect("claim5")
+            .expect("c5");
+        assert_eq!(c5.delivery_id, dlv_dl);
+        assert!(
+            store
+                .commit_attempting(
+                    &dlv_dl,
+                    "test-w",
+                    1,
+                    c5.expected_attachment_gen,
+                    "atm-live-fail-5",
+                    &"e".repeat(64),
+                    now + 8100,
+                )
+                .expect("commit5")
+        );
+        store
+            .record_attempt_retryable(
+                &dlv_dl,
+                "atm-live-fail-5",
+                "agy live credentials unavailable",
+                now + 8160,
+                now + 8100,
+            )
+            .expect("retryable5");
+        let (tag_dl, json_dl) = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(tag_dl, "pre_invocation_fallback_injected");
+        let inj_dl = json_dl["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("inj_dl");
+        let mut fh_dl = OpenOptions::new()
+            .append(true)
+            .open(&tr_path)
+            .expect("open dl");
+        writeln!(
+            fh_dl,
+            "{}",
+            serde_json::json!({
+                "step_index": 12,
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM_SDK",
+                "content": format!("<SYSTEM_MESSAGE>\n{inj_dl}\n</SYSTEM_MESSAGE>")
+            })
+        )
+        .expect("write dl");
+        drop(fh_dl);
+        // Call `Stop` with an ALREADY-EXPIRED deadline -> scan returns DeadlineExceeded and MUST
+        // preserve `pending_fallback_delivery_id`!
+        let expired_dl = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or_else(Instant::now);
+        let _ = handle_agy_hook_with_client("stop", &stop_json, None, expired_dl, &hook_client);
+        let st_after_dl = load_agy_local_state(&agy_state_file_path(&hook_client, cid));
+        assert_eq!(
+            st_after_dl.pending_fallback_delivery_id.as_deref(),
+            Some(dlv_dl.as_str()),
+            "DeadlineExceeded during fallback scan must preserve pending markers (`Astra R5-H2`, `Opus L4`)"
+        );
+        // Next hook with fresh deadline confirms `dlv_dl` -> `Accepted`!
+        let _ = handle_agy_hook_with_client(
+            "stop",
+            &stop_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        let d_dl_final = store.get_delivery(&dlv_dl).expect("gdl").expect("edl");
+        assert_eq!(d_dl_final.status, DeliveryStatus::Accepted);
+
+        // 7. `Opus R6-L5`: Normal guidance injected while broker is healthy, then broker fails
+        //    at `Stop` -> next `PreInvocation` after broker recovery reconciles `AckGuidance`
+        //    WITHOUT injecting a duplicate banner!
+        let mut fh_r6 = OpenOptions::new()
+            .append(true)
+            .open(&tr_path)
+            .expect("open r6");
+        writeln!(fh_r6, r#"{{"step_index":20,"type":"CHECKPOINT"}}"#).expect("write cp r6");
+        drop(fh_r6);
+        let (tag_r6_inj, json_r6_inj) = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(tag_r6_inj, "pre_invocation_guidance_injected");
+        assert!(
+            json_r6_inj["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .is_some_and(|s| s.contains("Callyard standing guidance"))
+        );
+        // Simulate broker outage at `Stop` -> `AckGuidance` fails and graduates to `locally_guided_pending_ack`!
+        let _ = handle_agy_hook_with_client(
+            "stop",
+            &stop_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &offline_client,
+        );
+        let st_r6 = load_agy_local_state(&agy_state_file_path(&hook_client, cid));
+        assert!(
+            st_r6.locally_guided_pending_ack,
+            "failed Stop ack must graduate to locally_guided_pending_ack (`Opus R6-L5`)"
+        );
+        // Next `PreInvocation` after broker recovers reconciles ack with ZERO duplicate banner!
+        let (tag_r6_rec, json_r6_rec) = handle_agy_hook_with_client(
+            "pre-invocation",
+            &pi_json,
+            None,
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(
+            tag_r6_rec, "pre_invocation_noop",
+            "reconciling failed Stop ack must NOT inject a duplicate guidance banner: {json_r6_rec}"
+        );
+        assert!(json_r6_rec.get("injectSteps").is_none());
+        let (restore_after_r6, _, _) = store.check_guidance(&conv_id).expect("chk r6");
+        assert!(!restore_after_r6);
+
+        srv.shutdown();
     }
 }

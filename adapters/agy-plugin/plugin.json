@@ -1,0 +1,6 @@
+{
+  "name": "callyard",
+  "version": "0.1.0",
+  "displayName": "Callyard",
+  "description": "Local, crash-safe peer messaging and restart coordination for Antigravity CLI sessions."
+}

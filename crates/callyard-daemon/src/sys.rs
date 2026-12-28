@@ -590,7 +590,22 @@ pub fn ensure_socket_dir(dir: &Path) -> io::Result<DirIdentity> {
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            DirBuilder::new().mode(0o700).create(dir)?;
+            match DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(dir)?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "refusing symlinked or non-directory runtime path: {}",
+                                dir.display()
+                            ),
+                        ));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
         Err(err) => return Err(err),
     }
@@ -1348,12 +1363,123 @@ pub fn verify_harness_executable_path(path: &Path, harness: &str) -> bool {
     false
 }
 
-/// Verifies that live `pid` is executing the expected harness binary (`C2`, `C3`).
+fn is_temp_dir_path(path_str: &str) -> bool {
+    path_str.starts_with("/tmp/")
+        || path_str.starts_with("/private/tmp/")
+        || path_str.starts_with("/var/tmp/")
+        || path_str.starts_with("/private/var/tmp/")
+        || path_str.starts_with("/var/folders/")
+        || path_str.starts_with("/private/var/folders/")
+}
+
+/// Verifies an executable path plus optional script-runtime command line (`node`/`bun`/`deno`)
+/// against a genuine installed harness binary or package (`C2`, `C3`, `M5`, `O-M2`).
+///
+/// Rejects any `/tmp`, `/var/tmp`, or macOS `/var/folders` staged binary or script path.
+/// Note on Node-hosted `pi`: `pi` sets `process.title = "pi"`, which overwrites macOS
+/// `KERN_PROCARGS2` argv with single-token `"pi"` while `proc_pidpath` remains the non-temp
+/// `node` executable; per `ADR-0004`, unsandboxed `pi` runs are explicitly labeled
+/// `no OS isolation boundary (best-effort)` (not OS-isolated against hostile same-UID scripts).
+pub fn verify_harness_executable_and_args(path: &Path, args: Option<&str>, harness: &str) -> bool {
+    if verify_harness_executable_path(path, harness) {
+        return true;
+    }
+    let path_str = path.to_string_lossy();
+    if is_temp_dir_path(&path_str) {
+        return false;
+    }
+    let Some(base) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower_base = base.to_ascii_lowercase();
+    if !SCRIPT_RUNTIME_NAMES.contains(&lower_base.as_str()) {
+        return false;
+    }
+    let Some(cmdline) = args.filter(|s| !s.trim().is_empty()) else {
+        return false;
+    };
+    let lower_harness = harness.to_ascii_lowercase();
+    let tokens: Vec<&str> = cmdline.split_whitespace().collect();
+    if lower_harness == "pi"
+        && tokens.len() == 1
+        && tokens[0]
+            .trim_matches(|c| c == '"' || c == '\'')
+            .eq_ignore_ascii_case("pi")
+    {
+        return true;
+    }
+    for raw_tok in tokens.into_iter().skip(1) {
+        let tok = raw_tok.trim_matches(|c| c == '"' || c == '\'');
+        if tok.starts_with('-') {
+            continue;
+        }
+        let lower_tok = tok.to_ascii_lowercase();
+        // Reject any script staged inside temporary directories (including macOS `/var/folders`, `O-M2`).
+        if is_temp_dir_path(&lower_tok) {
+            return false;
+        }
+        let tok_base = binary_basename(tok);
+        let matches = match lower_harness.as_str() {
+            "pi" => {
+                tok_base == "pi"
+                    || lower_tok.contains("/node_modules/@mariozechner/pi-coding-agent/")
+                    || lower_tok.contains("/node_modules/@earendil-works/pi-coding-agent/")
+                    || lower_tok.contains("/.pi/agent/bin/pi")
+                    || lower_tok.contains("/node_modules/.bin/pi")
+            }
+            "omp" => {
+                tok_base == "omp"
+                    || lower_tok.contains("/node_modules/@oh-my-pi/")
+                    || lower_tok.contains("/node_modules/.bin/omp")
+            }
+            "opencode" => {
+                tok_base == "opencode"
+                    || lower_tok.contains("/node_modules/opencode-ai/")
+                    || lower_tok.contains("/node_modules/.bin/opencode")
+            }
+            "claude" => {
+                tok_base == "claude"
+                    || lower_tok.contains("/node_modules/@anthropic-ai/claude-code/")
+                    || lower_tok.contains("/node_modules/.bin/claude")
+            }
+            "codex" => {
+                tok_base == "codex"
+                    || lower_tok.contains("/node_modules/@openai/codex/")
+                    || lower_tok.contains("/node_modules/.bin/codex")
+            }
+            "agy" => tok_base == "agy" || lower_tok.ends_with("/bin/agy"),
+            _ => false,
+        };
+        if matches {
+            return true;
+        }
+        // Only inspect the entrypoint script argument (first non-flag token after runtime).
+        break;
+    }
+    false
+}
+
+/// Verifies that live `pid` is executing the expected harness binary (`C2`, `C3`, `M5`).
+///
+/// Native Mach-O binaries (`claude`, `codex`, `agy`, `omp`, `opencode`) pass via sub-millisecond
+/// kernel `proc_pidpath` with zero subprocesses; JS/TS script-wrapped harnesses (such as `pi`
+/// running under `node`) fall back to inspecting `process_cmdline(pid)`.
 pub fn verify_pid_harness_executable(pid: u32, harness: &str) -> bool {
     let Some(exe) = process_executable_path(pid) else {
         return false;
     };
-    verify_harness_executable_path(&exe, harness)
+    if verify_harness_executable_path(&exe, harness) {
+        return true;
+    }
+    let is_script_runtime = exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|b| SCRIPT_RUNTIME_NAMES.contains(&b.to_ascii_lowercase().as_str()));
+    if !is_script_runtime {
+        return false;
+    }
+    let cmdline = process_cmdline(pid);
+    verify_harness_executable_and_args(&exe, cmdline.as_deref(), harness)
 }
 
 /// Verifies that `pid` is executing this exact `callyard` binary (resolving symlinks like `cyrd`).
@@ -1689,5 +1815,57 @@ mod tests {
         let eww_agent = "  PID   TT  STAT      TIME COMMAND\n  400 s001  S+     0:00.01 /usr/local/bin/callyard send @codex CODEX_HOME=/x HOME=/Users/op AI_AGENT=opencode\n";
         let agent_keys = parse_ps_ww_eww_env_keys(ww, eww_agent).expect("agent env parsed");
         assert!(agent_keys.iter().any(|k| env_key_is_agent_marker(k)));
+    }
+
+    #[test]
+    fn verifies_native_and_script_wrapped_harness_executables() {
+        // Native Mach-O binaries for all harnesses pass outside /tmp.
+        assert!(verify_harness_executable_and_args(
+            Path::new("/Users/x/.local/bin/agy"),
+            None,
+            "agy"
+        ));
+        assert!(verify_harness_executable_and_args(
+            Path::new("/Users/x/.local/bin/omp"),
+            None,
+            "omp"
+        ));
+        assert!(verify_harness_executable_and_args(
+            Path::new("/Users/x/.opencode/bin/opencode"),
+            None,
+            "opencode"
+        ));
+
+        // `pi` launched under managed `node` runtime passes both with full argv and when `pi`
+        // sets `process.title = "pi"` (`ps -o args=` emits `"pi"`).
+        assert!(verify_harness_executable_and_args(
+            Path::new("/Users/x/.local/share/pi-node/current/bin/node"),
+            Some(
+                "node /Users/x/.pi/agent/install/releases/1.11.0/node_modules/.bin/pi --provider openscale"
+            ),
+            "pi"
+        ));
+        assert!(verify_harness_executable_and_args(
+            Path::new("/Users/x/.nvm/versions/node/v26.13.1/bin/node"),
+            Some("pi"),
+            "pi"
+        ));
+
+        // Negative controls: `/tmp`-staged script, unrelated node script, or spoofing via trailing args FAIL!
+        assert!(!verify_harness_executable_and_args(
+            Path::new("/Users/x/.local/share/pi-node/current/bin/node"),
+            Some("node /tmp/fake-pi.js @mariozechner/pi-coding-agent"),
+            "pi"
+        ));
+        assert!(!verify_harness_executable_and_args(
+            Path::new("/Users/x/.local/share/pi-node/current/bin/node"),
+            Some("node /Users/x/app/server.js --name pi"),
+            "pi"
+        ));
+        assert!(!verify_harness_executable_and_args(
+            Path::new("/tmp/agy"),
+            None,
+            "agy"
+        ));
     }
 }
