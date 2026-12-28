@@ -4,11 +4,11 @@
 
 ## Resume Pointer
 
-- **Active Milestone:** `M5.5` — `PENDING_REVIEW` (Devin CLI Empirical Qualification, `ADR-0013` & Production Adapter)
-- **Milestone Tag:** `milestone/m5.5` (awaiting operator sign-off before starting `M6`)
+- **Active Milestone:** `M6` — `PENDING_REVIEW` (Full Installer, Self-Check, `doctor`, Clean Uninstall, Upgrades, Retention & OTel)
+- **Milestone Tag:** `milestone/m6` (awaiting operator sign-off before starting `M7` or post-`M6` branding polish)
 - **Branch:** `main`
-- **Next Concrete Action:** Operator reviews [`docs/milestones/M5.5-devin-cli.md`](milestones/M5.5-devin-cli.md) Review Packet and approves proceeding to **`M6` — Full Installer, Self-Check, `doctor`, Upgrades, Retention & OTel** ([`docs/milestones/M6-packaging-doctor-otel.md`](milestones/M6-packaging-doctor-otel.md)).
-- **Open Blockers:** None for `M5.5` (Codex live requalification refresh was skipped per operator approval for this round; `verify-milestone.sh m5.5` passes cumulatively `m0..m5.5`).
+- **Next Concrete Action:** Operator reviews [`docs/milestones/M6-packaging-doctor-otel.md`](milestones/M6-packaging-doctor-otel.md) Review Packet and approves proceeding to post-`M6` open-source README/logo/website polish or **`M7` — Cross-Platform & Federation** ([`docs/milestones/M7-cross-platform-federation.md`](milestones/M7-cross-platform-federation.md)).
+- **Open Blockers:** None (`verify-milestone.sh m6` passes cumulatively `m0..m6`, `test-verifier.sh` passes, and all 9H/17M/11L cross-vendor Opus audit findings are resolved).
 
 ## Open Operator Items
 
@@ -33,8 +33,8 @@
 | `M4.5a` | Step 4.5a | Core Hierarchical Groups (`V5`→`V6`), Operator Mailbox & Companion Sidebar / OS Menu Bar App (Phase A: `gpui-kit` Precision HUD UI, GUI Preferences, `Attention`, Composer, Inspector, 120Hz 2D Metal Traffic Canvas) | `APPROVED` | `milestone/m4.5a` | `milestone/m4`..`milestone/m4.5a` | [M4.5a-companion-core-ui-and-groups.md](milestones/M4.5a-companion-core-ui-and-groups.md) |
 | `M4.5b` | Step 4.5b | Magnetic Host Docking, `~14px` Edge Sliver, Lockstep Split-Divider, Vorssaint-Plus Layouts & Deep Focus (Phase B) | `APPROVED` | `milestone/m4.5b` | `milestone/m4.5a`..`milestone/m4.5b` | [M4.5b-magnetic-docking-and-layouts.md](milestones/M4.5b-magnetic-docking-and-layouts.md) |
 | `M5` | Step 5 | `agy`, `pi`, `omp` & OpenCode Adapters (Full 6-Harness Matrix + `tsc` + 25-Round Audit + R25 Fixes) | `APPROVED` | `milestone/m5` | `milestone/m4.5b`..`milestone/m5` | [M5-agy-pi-omp-opencode.md](milestones/M5-agy-pi-omp-opencode.md) |
-| `M5.5` | Step 5.5 | Devin CLI (`devin 3000.18.13`) Empirical Qualification, `ADR-0013` & Production Adapter | `PENDING_REVIEW` | `milestone/m5.5` | `milestone/m5`..`milestone/m5.5` | [M5.5-devin-cli.md](milestones/M5.5-devin-cli.md) |
-| `M6` | Step 6 | Full Installer, Self-Check, `doctor`, Upgrades, Retention & OTel | `NOT_STARTED` | — | — | [M6-packaging-doctor-otel.md](milestones/M6-packaging-doctor-otel.md) |
+| `M5.5` | Step 5.5 | Devin CLI (`devin 3000.18.13`) Empirical Qualification, `ADR-0013` & Production Adapter | `APPROVED` | `milestone/m5.5` | `milestone/m5`..`milestone/m5.5` | [M5.5-devin-cli.md](milestones/M5.5-devin-cli.md) |
+| `M6` | Step 6 | Full Installer (`install`/`uninstall`), Self-Check, `doctor`, True V5 Upgrades/`N-1`, Retention/`purge` & Opt-In OTel | `PENDING_REVIEW` | `milestone/m6` | `milestone/m5.5`..`milestone/m6` | [M6-packaging-doctor-otel.md](milestones/M6-packaging-doctor-otel.md) |
 | `M7` | Step 7 | Linux (`M7a`), LAN Bridge (`M7b`), Windows (`M7c`) & A2A Bridge (`M7d`) | `NOT_STARTED` | — | — | [M7-cross-platform-federation.md](milestones/M7-cross-platform-federation.md) |
 
 ## Accepted ADRs (See [`docs/adr/README.md`](adr/README.md) for `SPEC.md` Override Map)

@@ -1,0 +1,83 @@
+==> Callyard verification gate for milestone: m6
+==> [M0] Continuity files, ADRs, SPEC SHA-256 & split milestone dossiers
+==> [M0] Evidence path-redaction check
+==> [M0] cargo fmt --check
+==> [M0] cargo clippy --workspace --all-targets -- -D warnings
+    Checking callyard-telemetry v0.1.0-dev (<repo>/crates/callyard-telemetry)
+    Checking callyard-daemon v0.1.0-dev (<repo>/crates/callyard-daemon)
+    Checking callyard-cli v0.1.0-dev (<repo>/crates/callyard-cli)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.42s
+==> [M0] cargo test --workspace (executed, 0 ignored)
+==> [M0] Embedded --doc smoke check & closed-pipe safety
+==> [M1a] Go/no-go empirical probes, strict JSON matrix & ACCEPTED ADRs 0005..0008
+==> [M1b] Remaining empirical probes, TS smoke tests & ACCEPTED ADRs 0009..0011
+test_agy_settings_guard_type_sensitive_and_race_safe_r3_h1 (__main__.TestAgySafeCleanupR2H2.test_agy_settings_guard_type_sensitive_and_race_safe_r3_h1)
+R3-H1: Changing JSON `1` -> `true` must NOT be overwritten by orig snapshot (`1 == True` trap!). ... ok
+test_unrelated_and_preexisting_conversations_never_deleted (__main__.TestAgySafeCleanupR2H2.test_unrelated_and_preexisting_conversations_never_deleted) ... ok
+test_absent_then_external_create_before_trust_is_preserved_r2_h1 (__main__.TestClaudeConfigGuardFaultInjection.test_absent_then_external_create_before_trust_is_preserved_r2_h1)
+R2-H1 Interleaving B: Originally absent, operator creates {"n":2} BEFORE trust_workspace(). ... ok
+test_absent_then_external_replace_with_empty_obj_is_preserved_r3_h1 (__main__.TestClaudeConfigGuardFaultInjection.test_absent_then_external_replace_with_empty_obj_is_preserved_r3_h1)
+R3-H1: Originally absent, trust_workspace(), then external writer replaces with `{}`. ... ok
+test_atomic_write_private_mode_0600_under_permissive_umask (__main__.TestClaudeConfigGuardFaultInjection.test_atomic_write_private_mode_0600_under_permissive_umask) ... ok
+test_broker_startup_failure_restores_exact_snapshot (__main__.TestClaudeConfigGuardFaultInjection.test_broker_startup_failure_restores_exact_snapshot) ... ok
+test_concurrent_operator_edit_after_trust_is_preserved (__main__.TestClaudeConfigGuardFaultInjection.test_concurrent_operator_edit_after_trust_is_preserved) ... ok
+test_concurrent_operator_edit_before_trust_is_preserved_r2_h1 (__main__.TestClaudeConfigGuardFaultInjection.test_concurrent_operator_edit_before_trust_is_preserved_r2_h1)
+R2-H1 Interleaving A: Initial {"n":1}, external edit to {"n":2} BEFORE trust_workspace(). ... ok
+test_keyboard_interrupt_restores_cleanly (__main__.TestClaudeConfigGuardFaultInjection.test_keyboard_interrupt_restores_cleanly) ... ok
+test_originally_absent_claude_json_removed (__main__.TestClaudeConfigGuardFaultInjection.test_originally_absent_claude_json_removed) ... ok
+test_race_between_read_and_commit_preserves_external_write_r3_h1 (__main__.TestClaudeConfigGuardFaultInjection.test_race_between_read_and_commit_preserves_external_write_r3_h1)
+R3-H1: External write between restoration read and unlink/replace must NEVER be lost. ... ok
+test_session_startup_and_purge_failure_restores_cleanly (__main__.TestClaudeConfigGuardFaultInjection.test_session_startup_and_purge_failure_restores_cleanly) ... ok
+test_settings_json_mutation_is_detected_and_fails (__main__.TestClaudeConfigGuardFaultInjection.test_settings_json_mutation_is_detected_and_fails) ... ok
+test_make_disposable_env_strips_inherited_overrides (__main__.TestRedactionAndUdsBrokerAndEnv.test_make_disposable_env_strips_inherited_overrides) ... ok
+test_opencode_compaction_completion_predicate_r2_h4 (__main__.TestRedactionAndUdsBrokerAndEnv.test_opencode_compaction_completion_predicate_r2_h4) ... ok
+test_redaction_catches_blind_spots_and_r2_m8 (__main__.TestRedactionAndUdsBrokerAndEnv.test_redaction_catches_blind_spots_and_r2_m8) ... ok
+test_resolve_pi_tools_dir_dynamic (__main__.TestRedactionAndUdsBrokerAndEnv.test_resolve_pi_tools_dir_dynamic) ... ok
+test_uds_sqlite_broker_restart_and_fail_closed_auth_r3_h3_h4 (__main__.TestRedactionAndUdsBrokerAndEnv.test_uds_sqlite_broker_restart_and_fail_closed_auth_r3_h3_h4) ... ok
+
+----------------------------------------------------------------------
+Ran 18 tests in 1.215s
+
+OK
+==> [M2a] Minimal core, executed fake-adapter tests, compiled Claude/Codex adapters & live verdicts
+==> [M2b] Full core, join events, pause barrier, safe event commands, minimal Swift notifier & live verdicts
+Building for debugging...
+[1 / 5]
+Build complete! (0.36 sec)
+==> [M3] Terminal hosts (cmux2, rex, tmux, plain), minimal launchd, restarts & brb
+    M3 historical live binary SHA-256 format verified (target=m6; live binary match enforced on m3 only)
+==> [M4] Full Swift notifier, watch panel, DND overlap & request_obligations (owed)
+Building for production...
+Build complete! (0.15 sec)
+    M4 historical live triple provenance verified (target=m6; disk binary match enforced on m4 only)
+==> [M4.5a] Hierarchical groups (V5), operator mailbox, Companion auth & Phase A gpui-kit UI
+==> [M4.5a] Root workspace zero-GUI isolation check (cargo tree)
+==> [M4.5a] Excluded child workspace apps/callyard-companion fmt, clippy & gpui_kit tests
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.58s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.21s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.18s
+    M4.5a historical live 6-way provenance verified (target=m6; disk binary match enforced on m4.5a only)
+==> [M4.5b] Magnetic host docking, ambient edge sliver, split-divider & Vorssaint-plus layouts
+    M4.5b historical live 6-way provenance verified (target=m6; disk binary match enforced on m4.5b only)
+==> [M5] agy plugin, pi/omp/opencode TS adapters (tsc + zero-skip bun test), .db-safe cleanup & 6-harness matrix
+..........
+----------------------------------------------------------------------
+Ran 10 tests in 0.153s
+
+OK
+Validating callyard (adapters/agy-plugin/plugin.json)
+
+  · plugin.json: no logo: the plugin shows a generic icon. Add "logo": "assets/logo.svg" (a .png, .svg, .jpg, .jpeg or .webp file inside the plugin)
+
+  skills 1 · agents 0 · rules 0 · hooks 1 · mcpServers 0 · sidecars 1 · themes 0
+
+✔ Validation passed
+    adapters/pi-extension: bun test verified (17 pass, 0 fail, 0 skip)
+    adapters/omp-extension: bun test verified (18 pass, 0 fail, 0 skip)
+    adapters/opencode-plugin: bun test verified (15 pass, 0 fail, 0 skip)
+    M5 historical live 14-way provenance verified (target=m6; disk match enforced on m5 only)
+==> [M5.5] Devin CLI (devin) qualification, ADR-0013, production adapter & live matrix
+    M5.5 historical live 6-way provenance verified (target=m6; disk match enforced on m5.5 only)
+==> [M6] Full installer, self-check, doctor, interrupted migration, retention & OTel
+    M6 live 6-way provenance verified: callyard=3bee7ff4565b.. install=f0fc020755a6.. probe=a1fe6688416d..
+==> m6 gate checks passed.

@@ -922,6 +922,35 @@ pub enum RpcMethod {
         delivery_id: String,
         attempt_id: String,
     },
+    /// Operator-only explicit history & departed-member purge (preserving `short_id_registry` tombstones, `M6-03`).
+    Purge {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        older_than_days: Option<u32>,
+        #[serde(default)]
+        include_gone: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_id: Option<String>,
+    },
+    /// Inspect optional `OTel` telemetry configuration (strictly opt-in, off by default, `M6-04`).
+    GetTelemetryConfig,
+    /// Operator-only `OTel` telemetry configuration update (OOB-confirmed in `standard`, never agent-callable, `M6-04`).
+    SetTelemetryConfig {
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        otlp_endpoint: Option<String>,
+        #[serde(default)]
+        allow_message_bodies: bool,
+        #[serde(default)]
+        allow_descriptions: bool,
+        #[serde(default)]
+        allow_resume_notes: bool,
+        #[serde(default)]
+        allow_free_text_errors: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_id: Option<String>,
+    },
+    /// Run or inspect non-disruptive local self-check status (`M6-02`: zero model turns, zero real-member mail).
+    SelfCheckStatus,
 }
 
 /// Failure/timeout policy for operator-configured `execve` event commands (`M2b-05`).
@@ -1087,7 +1116,7 @@ pub struct InboxItem {
     pub created_at: i64,
 }
 
-/// Retention sweep summary counts (`M2a-02` / `M2a-05`).
+/// Retention sweep summary counts (`M2a-02` / `M2a-05` / `M6-03`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetentionSweepSummary {
     pub retention_days: u32,
@@ -1099,6 +1128,67 @@ pub struct RetentionSweepSummary {
     pub confirmations_deleted: usize,
     pub passes_deleted: usize,
     pub event_log_deleted: usize,
+    #[serde(default)]
+    pub registry_events_scrubbed: usize,
+    #[serde(default)]
+    pub resume_notes_scrubbed: usize,
+    #[serde(default)]
+    pub log_files_pruned: usize,
+}
+
+/// Summary returned by operator-gated `callyard purge` (`M6-03`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeSummary {
+    pub older_than_days: Option<u32>,
+    pub include_gone: bool,
+    pub bodies_purged: usize,
+    pub tombstones_preserved: usize,
+    pub event_log_deleted: usize,
+    pub registry_events_scrubbed: usize,
+    pub resume_notes_scrubbed: usize,
+    pub alerts_deleted: usize,
+    pub gone_memberships_deleted: usize,
+    pub log_files_pruned: usize,
+}
+
+/// Operator-facing view of optional outbound-only `OTel` telemetry policy (`M6-04`).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetryConfigView {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otlp_endpoint: Option<String>,
+    pub allow_message_bodies: bool,
+    pub allow_descriptions: bool,
+    pub allow_resume_notes: bool,
+    pub allow_free_text_errors: bool,
+    pub transport_notice: String,
+}
+
+/// Non-disruptive per-harness diagnostic status (`M6-02`: distinguishes `not_yet_tested` from `broken`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfCheckHarnessEntry {
+    pub harness: String,
+    /// `"ok"`, `"not_yet_tested"`, or `"broken"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub isolation_label: String,
+    pub detail: String,
+}
+
+/// Non-disruptive local self-check report (`M6-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfCheckReport {
+    pub checked_at: i64,
+    pub trigger: String,
+    pub overall_status: String,
+    pub guardrails_mode: GuardrailMode,
+    pub telemetry_enabled: bool,
+    pub socket_dir_ok: bool,
+    pub sqlite_ok: bool,
+    pub harnesses: Vec<SelfCheckHarnessEntry>,
+    pub broken_reasons: Vec<String>,
 }
 
 /// Successful RPC payload variants.
@@ -1467,6 +1557,9 @@ pub enum RpcResult {
         delivery_id: String,
         status: DeliveryStatus,
     },
+    Purged(PurgeSummary),
+    TelemetryConfig(TelemetryConfigView),
+    SelfCheck(SelfCheckReport),
 }
 
 /// Honest next-turn fallback mail entry durably claimed (`attempting`) for `agy` `PreInvocation`

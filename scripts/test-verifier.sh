@@ -41,7 +41,7 @@ echo "==> [1/8] Empty/uncompleted future gates must fail closed (isolated + cumu
 EMPTY_FIX="$TMP_WORK/empty"
 mkdir -p "$EMPTY_FIX/scripts"
 cp scripts/verify-milestone.sh "$EMPTY_FIX/scripts/verify-milestone.sh"
-for fn in check_m1a check_m1b check_m2a check_m2b check_m3 check_m4 check_m45a check_m45b check_m5; do
+for fn in check_m1a check_m1b check_m2a check_m2b check_m3 check_m4 check_m45a check_m45b check_m5 check_m55 check_m6; do
   if out="$(run_verifier_fn "$EMPTY_FIX" "$fn" 2>&1)"; then
     die "unexpected isolated pass on empty repo for $fn"
   fi
@@ -50,7 +50,7 @@ for fn in check_m1a check_m1b check_m2a check_m2b check_m3 check_m4 check_m45a c
   pass_msg "isolated fail [$fn on empty repo]: $fail_line"
 done
 
-for fn in check_m6 check_m7a check_m7b check_m7c check_m7d; do
+for fn in check_m7a check_m7b check_m7c check_m7d; do
   if out="$(run_verifier_fn "$ROOT_DIR" "$fn" 2>&1)"; then
     die "unexpected isolated pass on untouched repo for $fn"
   fi
@@ -59,12 +59,12 @@ for fn in check_m6 check_m7a check_m7b check_m7c check_m7d; do
   pass_msg "isolated fail [$fn]: $fail_line"
 done
 
-if out="$("${BASH:-/bin/bash}" ./scripts/verify-milestone.sh m6 2>&1)"; then
-  die "unexpected cumulative pass for ./scripts/verify-milestone.sh m6 on pre-M6 repo"
+if out="$("${BASH:-/bin/bash}" ./scripts/verify-milestone.sh m7a 2>&1)"; then
+  die "unexpected cumulative pass for ./scripts/verify-milestone.sh m7a on pre-M7a repo"
 fi
 fail_line="$(printf '%s\n' "$out" | grep '^FAIL:' | tail -n 1 || true)"
-[[ -n "$fail_line" ]] || die "cumulative failure for m6 produced no FAIL: diagnostic (output was: $out)"
-pass_msg "cumulative fail [verify-milestone.sh m6]: $fail_line"
+[[ -n "$fail_line" ]] || die "cumulative failure for m7a produced no FAIL: diagnostic (output was: $out)"
+pass_msg "cumulative fail [verify-milestone.sh m7a]: $fail_line"
 
 echo "==> [2/6] Building realistic non-stub M1a + M1b passing fixture in disposable temp dir"
 FIX="$TMP_WORK/fixture"
@@ -3326,5 +3326,172 @@ if out="$(run_verifier_fn "$M55_LEAK" "check_evidence_redacted" 2>&1)"; then
   die "M5.5 unredacted personal path leak UNEXPECTEDLY PASSED!"
 fi
 pass_msg "M5.5 redaction leak rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
+
+echo "==> [M6] Testing validate_m6_live_results_json provenance, lifecycle invariants & adversarial mutations"
+M6_FIX="$TMP_WORK/m6-fixture"
+mkdir -p \
+  "$M6_FIX/scripts" \
+  "$M6_FIX/docs/evidence/M6" \
+  "$M6_FIX/target/release" \
+  "$M6_FIX/crates/callyard-cli/src" \
+  "$M6_FIX/crates/callyard-daemon/src" \
+  "$M6_FIX/crates/callyard-telemetry/src" \
+  "$M6_FIX/probes/m6"
+cp "$ROOT_DIR/scripts/verify-milestone.sh" "$M6_FIX/scripts/verify-milestone.sh"
+printf 'synthetic-callyard-m6-bin\n' > "$M6_FIX/target/release/callyard"
+printf '// full_install.rs\n' > "$M6_FIX/crates/callyard-cli/src/full_install.rs"
+printf '// doctor.rs\n' > "$M6_FIX/crates/callyard-cli/src/doctor.rs"
+printf '// selfcheck.rs\n' > "$M6_FIX/crates/callyard-daemon/src/selfcheck.rs"
+printf '// telemetry lib.rs\n' > "$M6_FIX/crates/callyard-telemetry/src/lib.rs"
+printf '#!/usr/bin/env python3\n# m6 probe\n' > "$M6_FIX/probes/m6/live-packaging-doctor-otel.py"
+chmod +x "$M6_FIX/probes/m6/live-packaging-doctor-otel.py"
+
+python3 - "$M6_FIX" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+fix = Path(sys.argv[1])
+def sha(rel):
+    return hashlib.sha256((fix / rel).read_bytes()).hexdigest()
+
+run_id = "m6-fixture-001"
+ts = "2026-12-28T10:00:00Z"
+prov = {
+    "callyard_bin_sha256": sha("target/release/callyard"),
+    "full_install_rs_sha256": sha("crates/callyard-cli/src/full_install.rs"),
+    "doctor_rs_sha256": sha("crates/callyard-cli/src/doctor.rs"),
+    "selfcheck_rs_sha256": sha("crates/callyard-daemon/src/selfcheck.rs"),
+    "telemetry_rs_sha256": sha("crates/callyard-telemetry/src/lib.rs"),
+    "probe_script_sha256": sha("probes/m6/live-packaging-doctor-otel.py"),
+}
+c1_bools = [
+    "install_succeeded",
+    "install_manifest_created",
+    "launchd_plist_created",
+    "cyrd_symlink_works_offline",
+    "doctor_live_ok",
+    "doctor_isolation_labels_present",
+    "auto_self_check_detects_broken_and_alerts",
+    "uninstall_oob_confirmed_in_standard",
+    "uninstall_succeeded",
+    "user_edited_hook_preserved",
+    "user_db_preserved_on_uninstall",
+    "zero_stray_callyard_artifacts",
+    "operator_configs_unchanged",
+]
+c2_bools = [
+    "interrupted_migration_zero_loss",
+    "n_minus_1_binary_compat_verified",
+    "otel_default_off_and_oob_gated",
+    "otel_synthetic_secrets_stripped",
+    "daemon_zero_tcp_listening_ports",
+    "retention_and_purge_preserve_tombstones",
+    "operator_configs_unchanged",
+]
+cases = [
+    {
+        "case_id": "m6-live-install-doctor-selfcheck-uninstall",
+        "version": "callyard 0.1.0-dev",
+        "run_id": run_id,
+        "started_utc": ts,
+        "status": "pass",
+        "evidence_file": "docs/evidence/M6/live-m6-lifecycle.md",
+        "provenance": prov,
+        "observations": {k: True for k in c1_bools},
+    },
+    {
+        "case_id": "m6-live-upgrades-n-minus-1-retention-purge-otel",
+        "version": "callyard 0.1.0-dev",
+        "run_id": run_id,
+        "started_utc": ts,
+        "status": "pass",
+        "evidence_file": "docs/evidence/M6/live-m6-lifecycle.md",
+        "provenance": prov,
+        "observations": {k: True for k in c2_bools},
+    },
+]
+ev = fix / "docs" / "evidence" / "M6"
+(ev / "live-results.json").write_text(json.dumps(cases, indent=2) + "\n", encoding="utf-8")
+md_lines = [
+    "# Milestone M6 — Live Lifecycle Qualification Report",
+    "",
+    f"- **Run ID:** `{run_id}`",
+    f"- **Timestamp (UTC):** `{ts}`",
+    "- **Callyard Version:** `callyard 0.1.0-dev`",
+    f"- **Binary SHA-256 (`target/release/callyard`):** `{prov['callyard_bin_sha256']}`",
+    f"- **Installer SHA-256 (`crates/callyard-cli/src/full_install.rs`):** `{prov['full_install_rs_sha256']}`",
+    f"- **Doctor SHA-256 (`crates/callyard-cli/src/doctor.rs`):** `{prov['doctor_rs_sha256']}`",
+    f"- **Self-Check SHA-256 (`crates/callyard-daemon/src/selfcheck.rs`):** `{prov['selfcheck_rs_sha256']}`",
+    f"- **Telemetry SHA-256 (`crates/callyard-telemetry/src/lib.rs`):** `{prov['telemetry_rs_sha256']}`",
+    f"- **Probe Script SHA-256 (`probes/m6/live-packaging-doctor-otel.py`):** `{prov['probe_script_sha256']}`",
+    "- **Overall Result:** `PASS`",
+    "",
+    *[f"| `{k}` | `True` |" for k in c1_bools + c2_bools],
+    "",
+]
+(ev / "live-m6-lifecycle.md").write_text("\n".join(md_lines), encoding="utf-8")
+PY
+
+run_verifier_fn "$M6_FIX" "validate_m6_live_results_json docs/evidence/M6/live-results.json docs/evidence/M6 0 m7a" >/dev/null \
+  || die "complete M6 fixture (post-M6 historical mode) should have PASSED!"
+pass_msg "complete M6 fixture PASSED (post-M6 historical mode)"
+
+out="$(run_verifier_fn "$M6_FIX" "validate_m6_live_results_json docs/evidence/M6/live-results.json docs/evidence/M6 1 m6" 2>&1)" \
+  || die "M6 matching 6-way provenance fixture should have PASSED! Output: $out"
+echo "$out" | grep -Fq "M6 live 6-way provenance verified:" \
+  || die "M6 matching provenance failed to print verified line! Output: $out"
+pass_msg "M6 matching 6-way provenance fixture PASSED"
+
+if out="$(CALLYARD_SKIP_M6_PROVENANCE=1 run_verifier_fn "$M6_FIX" "validate_m6_live_results_json docs/evidence/M6/live-results.json docs/evidence/M6 1 m6" 2>&1)"; then
+  die "M6 CALLYARD_SKIP_M6_PROVENANCE env bypass UNEXPECTEDLY PASSED!"
+fi
+pass_msg "M6 env bypass rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
+
+assert_m6_mutation_fails() {
+  local name="$1"
+  local enforce_flag="$2"
+  local mut_py="$3"
+  local copy="$TMP_WORK/m6-mut-$name"
+  rm -rf "$copy"
+  cp -R "$M6_FIX" "$copy"
+  (cd "$copy" && python3 -c "$mut_py")
+  if out="$(run_verifier_fn "$copy" "validate_m6_live_results_json docs/evidence/M6/live-results.json docs/evidence/M6 $enforce_flag m6" 2>&1)"; then
+    die "M6 MUTATION '$name' UNEXPECTEDLY PASSED!"
+  fi
+  local fail_line
+  fail_line="$(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1 || true)"
+  [[ -n "$fail_line" ]] || die "M6 MUTATION '$name' failed without FAIL: diagnostic (output was: $out)"
+  pass_msg "M6 mutation rejected [$name]: $fail_line"
+}
+
+assert_m6_mutation_fails "stale-callyard-bin-sha" 1 \
+  'open("target/release/callyard","wb").write(b"rebuilt-bin\n")'
+assert_m6_mutation_fails "stale-full-install-sha" 1 \
+  'open("crates/callyard-cli/src/full_install.rs","a").write("// tampered\n")'
+assert_m6_mutation_fails "stale-telemetry-sha" 1 \
+  'open("crates/callyard-telemetry/src/lib.rs","a").write("// tampered\n")'
+assert_m6_mutation_fails "stale-probe-sha" 1 \
+  'open("probes/m6/live-packaging-doctor-otel.py","a").write("# tampered\n")'
+assert_m6_mutation_fails "zero-tcp-ports-false" 0 \
+  'import json; p="docs/evidence/M6/live-results.json"; d=json.load(open(p)); d[1]["observations"]["daemon_zero_tcp_listening_ports"]=False; json.dump(d,open(p,"w"))'
+assert_m6_mutation_fails "otel-secrets-leaked" 0 \
+  'import json; p="docs/evidence/M6/live-results.json"; d=json.load(open(p)); d[1]["observations"]["otel_synthetic_secrets_stripped"]=False; json.dump(d,open(p,"w"))'
+assert_m6_mutation_fails "edited-hook-not-preserved" 0 \
+  'import json; p="docs/evidence/M6/live-results.json"; d=json.load(open(p)); d[0]["observations"]["user_edited_hook_preserved"]=False; json.dump(d,open(p,"w"))'
+assert_m6_mutation_fails "n-minus-1-compat-false" 0 \
+  'import json; p="docs/evidence/M6/live-results.json"; d=json.load(open(p)); d[1]["observations"]["n_minus_1_binary_compat_verified"]=False; json.dump(d,open(p,"w"))'
+assert_m6_mutation_fails "md-row-false" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M6/live-m6-lifecycle.md"); p.write_text(p.read_text().replace("| `daemon_zero_tcp_listening_ports` | `True` |", "| `daemon_zero_tcp_listening_ports` | `False` |"))'
+assert_m6_mutation_fails "md-missing-digest" 0 \
+  'import pathlib, re; p=pathlib.Path("docs/evidence/M6/live-m6-lifecycle.md"); p.write_text(re.sub(r"[0-9a-f]{64}", "0"*64, p.read_text(), count=1))'
+
+M6_LEAK="$TMP_WORK/m6-redaction-leak"
+rm -rf "$M6_LEAK"
+cp -R "$M6_FIX" "$M6_LEAK"
+printf '\nleaked path: /Users/bob/private/callyard-m6.log\n' >> "$M6_LEAK/docs/evidence/M6/live-m6-lifecycle.md"
+if out="$(run_verifier_fn "$M6_LEAK" "check_evidence_redacted" 2>&1)"; then
+  die "M6 unredacted personal path leak UNEXPECTEDLY PASSED!"
+fi
+pass_msg "M6 redaction leak rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
 
 echo "==> All verifier regression tests PASSED!"

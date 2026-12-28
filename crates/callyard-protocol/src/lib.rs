@@ -31,9 +31,10 @@ pub use rpc::{
     FocusedWindowHint, FrameError, GroupSummary, InboxItem, IsolationBoundary, MAX_FRAME_BYTES,
     MemberSummary, OperatorMailboxEntryView, OwedObligationState, OwedObligationView,
     PendingConfirmationPrompt, PendingFallbackMailItem, PluginAckRequest, PluginCmdRequest,
-    PluginCmdResponse, PluginHelloRequest, PluginHelloResponse, PluginOutboundEvent,
+    PluginCmdResponse, PluginHelloRequest, PluginHelloResponse, PluginOutboundEvent, PurgeSummary,
     RecipientDeliveryView, RecipientPreviewView, ReclaimCandidate, ResolvedRecipientSummary,
-    RetentionSweepSummary, RpcError, RpcMethod, RpcRequest, RpcResponse, RpcResult, WatchSnapshot,
+    RetentionSweepSummary, RpcError, RpcMethod, RpcRequest, RpcResponse, RpcResult,
+    SelfCheckHarnessEntry, SelfCheckReport, TelemetryConfigView, WatchSnapshot,
     canonical_command_sha256, canonical_request_digest, classify_isolation, read_frame, sha256_hex,
     write_frame,
 };

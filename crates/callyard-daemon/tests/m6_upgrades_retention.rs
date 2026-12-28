@@ -1,0 +1,807 @@
+//! Milestone `M6` daemon integration tests:
+//! - `m6_migration_*`: interrupted schema migration containing `stored`, `claimed`, `attempting`,
+//!   and `unknown` mail + zero-loss recovery + `N-1` wire protocol client compatibility.
+//! - `m6_retention_*`: 30-day offline -> `gone` transition (excluded from `@all`, never displaces
+//!   reassigned name), configurable `meta.retention_days` sweep across all 4 data classes (bodies,
+//!   events, resume notes, log files) preserving `short_id_registry` tombstones, operator-gated
+//!   `callyard purge` (denied to agents even in `yolo`, OOB-confirmed in `standard`), and
+//!   operator-gated `OTel` telemetry config.
+
+use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use callyard_daemon::{
+    Broker, BrokerConfig, Clock, OperatorProbe, OperatorTerminalVerdict, PeerCreds, SocketChannel,
+};
+use callyard_protocol::{
+    CallerClaim, ErrorCode, GuardrailMode, MessageType, PROTOCOL_VERSION, RpcMethod, RpcRequest,
+    RpcResult,
+};
+use callyard_store::Store;
+
+struct FixedClock(AtomicI64);
+impl FixedClock {
+    fn new(t: i64) -> Self {
+        Self(AtomicI64::new(t))
+    }
+    fn set(&self, t: i64) {
+        self.0.store(t, Ordering::SeqCst);
+    }
+}
+impl Clock for FixedClock {
+    fn now_secs(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+struct MockProbe {
+    op_pid: u32,
+}
+impl OperatorProbe for MockProbe {
+    fn check_current_process(&self) -> OperatorTerminalVerdict {
+        OperatorTerminalVerdict::allowed(100, "/dev/ttys001")
+    }
+    fn check_peer_pid(&self, pid: u32) -> OperatorTerminalVerdict {
+        if pid == self.op_pid {
+            OperatorTerminalVerdict::allowed(100, "/dev/ttys001")
+        } else {
+            OperatorTerminalVerdict::denied(pid, "agent process")
+        }
+    }
+    fn is_pid_descendant_of(&self, ancestor: u32, desc: u32) -> bool {
+        ancestor == desc || desc == ancestor + 1
+    }
+    fn verify_harness_executable(&self, _pid: u32, _harness: &str) -> bool {
+        true
+    }
+    fn is_self_callyard_binary(&self, _pid: u32) -> bool {
+        true
+    }
+    fn is_pid_alive(&self, _pid: u32) -> bool {
+        true
+    }
+}
+
+fn register_and_join(
+    broker: &Broker,
+    op_peer: PeerCreds,
+    harness: &str,
+    sid: &str,
+    root_pid: u32,
+    name: &str,
+    desc: &str,
+) -> (String, String) {
+    let hook_peer = PeerCreds::new(callyard_daemon::current_euid(), root_pid + 1);
+    let reg = broker.handle_request_on(
+        SocketChannel::Hook,
+        hook_peer,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::RegisterSession {
+                harness: harness.to_string(),
+                profile_ns: "default".to_string(),
+                native_session_id: sid.to_string(),
+                root_pid,
+                harness_version: "2.1.358".to_string(),
+                sandbox_mode: "sandbox-enabled".to_string(),
+                permission_mode: "default".to_string(),
+                cwd: "/tmp/ws".to_string(),
+                git_branch: None,
+                model: None,
+                endpoint_meta: serde_json::json!({}),
+                start_source: Some("startup".to_string()),
+                derived_from_session_id: None,
+                agent_id: None,
+            },
+        ),
+    );
+    let (conv_id, att_id) = match reg.ok {
+        Some(RpcResult::RegisteredSession {
+            conversation_id,
+            attachment_id,
+            ..
+        }) => (conversation_id, attachment_id),
+        other => panic!("register failed: {other:?} / {:?}", reg.error),
+    };
+    let join = broker.handle_request_on(
+        SocketChannel::Broker,
+        op_peer,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::JoinAs {
+                name: Some(name.to_string()),
+                description: desc.to_string(),
+                target_session: Some(sid.to_string()),
+                reclaim: false,
+                confirmation_id: None,
+            },
+        ),
+    );
+    assert!(join.ok.is_some(), "join failed: {:?}", join.error);
+    (conv_id, att_id)
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m6_migration_interrupted_upgrade_preserves_all_delivery_states_and_n_minus_1_wire_compat() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let db_path = tmp.path().join("callyard.db");
+    let now = 1_798_500_000i64;
+    let op_peer = PeerCreds::new(callyard_daemon::current_euid(), 9001);
+
+    // 1. Seed a real SQLite DB with an active member and 4 messages.
+    {
+        let store = Arc::new(Store::open(&db_path).expect("open"));
+        let clock = Arc::new(FixedClock::new(now));
+        let broker = Broker::new(
+            Arc::clone(&store),
+            BrokerConfig {
+                dangerously_skip_guardrails: false,
+                operator_probe: Arc::new(MockProbe { op_pid: 9001 }),
+                clock,
+            },
+        )
+        .expect("broker");
+        register_and_join(
+            &broker,
+            op_peer,
+            "claude",
+            "mig-sid-a",
+            4100,
+            "alpha",
+            "root alpha",
+        );
+        for label in [
+            "MAIL_STORED",
+            "MAIL_CLAIMED",
+            "MAIL_ATTEMPTING",
+            "MAIL_UNKNOWN",
+        ] {
+            let s = broker.handle_request_on(
+                SocketChannel::Broker,
+                op_peer,
+                &RpcRequest::new(
+                    None,
+                    CallerClaim::default(),
+                    RpcMethod::Send {
+                        recipients: vec!["@alpha".to_string()],
+                        msg_type: MessageType::Fyi,
+                        body: label.to_string(),
+                    },
+                ),
+            );
+            assert!(s.ok.is_some(), "send {label} failed: {:?}", s.error);
+        }
+    }
+
+    // 2. Downgrade `meta.schema_version` back to `5`, place the 4 deliveries into `stored`,
+    //    `claimed`, `attempting`, and `unknown`, insert a legacy `operator` idempotency row,
+    //    AND simulate an interrupted/rolled-back V5->V6 migration transaction!
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("raw open");
+        let mut stmt = conn
+            .prepare("SELECT d.delivery_id, m.body FROM deliveries d JOIN messages m ON m.msg_id = d.msg_id")
+            .expect("prep");
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("q")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect");
+        drop(stmt);
+        for (dlv_id, body) in rows {
+            match body.as_str() {
+                "MAIL_CLAIMED" => {
+                    conn.execute(
+                        "UPDATE deliveries SET status='claimed', claim_owner='old-worker', daemon_gen=1 WHERE delivery_id=?1",
+                        [&dlv_id],
+                    )
+                    .expect("set claimed");
+                }
+                "MAIL_ATTEMPTING" => {
+                    conn.execute(
+                        "UPDATE deliveries SET status='attempting', attempt_id='att-inflight-1', claim_owner='old-worker', daemon_gen=1 WHERE delivery_id=?1",
+                        [&dlv_id],
+                    )
+                    .expect("set attempting");
+                }
+                "MAIL_UNKNOWN" => {
+                    conn.execute(
+                        "UPDATE deliveries SET status='unknown', uncertain_attempt_id='att-unk-1', uncertain_at=?2 WHERE delivery_id=?1",
+                        rusqlite::params![&dlv_id, now],
+                    )
+                    .expect("set unknown");
+                }
+                _ => {}
+            }
+        }
+        // `M16`: Construct a GENUINE V5 schema (drop `attachments.location_rev` by rebuilding
+        // `attachments` without `location_rev`, set `schema_version = 5`), AND inject a real
+        // mid-migration fault via a SQLite BEFORE UPDATE trigger on `idempotency_ops` so the
+        // REAL `Store::open` V5->V6 migration fails halfway (after `ALTER TABLE attachments ADD
+        // COLUMN location_rev`) and atomically rolls back back to V5!
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             CREATE TABLE attachments_v5 AS SELECT
+                 attachment_id, conversation_id, attachment_gen, auth_cap_hash, plugin_cap_hash,
+                 root_pid, harness, harness_version, sandbox_mode, permission_mode,
+                 host_kind, host_instance, host_surface, state, endpoint_meta_json,
+                 active, created_at, updated_at
+             FROM attachments;
+             DROP TABLE attachments;
+             CREATE TABLE attachments (
+                 attachment_id TEXT PRIMARY KEY,
+                 conversation_id TEXT NOT NULL,
+                 attachment_gen INTEGER NOT NULL,
+                 auth_cap_hash TEXT NOT NULL,
+                 plugin_cap_hash TEXT,
+                 root_pid INTEGER NOT NULL,
+                 harness TEXT NOT NULL,
+                 harness_version TEXT NOT NULL,
+                 sandbox_mode TEXT NOT NULL,
+                 permission_mode TEXT NOT NULL,
+                 host_kind TEXT NOT NULL DEFAULT 'plain',
+                 host_instance TEXT,
+                 host_surface TEXT,
+                 state TEXT NOT NULL CHECK (state IN ('working', 'idle', 'waiting_approval', 'detached')),
+                 endpoint_meta_json TEXT NOT NULL DEFAULT '{}',
+                 active INTEGER NOT NULL DEFAULT 1,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 UNIQUE (conversation_id, attachment_gen),
+                 FOREIGN KEY (conversation_id) REFERENCES conversations(conversation_id)
+             );
+             INSERT INTO attachments SELECT * FROM attachments_v5;
+             DROP TABLE attachments_v5;
+             PRAGMA foreign_keys = ON;",
+        )
+        .expect("rebuild true V5 attachments table without location_rev");
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '5')",
+            [],
+        )
+        .expect("set v5");
+        conn.execute(
+            "INSERT INTO idempotency_ops (caller_principal, op_id, request_digest, result_json, created_at, expires_at)
+             VALUES ('operator', 'legacy-op-1', 'abcd', '{\"ok\":true}', ?1, ?2)",
+            rusqlite::params![now, now + 3600],
+        )
+        .expect("insert legacy idempotency");
+        conn.execute_batch(
+            "CREATE TRIGGER fail_v6_mid_migration
+             BEFORE UPDATE ON idempotency_ops
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated crash mid-V5-to-V6-migration');
+             END;",
+        )
+        .expect("install mid-migration fault trigger");
+    }
+
+    // Attempt real `Store::open` -> MUST fail mid-migration and atomically roll back to V5!
+    assert!(
+        Store::open(&db_path).is_err(),
+        "mid-migration fault trigger must abort real Store::open V5->V6 migration (`M16`)"
+    );
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("inspect after real abort");
+        let ver_after_abort: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("ver");
+        assert_eq!(
+            ver_after_abort, "5",
+            "aborted real migration must roll back schema_version to 5"
+        );
+        let mut stmt = conn.prepare("PRAGMA table_info(attachments)").expect("ti");
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .expect("q")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("c");
+        assert!(
+            !cols.iter().any(|c| c == "location_rev"),
+            "aborted real migration must atomically roll back ALTER TABLE location_rev (`M16`)"
+        );
+        conn.execute_batch("DROP TRIGGER fail_v6_mid_migration;")
+            .expect("remove fault trigger");
+    }
+
+    // 3. Re-open with the upgraded M6 `Store::open` + `Broker::new` (runs idempotent V5->V6
+    //    migration AND crash recovery: `claimed -> stored`, `attempting -> unknown`, `unknown`
+    //    preserved without auto-replay, `stored` preserved!).
+    let upgraded_store = Arc::new(Store::open(&db_path).expect("reopen"));
+    assert_eq!(upgraded_store.durability().schema_version, 6);
+    let clock = Arc::new(FixedClock::new(now + 10));
+    let broker = Broker::new(
+        Arc::clone(&upgraded_store),
+        BrokerConfig {
+            dangerously_skip_guardrails: false,
+            operator_probe: Arc::new(MockProbe { op_pid: 9001 }),
+            clock,
+        },
+    )
+    .expect("broker startup recovery");
+
+    // Verify zero messages lost and exact crash-safe delivery transitions!
+    let conn = rusqlite::Connection::open(&db_path).expect("inspect");
+    let mut by_body = std::collections::BTreeMap::new();
+    let mut stmt = conn
+        .prepare("SELECT m.body, d.status FROM deliveries d JOIN messages m ON m.msg_id = d.msg_id")
+        .expect("prep");
+    for row in stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .expect("q")
+    {
+        let (b, st) = row.expect("r");
+        by_body.insert(b, st);
+    }
+    assert_eq!(
+        by_body.get("MAIL_STORED").map(String::as_str),
+        Some("stored")
+    );
+    assert_eq!(
+        by_body.get("MAIL_CLAIMED").map(String::as_str),
+        Some("stored")
+    );
+    assert_eq!(
+        by_body.get("MAIL_ATTEMPTING").map(String::as_str),
+        Some("unknown")
+    );
+    assert_eq!(
+        by_body.get("MAIL_UNKNOWN").map(String::as_str),
+        Some("unknown")
+    );
+
+    // 4. Verify `N-1` client wire compatibility: deserialize a legacy `M5` JSON request envelope
+    //    omitting newer optional fields and execute it cleanly on the M6 broker!
+    let legacy_n_minus_1_json = serde_json::json!({
+        "protocol_version": PROTOCOL_VERSION,
+        "caller": {},
+        "method": {
+            "method": "list"
+        }
+    });
+    let legacy_req: RpcRequest =
+        serde_json::from_value(legacy_n_minus_1_json).expect("N-1 JSON must deserialize cleanly");
+    let resp = broker.handle_request_on(SocketChannel::Broker, op_peer, &legacy_req);
+    assert!(
+        resp.ok.is_some(),
+        "N-1 client request must succeed: {resp:?}"
+    );
+    match resp.ok {
+        Some(RpcResult::MemberList { members, .. }) => {
+            assert_eq!(members.len(), 1);
+            assert_eq!(members[0].name, "alpha");
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m6_retention_gone_sweep_four_data_classes_tombstones_purge_and_telemetry_gating() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let db_path = tmp.path().join("callyard.db");
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).expect("mkdir state");
+
+    let t0 = 1_798_500_000i64;
+    let store = Arc::new(Store::open(&db_path).expect("open"));
+    let clock = Arc::new(FixedClock::new(t0));
+    let broker = Broker::new(
+        Arc::clone(&store),
+        BrokerConfig {
+            dangerously_skip_guardrails: true, // bounded yolo: purge & telemetry MUST STILL deny agents!
+            operator_probe: Arc::new(MockProbe { op_pid: 9001 }),
+            clock: Arc::clone(&clock) as Arc<dyn Clock>,
+        },
+    )
+    .expect("broker")
+    .with_state_dir(Some(state_dir.clone()));
+
+    let op_peer = PeerCreds::new(callyard_daemon::current_euid(), 9001);
+
+    // 1. Register two sessions, join @old-worker and @live-worker, then detach @old-worker.
+    let (conv_old, att_old) = register_and_join(
+        &broker,
+        op_peer,
+        "claude",
+        "old-sid",
+        5100,
+        "old-worker",
+        "retiring",
+    );
+    store
+        .detach_dead_attachment(
+            &att_old,
+            callyard_protocol::RestartCause::SessionReplaced,
+            "exited",
+            t0,
+        )
+        .expect("detach old");
+
+    let (conv_live, _att_live) = register_and_join(
+        &broker,
+        op_peer,
+        "codex",
+        "live-sid",
+        5200,
+        "live-worker",
+        "active",
+    );
+
+    // 2. Seed all 4 retention data classes at `t0`:
+    //    (a) accepted message body, (b) event_log + registry_events payload,
+    //    (c) finished brb resume_note, (d) old launchd-*.log file.
+    let send_resp = broker.handle_request_on(
+        SocketChannel::Broker,
+        op_peer,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::Send {
+                recipients: vec!["@live-worker".to_string()],
+                msg_type: MessageType::Fyi,
+                body: "SECRET_HISTORY_BODY_30D".to_string(),
+            },
+        ),
+    );
+    let (msg_id, short_id) = match send_resp.ok {
+        Some(RpcResult::MessageSent {
+            msg_id, short_id, ..
+        }) => (msg_id, short_id),
+        other => panic!("send failed: {other:?} / {:?}", send_resp.error),
+    };
+    let dlv_id: String = {
+        let c = rusqlite::Connection::open(&db_path).expect("c");
+        c.query_row(
+            "SELECT delivery_id FROM deliveries WHERE msg_id=?1",
+            [&msg_id],
+            |r| r.get(0),
+        )
+        .expect("dlv")
+    };
+    {
+        let c = rusqlite::Connection::open(&db_path).expect("c");
+        c.execute(
+            "UPDATE deliveries SET status='attempting', attempt_id='att-ok' WHERE delivery_id=?1",
+            [&dlv_id],
+        )
+        .expect("mark attempting");
+    }
+    store
+        .record_attempt_accepted(&dlv_id, "att-ok", Some("corr-1"), t0)
+        .expect("accept");
+
+    // Seed a finished brb_run + brb_response with a resume_note at t0.
+    {
+        let c = rusqlite::Connection::open(&db_path).expect("c");
+        c.execute(
+            "INSERT INTO short_id_registry (short_id, kind, full_id, created_at) VALUES ('b9z', 'brb_run', 'brb-old-1', ?1)",
+            [t0],
+        )
+        .expect("ins short_id");
+        c.execute(
+            "INSERT INTO brb_runs (run_id, short_id, notice_msg_id, reason, status, initiator_kind, initiator_name, wait_timeout_secs, deadline_at, created_boot_id, created_at, updated_at)
+             VALUES ('brb-old-1', 'b9z', ?1, 'old reboot', 'finished', 'operator', 'operator', 60, ?2, 'boot-0', ?2, ?2)",
+            rusqlite::params![&msg_id, t0],
+        )
+        .expect("ins brb run");
+        c.execute(
+            "INSERT INTO brb_responses (run_id, conversation_id, membership_epoch, member_name, decision, resume_note, created_at, updated_at)
+             VALUES ('brb-old-1', ?1, 1, 'live-worker', 'ready', 'OLD_RESUME_NOTE_SECRET', ?2, ?2)",
+            rusqlite::params![&conv_live, t0],
+        )
+        .expect("ins brb resp");
+    }
+
+    // Seed an old log file in state_dir.
+    let old_log = state_dir.join("launchd-dev.callyard.daemon.log");
+    fs::write(&old_log, "old daemon log contents\n").expect("write old log");
+
+    // 3. Advance clock by 31 days: run `sweep_gone_members` + `sweep_retention` + `sweep_old_log_files`!
+    let t_plus_31d = t0 + 31 * 86_400;
+    clock.set(t_plus_31d);
+
+    let gone_count = store.sweep_gone_members(t_plus_31d).expect("sweep gone");
+    assert_eq!(
+        gone_count, 1,
+        "31-day offline member must transition to gone"
+    );
+
+    // Name `old-worker` can now be reassigned to a brand-new session, and returning `old-sid`
+    // MUST NOT displace the reassigned name!
+    register_and_join(
+        &broker,
+        op_peer,
+        "devin",
+        "new-owner-sid",
+        5300,
+        "old-worker",
+        "new owner",
+    );
+    let ret_old = broker.handle_request_on(
+        SocketChannel::Hook,
+        PeerCreds::new(callyard_daemon::current_euid(), 5401),
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::RegisterSession {
+                harness: "claude".to_string(),
+                profile_ns: "default".to_string(),
+                native_session_id: "old-sid".to_string(),
+                root_pid: 5400,
+                harness_version: "2.1.358".to_string(),
+                sandbox_mode: "sandbox-enabled".to_string(),
+                permission_mode: "default".to_string(),
+                cwd: "/tmp/ws".to_string(),
+                git_branch: None,
+                model: None,
+                endpoint_meta: serde_json::json!({}),
+                start_source: Some("resume".to_string()),
+                derived_from_session_id: None,
+                agent_id: None,
+            },
+        ),
+    );
+    match ret_old.ok {
+        Some(RpcResult::RegisteredSession {
+            already_joined_as, ..
+        }) => {
+            assert!(
+                already_joined_as.is_none(),
+                "returning gone member must NOT reclaim or displace reassigned name"
+            );
+        }
+        other => panic!("unexpected returning register: {other:?}"),
+    }
+
+    // Run retention sweep across all 4 data classes!
+    let sweep = store.sweep_retention(t_plus_31d).expect("sweep retention");
+    assert!(sweep.bodies_purged >= 1);
+    assert!(sweep.tombstones_marked >= 1);
+    assert!(sweep.resume_notes_scrubbed >= 1);
+    assert!(sweep.registry_events_scrubbed >= 1);
+    let future_now = callyard_daemon::now_epoch_secs() + 35 * 86_400;
+    let logs_pruned = Store::sweep_old_log_files(&state_dir, 30, future_now);
+    assert_eq!(logs_pruned, 1);
+    assert!(!old_log.exists());
+
+    // Short-ID tombstone MUST be preserved so retired code is never reused!
+    let tomb = store
+        .short_id_registry_status(&short_id)
+        .expect("tomb status");
+    assert!(
+        matches!(tomb, Some(Some(_))),
+        "retired short_id must remain tombstoned in short_id_registry: {tomb:?}"
+    );
+
+    // 4. Verify `Purge` & `SetTelemetryConfig` are STRICTLY operator-only (denied to agents even
+    //    when bounded `yolo` is active!) and work cleanly for the operator!
+    let agent_peer = PeerCreds::new(callyard_daemon::current_euid(), 5201);
+    let agent_purge = broker.handle_request_on(
+        SocketChannel::Hook,
+        agent_peer,
+        &RpcRequest::new(
+            None,
+            CallerClaim {
+                harness: Some("codex".to_string()),
+                native_session_id: Some("live-sid".to_string()),
+                tool_use_id: Some("tu-purge-1".to_string()),
+                ..CallerClaim::default()
+            },
+            RpcMethod::Purge {
+                older_than_days: None,
+                include_gone: true,
+                confirmation_id: None,
+            },
+        ),
+    );
+    assert!(agent_purge.ok.is_none());
+    assert_eq!(
+        agent_purge.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::NotOperatorTerminal)
+    );
+
+    let agent_tel = broker.handle_request_on(
+        SocketChannel::Hook,
+        agent_peer,
+        &RpcRequest::new(
+            None,
+            CallerClaim {
+                harness: Some("codex".to_string()),
+                native_session_id: Some("live-sid".to_string()),
+                tool_use_id: Some("tu-tel-1".to_string()),
+                ..CallerClaim::default()
+            },
+            RpcMethod::SetTelemetryConfig {
+                enabled: true,
+                otlp_endpoint: Some("http://127.0.0.1:4318/v1/traces".to_string()),
+                allow_message_bodies: true,
+                allow_descriptions: false,
+                allow_resume_notes: false,
+                allow_free_text_errors: false,
+                confirmation_id: None,
+            },
+        ),
+    );
+    assert!(agent_tel.ok.is_none());
+    assert_eq!(
+        agent_tel.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::NotOperatorTerminal)
+    );
+
+    // `H5`: Send one fresh undelivered (`stored`) message to `@live-peer` and verify `purge --all`
+    // NEVER destroys its body while it is still undelivered!
+    let undlv_send = broker.handle_request_on(
+        SocketChannel::Broker,
+        op_peer,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::Send {
+                msg_type: MessageType::Fyi,
+                recipients: vec!["@live-worker".to_string()],
+                body: "KEEP_UNDELIVERED_BODY_H5".to_string(),
+            },
+        ),
+    );
+    assert!(
+        undlv_send.ok.is_some(),
+        "send undelivered failed: {undlv_send:?}"
+    );
+
+    // `M12`: Active `launchd-stdout.log` must be truncated in place (inode preserved, len 0), not unlinked!
+    let active_log = tmp.path().join("launchd-stdout.log");
+    std::fs::write(&active_log, "live launchd stdout content\n").expect("write active log");
+
+    // Now open a `standard`-mode broker on the same store to strictly verify OOB confirmation
+    // gating on `Purge` (`L11`), while keeping the earlier `yolo` broker assertions for agent denial!
+    let std_broker = Broker::new(
+        Arc::clone(&store),
+        BrokerConfig {
+            dangerously_skip_guardrails: false,
+            operator_probe: Arc::new(MockProbe { op_pid: 9001 }),
+            clock: Arc::clone(&clock) as Arc<dyn Clock>,
+        },
+    )
+    .expect("standard broker")
+    .with_state_dir(Some(state_dir.clone()));
+
+    let op_purge_1 = std_broker.handle_request_on(
+        SocketChannel::Broker,
+        op_peer,
+        &RpcRequest::new(
+            Some("op-purge-m6-1".to_string()),
+            CallerClaim::default(),
+            RpcMethod::Purge {
+                older_than_days: None,
+                include_gone: true,
+                confirmation_id: None,
+            },
+        ),
+    );
+    assert_eq!(
+        op_purge_1.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::ConfirmationRequired),
+        "purge in standard mode MUST require OOB confirmation (`L11`), got: {op_purge_1:?}"
+    );
+    let cid = op_purge_1
+        .error
+        .as_ref()
+        .and_then(|e| e.confirmation.as_ref())
+        .expect("confirmation prompt")
+        .confirmation_id
+        .clone();
+    let conf = std_broker.handle_request_on(
+        SocketChannel::Broker,
+        op_peer,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::Confirm {
+                confirmation_id: cid.clone(),
+            },
+        ),
+    );
+    assert!(conf.ok.is_some(), "confirm purge failed: {conf:?}");
+    let purge_res = std_broker.handle_request_on(
+        SocketChannel::Broker,
+        op_peer,
+        &RpcRequest::new(
+            Some("op-purge-m6-2".to_string()),
+            CallerClaim::default(),
+            RpcMethod::Purge {
+                older_than_days: None,
+                include_gone: true,
+                confirmation_id: Some(cid),
+            },
+        ),
+    );
+    assert!(
+        purge_res.ok.is_some(),
+        "operator purge must succeed: {purge_res:?}"
+    );
+    match purge_res.ok {
+        Some(RpcResult::Purged(summary)) => {
+            assert!(summary.tombstones_preserved >= 1);
+            assert_eq!(summary.gone_memberships_deleted, 1);
+        }
+        other => panic!("unexpected purge result: {other:?}"),
+    }
+
+    // `H5`: Verify undelivered `stored` message body is STILL intact!
+    let raw = rusqlite::Connection::open(&db_path).expect("raw inspect");
+    let preserved_body: String = raw
+        .query_row(
+            "SELECT body FROM messages WHERE body = 'KEEP_UNDELIVERED_BODY_H5'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("undelivered stored message body must survive purge (`H5`)");
+    assert_eq!(preserved_body, "KEEP_UNDELIVERED_BODY_H5");
+
+    // `L8`: Rejoining the purged `gone` conversation must advance to epoch 2 (never reset to 1)!
+    let rejoin = broker.handle_request_on(
+        SocketChannel::Broker,
+        op_peer,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::JoinAs {
+                name: Some("rejoined-after-purge".to_string()),
+                target_session: Some(conv_old.clone()),
+                reclaim: false,
+                description: "returned after purge".to_string(),
+                confirmation_id: None,
+            },
+        ),
+    );
+    match rejoin.ok {
+        Some(RpcResult::Joined {
+            membership_epoch, ..
+        }) => assert!(
+            membership_epoch >= 2,
+            "rejoining purged conversation must keep monotonic epoch >= 2 (`L8`), got {membership_epoch}"
+        ),
+        other => panic!("expected Joined after purge, got {other:?}"),
+    }
+
+    // `M12`: Verify `sweep_old_log_files` truncates `launchd-stdout.log` in place without unlinking!
+    let pruned_active = Store::sweep_old_log_files(tmp.path(), 0, clock.now_secs() + 1);
+    assert!(pruned_active >= 1);
+    assert!(
+        active_log.is_file(),
+        "live launchd-stdout.log must remain on disk (truncated in place, never unlinked, `M12`)"
+    );
+    assert_eq!(std::fs::metadata(&active_log).expect("meta").len(), 0);
+
+    // Verify default telemetry is OFF (`enabled == false`, zero listening sockets)
+    let tel_get = broker.handle_request_on(
+        SocketChannel::Broker,
+        op_peer,
+        &RpcRequest::new(None, CallerClaim::default(), RpcMethod::GetTelemetryConfig),
+    );
+    assert!(tel_get.ok.is_some());
+    match tel_get.ok {
+        Some(RpcResult::TelemetryConfig(v)) => {
+            assert!(!v.enabled);
+            assert!(!v.allow_message_bodies);
+            assert!(
+                v.transport_notice
+                    .contains("zero listening network sockets")
+            );
+        }
+        other => panic!("unexpected telemetry view: {other:?}"),
+    }
+
+    assert_eq!(
+        store.persisted_guardrails_mode().expect("gm"),
+        GuardrailMode::Standard
+    );
+}

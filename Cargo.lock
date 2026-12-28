@@ -179,6 +179,7 @@ dependencies = [
  "callyard-notify",
  "callyard-protocol",
  "callyard-store",
+ "callyard-telemetry",
  "callyard-watch",
  "clap",
  "crossterm",
@@ -199,7 +200,9 @@ dependencies = [
  "callyard-notify",
  "callyard-protocol",
  "callyard-store",
+ "callyard-telemetry",
  "libc",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha1",
@@ -274,6 +277,11 @@ dependencies = [
 [[package]]
 name = "callyard-telemetry"
 version = "0.1.0-dev"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "callyard-watch"

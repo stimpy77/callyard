@@ -79,6 +79,7 @@ pub fn configure_pragmas(
          PRAGMA busy_timeout = {busy};
          PRAGMA synchronous = FULL;
          PRAGMA fullfsync = {fullfsync_val};
+         PRAGMA secure_delete = ON;
          PRAGMA temp_store = MEMORY;"
     ))?;
 

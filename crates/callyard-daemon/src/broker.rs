@@ -550,6 +550,9 @@ pub struct Broker {
     host_runner: Arc<dyn CommandRunner>,
     focus_bin: Option<PathBuf>,
     runtime_dir: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    /// Optional outbound-only `OTel` exporter (`M6-04`: strictly off by default, operator-gated).
+    telemetry: std::sync::RwLock<callyard_telemetry::TelemetryExporter>,
     inflight_notifiers: Arc<AtomicUsize>,
     /// Tracks confirmation IDs with an actively waiting, approve-capable OS notification banner
     /// so same-surface terminal approval is refused while the banner is live, yet automatically
@@ -586,6 +589,15 @@ impl Broker {
         )?;
         let event_hub = Arc::new(EventStreamHub::default());
         event_hub.seed_from_store(&store);
+        let initial_telemetry_policy: callyard_telemetry::TelemetryPolicy = store
+            .get_meta_value("telemetry_policy_json")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let telemetry_exporter =
+            callyard_telemetry::TelemetryExporter::from_policy(initial_telemetry_policy)
+                .unwrap_or_else(|_| callyard_telemetry::TelemetryExporter::disabled());
         Ok(Self {
             store,
             barrier: Arc::new(DispatchBarrier::new()),
@@ -600,6 +612,8 @@ impl Broker {
             host_runner: Arc::new(OsCommandRunner),
             focus_bin: None,
             runtime_dir: None,
+            state_dir: None,
+            telemetry: std::sync::RwLock::new(telemetry_exporter),
             inflight_notifiers: Arc::new(AtomicUsize::new(0)),
             active_notifier_banners: Arc::new(Mutex::new(std::collections::HashSet::new())),
             alert_pool: AlertDispatchPool::new(),
@@ -693,6 +707,19 @@ impl Broker {
         self.focus_bin = focus_bin;
         self.runtime_dir = runtime_dir;
         self
+    }
+
+    #[must_use]
+    pub fn with_state_dir(mut self, state_dir: Option<PathBuf>) -> Self {
+        self.state_dir = state_dir;
+        self
+    }
+
+    /// Emits an optional allowlisted telemetry span (zero-cost no-op when disabled, `M6-04`).
+    pub fn emit_telemetry(&self, event: &callyard_telemetry::TelemetryEvent) {
+        if let Ok(guard) = self.telemetry.read() {
+            guard.record(event);
+        }
     }
 
     pub fn notifier(&self) -> &Arc<dyn NotifierBackend> {
@@ -998,7 +1025,116 @@ impl Broker {
         let _ = self
             .restart_engine
             .on_session_reconnected(self, &reg.conversation_id);
+        self.spawn_async_version_and_selfcheck(
+            &normalized.harness,
+            Some(&reg.attachment_id),
+            normalized.root_pid,
+            &normalized.harness_version,
+            normalized.now,
+        );
         Ok(reg)
+    }
+
+    /// `M6-02` / `H7` / `L9`: Resolves unknown harness versions off the 150 ms hook path (cached
+    /// by executable path + mtime), updates `attachments.harness_version`, and triggers the
+    /// non-disruptive local self-check asynchronously on first session start after restart or on
+    /// harness version change (raising an operator alert only if broken).
+    fn spawn_async_version_and_selfcheck(
+        &self,
+        harness: &str,
+        attachment_id: Option<&str>,
+        root_pid: u32,
+        reported_version: &str,
+        now: i64,
+    ) {
+        let store = Arc::clone(&self.store);
+        let daemon_gen = self.daemon_gen;
+        let rt = self
+            .runtime_dir
+            .clone()
+            .unwrap_or_else(crate::sys::default_runtime_dir);
+        let st = self
+            .state_dir
+            .clone()
+            .unwrap_or_else(crate::sys::default_state_dir);
+        let telemetry_enabled = self.telemetry.read().is_ok_and(|g| g.policy().enabled);
+        let eff_mode = self
+            .guardrails
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .effective_mode();
+        self.alert_pool.ensure_started(self.alert_dispatcher_ctx());
+        let alert_state = Arc::clone(&self.alert_pool.state);
+        let harness_owned = harness.to_string();
+        let att_id_owned = attachment_id.map(ToString::to_string);
+        let version_owned = reported_version.to_string();
+
+        let _ = std::thread::Builder::new()
+            .name("callyard-selfcheck".to_string())
+            .spawn(move || {
+                let effective_ver = if version_owned.trim().is_empty()
+                    || version_owned.eq_ignore_ascii_case("unknown")
+                {
+                    if let Some(resolved) =
+                        crate::selfcheck::resolve_harness_version_cached(&harness_owned, root_pid)
+                    {
+                        if let Some(ref aid) = att_id_owned {
+                            let _ = store.update_attachment_harness_version(aid, &resolved, now);
+                        }
+                        resolved
+                    } else {
+                        version_owned
+                    }
+                } else {
+                    version_owned
+                };
+
+                if let Some(trigger) = crate::selfcheck::should_auto_trigger_self_check(
+                    &store,
+                    daemon_gen,
+                    &harness_owned,
+                    &effective_ver,
+                ) {
+                    let paths = crate::selfcheck::SelfCheckPaths::from_env(rt, st);
+                    let report = crate::selfcheck::run_non_disruptive_self_check(
+                        &store,
+                        &paths,
+                        eff_mode,
+                        telemetry_enabled,
+                        &trigger,
+                        now,
+                    );
+                    if report.overall_status == "broken" {
+                        let summary = sanitize_single_line_bounded(
+                            &format!(
+                                "Callyard self-check ({trigger}) detected broken setup: {}",
+                                report.broken_reasons.join("; ")
+                            ),
+                            400,
+                        );
+                        let plan = callyard_store::PlanAlertParams {
+                            sender_conv_id: None,
+                            sender_epoch: None,
+                            sender_name: "callyard".to_string(),
+                            is_operator: true,
+                            urgent: false,
+                            message: summary,
+                            quiet_hours_active: false,
+                            now,
+                        };
+                        if let Ok(out) = store.plan_and_record_alert(&plan)
+                            && out.should_deliver
+                        {
+                            let (lock, cv) = &*alert_state;
+                            let mut st = lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            st.pending_signal = true;
+                            cv.notify_all();
+                        }
+                    }
+                }
+            });
     }
 
     /// Authenticates a plugin/extension/sidecar HTTP-over-UDS caller strictly against
@@ -1202,6 +1338,14 @@ impl Broker {
             });
             map.insert(bridge_id.clone(), auth);
         }
+        // `H7`: Trigger automatic self-check for `agy` bridge registration with its known version.
+        self.spawn_async_version_and_selfcheck(
+            "agy",
+            None,
+            root_pid,
+            harness_version,
+            self.now_secs(),
+        );
         Ok((bridge_id, token))
     }
 
@@ -1750,9 +1894,127 @@ impl Broker {
             };
         }
 
-        match self.dispatch_method(channel, peer, req) {
+        let started = std::time::Instant::now();
+        let res = self.dispatch_method(channel, peer, req);
+        self.record_rpc_telemetry(&req.method, &res, started.elapsed());
+        match res {
             Ok(result) => (RpcResponse::success(op_id, result), None),
             Err(err) => (RpcResponse::failure(op_id, err), None),
+        }
+    }
+
+    /// Emits opt-in outbound `OTel` spans for real broker activity (deliveries/sends, replies,
+    /// registrations, descriptions, purges, and RPC errors) through the strict field allowlist &
+    /// redactor (`M6-04`, `H8`). Zero-cost no-op whenever telemetry is disabled (the default).
+    #[allow(clippy::too_many_lines)]
+    fn record_rpc_telemetry(
+        &self,
+        method: &RpcMethod,
+        res: &Result<RpcResult, RpcError>,
+        elapsed: std::time::Duration,
+    ) {
+        let enabled = self.telemetry.read().is_ok_and(|g| g.policy().enabled);
+        if !enabled {
+            return;
+        }
+        let latency_ms = i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
+        let eff_mode = self
+            .guardrails
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .effective_mode();
+
+        let mut ev = callyard_telemetry::TelemetryEvent::default();
+        ev.structural.insert(
+            "callyard.guardrail_mode".to_string(),
+            callyard_telemetry::TelemetryAttrValue::String(eff_mode.as_str().to_string()),
+        );
+        ev.structural.insert(
+            "callyard.latency_ms".to_string(),
+            callyard_telemetry::TelemetryAttrValue::Int(latency_ms),
+        );
+
+        if let Err(err) = res {
+            ev.span_name = "callyard.rpc.error".to_string();
+            ev.structural.insert(
+                "callyard.event_kind".to_string(),
+                callyard_telemetry::TelemetryAttrValue::String("rpc_error".to_string()),
+            );
+            ev.structural.insert(
+                "callyard.error_code".to_string(),
+                callyard_telemetry::TelemetryAttrValue::String(format!("{:?}", err.code)),
+            );
+            ev.free_text_error = Some(err.message.clone());
+            self.emit_telemetry(&ev);
+        } else {
+            match method {
+                RpcMethod::Send { msg_type, body, .. }
+                | RpcMethod::SendValidated { msg_type, body, .. } => {
+                    ev.span_name = "callyard.message.send".to_string();
+                    ev.structural.insert(
+                        "callyard.event_kind".to_string(),
+                        callyard_telemetry::TelemetryAttrValue::String("message_sent".to_string()),
+                    );
+                    ev.structural.insert(
+                        "callyard.msg_type".to_string(),
+                        callyard_telemetry::TelemetryAttrValue::Int(i64::from(msg_type.as_u8())),
+                    );
+                    ev.message_body = Some(body.clone());
+                }
+                RpcMethod::Reply { body, note, .. } => {
+                    ev.span_name = "callyard.message.reply".to_string();
+                    ev.structural.insert(
+                        "callyard.event_kind".to_string(),
+                        callyard_telemetry::TelemetryAttrValue::String(
+                            "message_replied".to_string(),
+                        ),
+                    );
+                    ev.message_body = Some(body.clone());
+                    ev.resume_note.clone_from(note);
+                }
+                RpcMethod::Describe { description, .. } => {
+                    ev.span_name = "callyard.member.describe".to_string();
+                    ev.structural.insert(
+                        "callyard.event_kind".to_string(),
+                        callyard_telemetry::TelemetryAttrValue::String(
+                            "member_described".to_string(),
+                        ),
+                    );
+                    ev.member_description = Some(description.clone());
+                }
+                RpcMethod::JoinAs { description, .. } => {
+                    ev.span_name = "callyard.member.join".to_string();
+                    ev.structural.insert(
+                        "callyard.event_kind".to_string(),
+                        callyard_telemetry::TelemetryAttrValue::String("member_joined".to_string()),
+                    );
+                    ev.member_description = Some(description.clone());
+                }
+                RpcMethod::RegisterSession { harness, .. } => {
+                    ev.span_name = "callyard.session.register".to_string();
+                    ev.structural.insert(
+                        "callyard.event_kind".to_string(),
+                        callyard_telemetry::TelemetryAttrValue::String(
+                            "session_registered".to_string(),
+                        ),
+                    );
+                    ev.structural.insert(
+                        "callyard.harness".to_string(),
+                        callyard_telemetry::TelemetryAttrValue::String(harness.clone()),
+                    );
+                }
+                RpcMethod::Purge { .. } => {
+                    ev.span_name = "callyard.history.purge".to_string();
+                    ev.structural.insert(
+                        "callyard.event_kind".to_string(),
+                        callyard_telemetry::TelemetryAttrValue::String(
+                            "history_purged".to_string(),
+                        ),
+                    );
+                }
+                _ => return,
+            }
+            self.emit_telemetry(&ev);
         }
     }
 
@@ -1992,6 +2254,13 @@ impl Broker {
                 let _ = self
                     .restart_engine
                     .on_session_reconnected(self, &reg.conversation_id);
+                self.spawn_async_version_and_selfcheck(
+                    harness,
+                    Some(&reg.attachment_id),
+                    *root_pid,
+                    harness_version,
+                    now,
+                );
                 Ok(RpcResult::RegisteredSession {
                     conversation_id: reg.conversation_id,
                     attachment_id: reg.attachment_id,
@@ -2748,7 +3017,11 @@ impl Broker {
                         "manual retention sweep requires a verified outside operator terminal",
                     ));
                 }
-                let summary = self.store.sweep_retention(now).map_err(store_to_rpc_err)?;
+                let mut summary = self.store.sweep_retention(now).map_err(store_to_rpc_err)?;
+                if let Some(ref st_dir) = self.state_dir {
+                    summary.log_files_pruned =
+                        Store::sweep_old_log_files(st_dir, summary.retention_days, now);
+                }
                 Ok(RpcResult::RetentionSweep(summary))
             }
             RpcMethod::BrbStart {
@@ -3382,7 +3655,364 @@ impl Broker {
                     status,
                 })
             }
+            RpcMethod::Purge {
+                older_than_days,
+                include_gone,
+                confirmation_id,
+            } => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_purge(
+                    &principal,
+                    req.op_id.as_deref(),
+                    &req.method,
+                    *older_than_days,
+                    *include_gone,
+                    confirmation_id.as_deref(),
+                    now,
+                )
+            }
+            RpcMethod::GetTelemetryConfig => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_get_telemetry_config(&principal)
+            }
+            RpcMethod::SetTelemetryConfig {
+                enabled,
+                otlp_endpoint,
+                allow_message_bodies,
+                allow_descriptions,
+                allow_resume_notes,
+                allow_free_text_errors,
+                confirmation_id,
+            } => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_set_telemetry_config(
+                    &principal,
+                    req.op_id.as_deref(),
+                    &req.method,
+                    callyard_telemetry::TelemetryPolicy {
+                        enabled: *enabled,
+                        otlp_endpoint: otlp_endpoint.clone(),
+                        allow_message_bodies: *allow_message_bodies,
+                        allow_descriptions: *allow_descriptions,
+                        allow_resume_notes: *allow_resume_notes,
+                        allow_free_text_errors: *allow_free_text_errors,
+                        ..callyard_telemetry::TelemetryPolicy::default()
+                    },
+                    confirmation_id.as_deref(),
+                    now,
+                )
+            }
+            RpcMethod::SelfCheckStatus => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                if !principal.is_operator() {
+                    return Err(RpcError::new(
+                        ErrorCode::NotOperatorTerminal,
+                        "`SelfCheckStatus` requires a verified operator",
+                    ));
+                }
+                Ok(RpcResult::SelfCheck(
+                    self.run_local_self_check("manual_doctor_check", now),
+                ))
+            }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_purge(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        older_than_days: Option<u32>,
+        include_gone: bool,
+        confirmation_id: Option<&str>,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        if let Some(oid) = op_id
+            && let Some((stored_digest, cached)) = self
+                .store
+                .lookup_idempotency_op::<RpcResult>(&principal.idempotency_key(), oid, now)
+                .map_err(store_to_rpc_err)?
+        {
+            if stored_digest != digest {
+                return Err(RpcError::new(
+                    ErrorCode::IdempotencyConflict,
+                    format!("idempotency conflict for op_id `{oid}`"),
+                ));
+            }
+            return Ok(cached);
+        }
+
+        let (executed, result) = {
+            let g = self
+                .guardrails
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let summary_desc = format!(
+                "purge history (older_than_days={older_than_days:?}, include_gone={include_gone}; undelivered mail & short_id tombstones preserved)"
+            );
+            let pending = self.prepare_control_with_confirmation_locked(
+                &g,
+                principal,
+                ActionClass::HighImpactHostControl,
+                "purge",
+                &serde_json::json!({
+                    "older_than_days": older_than_days,
+                    "include_gone": include_gone,
+                }),
+                &summary_desc,
+                confirmation_id,
+                now,
+            )?;
+            let state_dir = self.state_dir.clone();
+            let outcome = self
+                .store
+                .execute_idempotent(
+                    &principal.idempotency_key(),
+                    op_id,
+                    &digest,
+                    now,
+                    DEFAULT_IDEMPOTENCY_TTL_SECS,
+                    |tx| {
+                        if let Some((ref cid, ref act_kind, ref binding)) = pending {
+                            Store::consume_confirmation_tx(tx, cid, act_kind, binding, now)?;
+                        }
+                        let mut summary =
+                            Store::purge_history_tx(tx, older_than_days, include_gone, now)?;
+                        if let Some(ref st_dir) = state_dir {
+                            summary.log_files_pruned = Store::sweep_old_log_files(
+                                st_dir,
+                                older_than_days.unwrap_or(0),
+                                now,
+                            );
+                        }
+                        let _ = Store::append_event_log_tx(
+                            tx,
+                            "history_purged",
+                            &serde_json::json!({
+                                "older_than_days": older_than_days,
+                                "include_gone": include_gone,
+                                "bodies_purged": summary.bodies_purged,
+                                "tombstones_preserved": summary.tombstones_preserved,
+                                "log_files_pruned": summary.log_files_pruned,
+                            }),
+                            now,
+                        )?;
+                        Ok(RpcResult::Purged(summary))
+                    },
+                )
+                .map_err(store_to_rpc_err)?;
+            (outcome.is_executed(), outcome.into_inner())
+        };
+        if executed {
+            self.store.checkpoint_truncate();
+            self.drain_committed_events();
+        }
+        Ok(result)
+    }
+
+    fn handle_get_telemetry_config(&self, principal: &Principal) -> Result<RpcResult, RpcError> {
+        if !principal.is_operator() {
+            return Err(RpcError::new(
+                ErrorCode::NotOperatorTerminal,
+                "telemetry inspection requires a verified operator",
+            ));
+        }
+        let pol = self
+            .telemetry
+            .read()
+            .map(|g| g.policy().clone())
+            .unwrap_or_default();
+        Ok(RpcResult::TelemetryConfig(
+            callyard_protocol::TelemetryConfigView {
+                enabled: pol.enabled,
+                otlp_endpoint: pol.otlp_endpoint,
+                allow_message_bodies: pol.allow_message_bodies,
+                allow_descriptions: pol.allow_descriptions,
+                allow_resume_notes: pol.allow_resume_notes,
+                allow_free_text_errors: pol.allow_free_text_errors,
+                transport_notice: callyard_telemetry::TELEMETRY_TRANSPORT_NOTICE.to_string(),
+            },
+        ))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::needless_pass_by_value
+    )]
+    fn handle_set_telemetry_config(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        policy: callyard_telemetry::TelemetryPolicy,
+        confirmation_id: Option<&str>,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        policy
+            .validate()
+            .map_err(|e| RpcError::new(ErrorCode::BadRequest, e.to_string()))?;
+
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        if let Some(oid) = op_id
+            && let Some((stored_digest, cached)) = self
+                .store
+                .lookup_idempotency_op::<RpcResult>(&principal.idempotency_key(), oid, now)
+                .map_err(store_to_rpc_err)?
+        {
+            if stored_digest != digest {
+                return Err(RpcError::new(
+                    ErrorCode::IdempotencyConflict,
+                    format!("idempotency conflict for op_id `{oid}`"),
+                ));
+            }
+            return Ok(cached);
+        }
+
+        // `M5`: Explicitly disclose ALL FOUR content opt-in settings in the confirmation summary
+        // and force review-only confirmation (`telemetry_config_content`) whenever any is enabled.
+        let any_content_opt_in = policy.allow_message_bodies
+            || policy.allow_descriptions
+            || policy.allow_resume_notes
+            || policy.allow_free_text_errors;
+        let action_kind = if any_content_opt_in {
+            "telemetry_config_content"
+        } else {
+            "telemetry_config"
+        };
+        let summary_desc = format!(
+            "set telemetry enabled={} endpoint={:?} allow_bodies={} allow_descriptions={} allow_resume_notes={} allow_errors={}",
+            policy.enabled,
+            policy.otlp_endpoint,
+            policy.allow_message_bodies,
+            policy.allow_descriptions,
+            policy.allow_resume_notes,
+            policy.allow_free_text_errors,
+        );
+
+        let serialized = serde_json::to_string(&policy)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+
+        let (executed, result, eff_mode) = {
+            let g = self
+                .guardrails
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pending = self.prepare_control_with_confirmation_locked(
+                &g,
+                principal,
+                ActionClass::HighImpactHostControl,
+                action_kind,
+                &serde_json::json!({
+                    "enabled": policy.enabled,
+                    "otlp_endpoint": policy.otlp_endpoint,
+                    "allow_message_bodies": policy.allow_message_bodies,
+                    "allow_descriptions": policy.allow_descriptions,
+                    "allow_resume_notes": policy.allow_resume_notes,
+                    "allow_free_text_errors": policy.allow_free_text_errors,
+                }),
+                &summary_desc,
+                confirmation_id,
+                now,
+            )?;
+            let eff = g.effective_mode();
+            let view = callyard_protocol::TelemetryConfigView {
+                enabled: policy.enabled,
+                otlp_endpoint: policy.otlp_endpoint.clone(),
+                allow_message_bodies: policy.allow_message_bodies,
+                allow_descriptions: policy.allow_descriptions,
+                allow_resume_notes: policy.allow_resume_notes,
+                allow_free_text_errors: policy.allow_free_text_errors,
+                transport_notice: callyard_telemetry::TELEMETRY_TRANSPORT_NOTICE.to_string(),
+            };
+            let outcome = self
+                .store
+                .execute_idempotent(
+                    &principal.idempotency_key(),
+                    op_id,
+                    &digest,
+                    now,
+                    DEFAULT_IDEMPOTENCY_TTL_SECS,
+                    |tx| {
+                        if let Some((ref cid, ref act_kind, ref binding)) = pending {
+                            Store::consume_confirmation_tx(tx, cid, act_kind, binding, now)?;
+                        }
+                        Store::set_meta_value_tx(tx, "telemetry_policy_json", &serialized)?;
+                        let _ = Store::append_event_log_tx(
+                            tx,
+                            "telemetry_config_changed",
+                            &serde_json::json!({
+                                "enabled": policy.enabled,
+                                "allow_message_bodies": policy.allow_message_bodies,
+                                "allow_descriptions": policy.allow_descriptions,
+                                "allow_resume_notes": policy.allow_resume_notes,
+                                "allow_free_text_errors": policy.allow_free_text_errors,
+                            }),
+                            now,
+                        )?;
+                        Ok(RpcResult::TelemetryConfig(view.clone()))
+                    },
+                )
+                .map_err(store_to_rpc_err)?;
+            (outcome.is_executed(), outcome.into_inner(), eff)
+        };
+
+        if executed {
+            let new_exporter = callyard_telemetry::TelemetryExporter::from_policy(policy.clone())
+                .map_err(|e| RpcError::new(ErrorCode::BadRequest, e.to_string()))?;
+            if let Ok(mut guard) = self.telemetry.write() {
+                // `L3`: Immediately stop the prior exporter so queued spans are discarded when disabled.
+                guard.stop();
+                *guard = new_exporter;
+            }
+            self.drain_committed_events();
+            if policy.enabled {
+                let mut ev = callyard_telemetry::TelemetryEvent {
+                    span_name: "callyard.telemetry.configured".to_string(),
+                    ..callyard_telemetry::TelemetryEvent::default()
+                };
+                ev.structural.insert(
+                    "callyard.event_kind".to_string(),
+                    callyard_telemetry::TelemetryAttrValue::String("telemetry_enabled".to_string()),
+                );
+                ev.structural.insert(
+                    "callyard.guardrail_mode".to_string(),
+                    callyard_telemetry::TelemetryAttrValue::String(eff_mode.as_str().to_string()),
+                );
+                self.emit_telemetry(&ev);
+            }
+        }
+        Ok(result)
+    }
+
+    fn run_local_self_check(&self, trigger: &str, now: i64) -> callyard_protocol::SelfCheckReport {
+        let rt = self
+            .runtime_dir
+            .clone()
+            .unwrap_or_else(crate::sys::default_runtime_dir);
+        let st = self
+            .state_dir
+            .clone()
+            .unwrap_or_else(crate::sys::default_state_dir);
+        let paths = crate::selfcheck::SelfCheckPaths::from_env(rt, st);
+        let telemetry_enabled = self.telemetry.read().is_ok_and(|g| g.policy().enabled);
+        let eff_mode = self
+            .guardrails
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .effective_mode();
+        crate::selfcheck::run_non_disruptive_self_check(
+            &self.store,
+            &paths,
+            eff_mode,
+            telemetry_enabled,
+            trigger,
+            now,
+        )
     }
 
     fn require_ready_caller(
@@ -8327,7 +8957,10 @@ impl Broker {
             .map_or(true, |(t, _)| t.is_some());
         let review_only = companion_enrolled
             || banner_truncated
-            || matches!(prompt.action_kind.as_str(), "brb_then" | "event_cmd_add");
+            || matches!(
+                prompt.action_kind.as_str(),
+                "brb_then" | "event_cmd_add" | "telemetry_config_content"
+            );
         let notice = ConfirmationNotice {
             confirmation_id: prompt.confirmation_id.clone(),
             action_kind: prompt.action_kind.clone(),

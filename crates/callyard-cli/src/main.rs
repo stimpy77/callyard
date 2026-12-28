@@ -1,6 +1,8 @@
 //! Single binary entrypoint for Callyard (`callyard`, symlinked as `cyrd` on install).
 
 mod client;
+mod doctor;
+mod full_install;
 mod hook;
 mod install;
 
@@ -18,7 +20,7 @@ use callyard_daemon::{
     BROKER_SOCK_NAME, DB_FILE_NAME, DEFAULT_LAUNCHD_LABEL, DaemonServer, LaunchAgentConfig,
     OperatorProbe, OsOperatorProbe, ServerConfig, default_runtime_dir, default_state_dir,
     extract_plist_env_var, install_launch_agent, launch_agent_status, now_epoch_secs,
-    plist_path_for, served_protocol_version, uninstall_launch_agent, validate_launchd_label,
+    plist_path_for, uninstall_launch_agent, validate_launchd_label,
 };
 use callyard_notify::parse_human_duration_secs;
 use callyard_protocol::{
@@ -32,6 +34,8 @@ use clap::{Parser, Subcommand};
 use uuid::Uuid;
 
 use crate::client::{BrokerClient, ClientError};
+use crate::doctor::run_doctor;
+use crate::full_install::{FullInstallOptions, run_full_install, run_full_uninstall};
 use crate::hook::{run_hook, split_send_recipients_and_body};
 use crate::install::{InstallPaths, run_dev_install, run_dev_uninstall};
 
@@ -136,6 +140,7 @@ fn parse_brb_status_selector(raw: &str) -> Result<String, String> {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Command {
     /// Run the per-user background broker daemon (Milestone M2a).
     Daemon {
@@ -516,14 +521,173 @@ mutually exclusive with `callyard brb --cancel`."
         #[command(subcommand)]
         action: GroupAction,
     },
-    /// Install binary, `cyrd` symlink, `launchd` service, and harness hooks (Milestone M6).
-    Install,
-    /// Cleanly uninstall Callyard, `cyrd` symlink, service, and hooks (Milestone M6).
-    Uninstall,
-    /// Run full live diagnostic checks using disposable sessions (Milestone M6).
-    Doctor,
-    /// Purge old history or departed records (Milestone M6).
-    Purge,
+    /// Install binary, `cyrd` symlink, `launchd` service, and content-hashed harness hooks (Milestone M6).
+    Install {
+        /// Specific harnesses to install (`claude`, `codex`, `devin`); auto-detects installed harnesses when omitted.
+        harnesses: Vec<String>,
+        /// Target bin directory for `callyard` and `cyrd` symlink (default: `~/.local/bin`).
+        #[arg(long = "bin-dir")]
+        bin_dir: Option<PathBuf>,
+        /// Override runtime directory embedded in `launchd` plist.
+        #[arg(long = "runtime-dir")]
+        runtime_dir: Option<PathBuf>,
+        /// Override state directory holding `callyard.db` and `install-manifest.json`.
+        #[arg(long = "state-dir")]
+        state_dir: Option<PathBuf>,
+        /// Override `~/Library/LaunchAgents` target directory.
+        #[arg(long = "launch-agents-dir")]
+        launch_agents_dir: Option<PathBuf>,
+        /// `LaunchAgent` label (default: `dev.callyard.daemon`).
+        #[arg(long = "launchd-label")]
+        launchd_label: Option<String>,
+        /// Write `launchd` plist without calling `launchctl bootstrap`.
+        #[arg(long = "no-bootstrap")]
+        no_bootstrap: bool,
+        /// Skip writing or bootstrapping the `launchd` `LaunchAgent`.
+        #[arg(long = "skip-launchd")]
+        skip_launchd: bool,
+        /// Optional path to a built `CallyardNotifier.app` bundle to install.
+        #[arg(long = "notifier-app")]
+        notifier_app: Option<PathBuf>,
+        /// Skip installing `CallyardNotifier.app`.
+        #[arg(long = "skip-notifier")]
+        skip_notifier: bool,
+        #[arg(long = "claude-dir")]
+        claude_dir: Option<PathBuf>,
+        #[arg(long = "codex-home")]
+        codex_home: Option<PathBuf>,
+        #[arg(long = "devin-config-dir")]
+        devin_config_dir: Option<PathBuf>,
+        #[arg(long = "devin-data-dir")]
+        devin_data_dir: Option<PathBuf>,
+        #[arg(long = "agy-dir")]
+        agy_dir: Option<PathBuf>,
+        #[arg(long = "pi-dir")]
+        pi_dir: Option<PathBuf>,
+        #[arg(long = "omp-dir")]
+        omp_dir: Option<PathBuf>,
+        #[arg(long = "opencode-dir")]
+        opencode_dir: Option<PathBuf>,
+        #[arg(long = "workspace")]
+        workspace: Option<PathBuf>,
+        /// Overwrite user-edited files without aborting (off by default).
+        #[arg(long)]
+        force: bool,
+        /// Confirmed out-of-band confirmation ID when required.
+        #[arg(long = "confirmation-id")]
+        confirmation_id: Option<String>,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cleanly uninstall Callyard, `cyrd` symlink, service, and unmodified hooks (Milestone M6).
+    Uninstall {
+        /// Override bin directory containing `callyard` and `cyrd`.
+        #[arg(long = "bin-dir")]
+        bin_dir: Option<PathBuf>,
+        /// Override runtime directory containing `broker.sock`.
+        #[arg(long = "runtime-dir")]
+        runtime_dir: Option<PathBuf>,
+        /// Override state directory holding `install-manifest.json`.
+        #[arg(long = "state-dir")]
+        state_dir: Option<PathBuf>,
+        /// Override `~/Library/LaunchAgents` target directory.
+        #[arg(long = "launch-agents-dir")]
+        launch_agents_dir: Option<PathBuf>,
+        /// Remove `launchd` plist without calling `launchctl bootout`.
+        #[arg(long = "no-bootout")]
+        no_bootout: bool,
+        /// Force removal of user-edited hook files (default: preserve user-edited files).
+        #[arg(long)]
+        force: bool,
+        /// Confirmed out-of-band confirmation ID when required.
+        #[arg(long = "confirmation-id")]
+        confirmation_id: Option<String>,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run non-disruptive local diagnostics and optional disposable smoke checks (Milestone M6).
+    Doctor {
+        /// Also run an isolated in-memory SQLite durability smoke check (never touches real sessions).
+        #[arg(long)]
+        live: bool,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Purge stored message bodies, events, resume notes, and old logs while preserving short-ID tombstones (Milestone M6).
+    Purge {
+        /// Purge completed history strictly older than N days (`1..=3650`).
+        #[arg(
+            long = "older-than-days",
+            value_parser = clap::value_parser!(u32).range(1..=3650),
+            required_unless_present = "all",
+            conflicts_with = "all"
+        )]
+        older_than_days: Option<u32>,
+        /// Explicitly purge all completed history (undelivered mail, open requests, active brb notes, and short-ID tombstones are still preserved).
+        #[arg(
+            long,
+            required_unless_present = "older_than_days",
+            conflicts_with = "older_than_days"
+        )]
+        all: bool,
+        /// Also purge gone-member metadata rows (short-ID tombstones are still preserved).
+        #[arg(long = "include-gone")]
+        include_gone: bool,
+        /// Confirmed out-of-band confirmation ID (required in `standard` mode).
+        #[arg(long = "confirmation-id")]
+        confirmation_id: Option<String>,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or configure strictly opt-in outbound-only OTLP/HTTP telemetry (Milestone M6).
+    Telemetry {
+        #[command(subcommand)]
+        action: TelemetryAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum TelemetryAction {
+    /// Show current telemetry posture (off by default; zero listening sockets in v1).
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Opt in to outbound-only OTLP/HTTP telemetry export (operator-only; OOB-confirmed in `standard` mode).
+    Enable {
+        /// Outbound OTLP/HTTP endpoint URL (`http://...` or `https://...`).
+        #[arg(long)]
+        endpoint: String,
+        /// Explicitly opt in to exporting sanitized message bodies (default: false).
+        #[arg(long = "allow-bodies")]
+        allow_bodies: bool,
+        /// Explicitly opt in to exporting sanitized member descriptions (default: false).
+        #[arg(long = "allow-descriptions")]
+        allow_descriptions: bool,
+        /// Explicitly opt in to exporting sanitized resume notes (default: false).
+        #[arg(long = "allow-resume-notes")]
+        allow_resume_notes: bool,
+        /// Explicitly opt in to exporting redacted free-text errors (default: false).
+        #[arg(long = "allow-errors")]
+        allow_errors: bool,
+        /// Confirmed out-of-band confirmation ID (required in `standard` mode).
+        #[arg(long = "confirmation-id")]
+        confirmation_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable outbound OTLP telemetry export (operator-only; OOB-confirmed in `standard` mode).
+    Disable {
+        /// Confirmed out-of-band confirmation ID (required in `standard` mode).
+        #[arg(long = "confirmation-id")]
+        confirmation_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -723,13 +887,6 @@ pub(crate) enum LaunchdAction {
         #[arg(long)]
         json: bool,
     },
-}
-
-fn deferred_milestone_for(cmd: &Command) -> Option<&'static str> {
-    match cmd {
-        Command::Install | Command::Uninstall | Command::Doctor | Command::Purge => Some("M6"),
-        _ => None,
-    }
 }
 
 fn write_doc_to(writer: &mut impl Write, body: &str) -> ExitCode {
@@ -1142,9 +1299,58 @@ pub(crate) fn format_rpc_result(res: &RpcResult) -> String {
             summary,
         } => format!("confirmed {confirmation_id} ({action_kind}): {summary}"),
         RpcResult::RetentionSweep(s) => format!(
-            "retention sweep ({}d): bodies_purged={} tombstones_marked={} ops_deleted={}",
-            s.retention_days, s.bodies_purged, s.tombstones_marked, s.idempotency_ops_deleted
+            "retention sweep ({}d): bodies_purged={} events_scrubbed={} resume_notes_scrubbed={} logs_pruned={} tombstones_marked={} ops_deleted={}",
+            s.retention_days,
+            s.bodies_purged,
+            s.registry_events_scrubbed,
+            s.resume_notes_scrubbed,
+            s.log_files_pruned,
+            s.tombstones_marked,
+            s.idempotency_ops_deleted
         ),
+        RpcResult::Purged(p) => format!(
+            "purged history (older_than_days={:?}): bodies_purged={} events_scrubbed={} resume_notes_scrubbed={} logs_pruned={} gone_memberships_deleted={} tombstones_preserved={}",
+            p.older_than_days,
+            p.bodies_purged,
+            p.registry_events_scrubbed,
+            p.resume_notes_scrubbed,
+            p.log_files_pruned,
+            p.gone_memberships_deleted,
+            p.tombstones_preserved
+        ),
+        RpcResult::TelemetryConfig(t) => format!(
+            "telemetry: enabled={} endpoint={} allow_bodies={} allow_descriptions={} allow_resume_notes={} allow_errors={}\n  {}",
+            t.enabled,
+            t.otlp_endpoint.as_deref().unwrap_or("(none)"),
+            t.allow_message_bodies,
+            t.allow_descriptions,
+            t.allow_resume_notes,
+            t.allow_free_text_errors,
+            t.transport_notice
+        ),
+        RpcResult::SelfCheck(r) => {
+            let mut out = format!(
+                "self-check ({}, trigger={}): guardrails={} telemetry={} socket_dir_ok={} sqlite_ok={}",
+                r.overall_status,
+                r.trigger,
+                r.guardrails_mode.as_str(),
+                if r.telemetry_enabled { "on" } else { "off" },
+                r.socket_dir_ok,
+                r.sqlite_ok
+            );
+            for h in &r.harnesses {
+                let _ = write!(
+                    out,
+                    "\n  - {} [{}] (version={}): {} — {}",
+                    h.harness,
+                    h.status,
+                    h.version.as_deref().unwrap_or("unseen"),
+                    h.isolation_label,
+                    h.detail
+                );
+            }
+            out
+        }
         RpcResult::BrbRun(view) => format_brb_view(view),
         RpcResult::BrbCancelled {
             short_id, notified, ..
@@ -1469,15 +1675,6 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
     let Some(cmd) = &cli.command else {
         return ExitCode::SUCCESS;
     };
-
-    if let Some(milestone) = deferred_milestone_for(cmd) {
-        let _ = writeln!(
-            io::stderr(),
-            "callyard: command not yet implemented (scheduled for Milestone {milestone}; protocol v{}).",
-            served_protocol_version()
-        );
-        return ExitCode::from(2);
-    }
 
     match cmd {
         Command::Daemon {
@@ -2157,7 +2354,169 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
             }
         },
         Command::Group { action } => run_group_cmd(action, stdout),
-        _ => ExitCode::from(2),
+        Command::Install {
+            harnesses,
+            bin_dir,
+            runtime_dir,
+            state_dir,
+            launch_agents_dir,
+            launchd_label,
+            no_bootstrap,
+            skip_launchd,
+            notifier_app,
+            skip_notifier,
+            claude_dir,
+            codex_home,
+            devin_config_dir,
+            devin_data_dir,
+            agy_dir,
+            pi_dir,
+            omp_dir,
+            opencode_dir,
+            workspace,
+            force,
+            confirmation_id,
+            json,
+        } => {
+            let mut opts = FullInstallOptions::from_env();
+            if let Some(p) = bin_dir {
+                opts.bin_dir.clone_from(p);
+            }
+            if let Some(p) = runtime_dir {
+                opts.runtime_dir.clone_from(p);
+            }
+            if let Some(p) = state_dir {
+                opts.state_dir.clone_from(p);
+            }
+            if let Some(p) = launch_agents_dir {
+                opts.launch_agents_dir.clone_from(p);
+            }
+            if let Some(l) = launchd_label {
+                opts.launchd_label.clone_from(l);
+            }
+            opts.bootstrap_launchd = !*no_bootstrap;
+            opts.skip_launchd = *skip_launchd;
+            opts.notifier_app_src.clone_from(notifier_app);
+            opts.skip_notifier = *skip_notifier;
+            if let Some(p) = claude_dir {
+                opts.claude_dir.clone_from(p);
+            }
+            if let Some(p) = codex_home {
+                opts.codex_home.clone_from(p);
+            }
+            if let Some(p) = devin_config_dir {
+                opts.devin_config_dir.clone_from(p);
+            }
+            if let Some(p) = devin_data_dir {
+                opts.devin_data_dir.clone_from(p);
+            }
+            if let Some(p) = agy_dir {
+                opts.agy_dir.clone_from(p);
+            }
+            if let Some(p) = pi_dir {
+                opts.pi_dir.clone_from(p);
+            }
+            if let Some(p) = omp_dir {
+                opts.omp_dir.clone_from(p);
+            }
+            if let Some(p) = opencode_dir {
+                opts.opencode_dir.clone_from(p);
+            }
+            opts.workspace_dir.clone_from(workspace);
+            opts.harnesses.clone_from(harnesses);
+            opts.force = *force;
+            opts.json = *json;
+            run_full_install(&opts, confirmation_id.as_deref(), false, stdout)
+        }
+        Command::Uninstall {
+            bin_dir,
+            runtime_dir,
+            state_dir,
+            launch_agents_dir,
+            no_bootout,
+            force,
+            confirmation_id,
+            json,
+        } => {
+            let mut opts = FullInstallOptions::from_env();
+            if let Some(p) = bin_dir {
+                opts.bin_dir.clone_from(p);
+            }
+            if let Some(p) = runtime_dir {
+                opts.runtime_dir.clone_from(p);
+            }
+            if let Some(p) = state_dir {
+                opts.state_dir.clone_from(p);
+            }
+            if let Some(p) = launch_agents_dir {
+                opts.launch_agents_dir.clone_from(p);
+            }
+            opts.bootstrap_launchd = !*no_bootout;
+            opts.force = *force;
+            opts.json = *json;
+            run_full_uninstall(&opts, confirmation_id.as_deref(), false, stdout)
+        }
+        Command::Doctor { live, json } => run_doctor(*live, *json, stdout),
+        Command::Purge {
+            older_than_days,
+            all,
+            include_gone,
+            confirmation_id,
+            json,
+        } => execute_rpc_jsonable(
+            true,
+            RpcMethod::Purge {
+                older_than_days: if *all { None } else { *older_than_days },
+                include_gone: *include_gone,
+                confirmation_id: confirmation_id.clone(),
+            },
+            *json,
+            stdout,
+        ),
+        Command::Telemetry { action } => match action {
+            TelemetryAction::Status { json } => {
+                execute_rpc_jsonable(false, RpcMethod::GetTelemetryConfig, *json, stdout)
+            }
+            TelemetryAction::Enable {
+                endpoint,
+                allow_bodies,
+                allow_descriptions,
+                allow_resume_notes,
+                allow_errors,
+                confirmation_id,
+                json,
+            } => execute_rpc_jsonable(
+                true,
+                RpcMethod::SetTelemetryConfig {
+                    enabled: true,
+                    otlp_endpoint: Some(endpoint.clone()),
+                    allow_message_bodies: *allow_bodies,
+                    allow_descriptions: *allow_descriptions,
+                    allow_resume_notes: *allow_resume_notes,
+                    allow_free_text_errors: *allow_errors,
+                    confirmation_id: confirmation_id.clone(),
+                },
+                *json,
+                stdout,
+            ),
+            TelemetryAction::Disable {
+                confirmation_id,
+                json,
+            } => execute_rpc_jsonable(
+                true,
+                RpcMethod::SetTelemetryConfig {
+                    enabled: false,
+                    otlp_endpoint: None,
+                    allow_message_bodies: false,
+                    allow_descriptions: false,
+                    allow_resume_notes: false,
+                    allow_free_text_errors: false,
+                    confirmation_id: confirmation_id.clone(),
+                },
+                *json,
+                stdout,
+            ),
+        },
     }
 }
 
@@ -4387,10 +4746,50 @@ mod tests {
             &["callyard", "dnd", "30m"],
             &["callyard", "owed"],
             &["callyard", "alert", "--urgent", "migration needs decision"],
+            &[
+                "callyard",
+                "install",
+                "--no-bootstrap",
+                "--skip-notifier",
+                "--json",
+            ],
+            &["callyard", "uninstall", "--no-bootout", "--json"],
+            &["callyard", "doctor", "--live", "--json"],
+            &[
+                "callyard",
+                "purge",
+                "--older-than-days",
+                "7",
+                "--include-gone",
+                "--json",
+            ],
+            &["callyard", "telemetry", "status", "--json"],
+            &[
+                "callyard",
+                "telemetry",
+                "enable",
+                "--endpoint",
+                "http://127.0.0.1:4318/v1/traces",
+            ],
+            &["callyard", "telemetry", "disable"],
         ];
 
         for args in cases {
             parse_cli(*args).unwrap_or_else(|e| panic!("failed to parse {args:?}: {e}"));
+        }
+
+        // Agent hook relay must strictly reject operator-only M6 commands.
+        for forbidden in [
+            vec!["install".to_string()],
+            vec!["uninstall".to_string()],
+            vec!["purge".to_string()],
+            vec!["telemetry".to_string(), "status".to_string()],
+            vec!["doctor".to_string()],
+        ] {
+            assert!(
+                parse_agent_cli_to_rpc(&forbidden).is_err(),
+                "agent hook relay must reject {forbidden:?}"
+            );
         }
     }
 

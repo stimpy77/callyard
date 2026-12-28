@@ -382,6 +382,18 @@ where
     }
 }
 
+/// Unloads (`launchctl bootout`) a `LaunchAgent` without removing its plist file — used when
+/// `callyard uninstall` preserves a user-edited plist (`M8`).
+pub fn bootout_launch_agent_only(label: &str) -> io::Result<()> {
+    let valid = validate_launchd_label(label)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let target = format!("gui/{}/{valid}", current_euid());
+    let _ = Command::new("/bin/launchctl")
+        .args(["bootout", &target])
+        .output()?;
+    Ok(())
+}
+
 /// Unloads (`launchctl bootout`), verifies unload, and removes the `LaunchAgent` plist cleanly
 /// (reversible teardown, fail-closed intent tracking, `M13`).
 pub fn uninstall_launch_agent(
@@ -423,6 +435,9 @@ pub fn uninstall_launch_agent(
             Err(err) if err.kind() == io::ErrorKind::NotFound => false,
             Err(err) => return Err(err),
         };
+        // `L10`: Also remove any Callyard-created `.plist.bak` sidecar left by reinstalls.
+        let bak_path = plist_path.with_extension("plist.bak");
+        let _ = fs::remove_file(&bak_path);
 
         let status = if bootout {
             // Verify unload via `launchctl print` instead of blindly assuming `loaded: false` (`M13`)!

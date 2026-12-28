@@ -1,0 +1,58 @@
+[
+  {
+    "case_id": "m6-live-install-doctor-selfcheck-uninstall",
+    "version": "callyard 0.1.0-dev",
+    "run_id": "m6-1798456543-7577",
+    "started_utc": "2026-12-28T11:15:43Z",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M6/live-m6-lifecycle.md",
+    "provenance": {
+      "callyard_bin_sha256": "3bee7ff4565b6f0625938fc2c2b3e55a5c2ed35fbf5af85f744f1ccac20acde4",
+      "full_install_rs_sha256": "f0fc020755a6d99a5f569e8074b5982bda1579afdd4c45ce08af2ffce6f9e427",
+      "doctor_rs_sha256": "c970b1b7cf751343d98c98d6265e43216ceb3e78f2beebcc4451010afa61d727",
+      "selfcheck_rs_sha256": "a4f3200821e51c49e317bb029e31e12af9effb86c92a051e7f47acf747ecb0c1",
+      "telemetry_rs_sha256": "6e4717038c3c1ff53f373b0fa14b526d09822359163d10c0bb7a8d830fd1b3d7",
+      "probe_script_sha256": "a1fe6688416d6c3fc885d9895bd315a7b205455ca87b298c18cbb18eecffcb2c"
+    },
+    "observations": {
+      "install_succeeded": true,
+      "install_manifest_created": true,
+      "launchd_plist_created": true,
+      "cyrd_symlink_works_offline": true,
+      "doctor_live_ok": true,
+      "doctor_isolation_labels_present": true,
+      "auto_self_check_detects_broken_and_alerts": true,
+      "uninstall_oob_confirmed_in_standard": true,
+      "uninstall_succeeded": true,
+      "user_edited_hook_preserved": true,
+      "user_db_preserved_on_uninstall": true,
+      "zero_stray_callyard_artifacts": true,
+      "operator_configs_unchanged": true
+    }
+  },
+  {
+    "case_id": "m6-live-upgrades-n-minus-1-retention-purge-otel",
+    "version": "callyard 0.1.0-dev",
+    "run_id": "m6-1798456543-7577",
+    "started_utc": "2026-12-28T11:15:43Z",
+    "status": "pass",
+    "evidence_file": "docs/evidence/M6/live-m6-lifecycle.md",
+    "provenance": {
+      "callyard_bin_sha256": "3bee7ff4565b6f0625938fc2c2b3e55a5c2ed35fbf5af85f744f1ccac20acde4",
+      "full_install_rs_sha256": "f0fc020755a6d99a5f569e8074b5982bda1579afdd4c45ce08af2ffce6f9e427",
+      "doctor_rs_sha256": "c970b1b7cf751343d98c98d6265e43216ceb3e78f2beebcc4451010afa61d727",
+      "selfcheck_rs_sha256": "a4f3200821e51c49e317bb029e31e12af9effb86c92a051e7f47acf747ecb0c1",
+      "telemetry_rs_sha256": "6e4717038c3c1ff53f373b0fa14b526d09822359163d10c0bb7a8d830fd1b3d7",
+      "probe_script_sha256": "a1fe6688416d6c3fc885d9895bd315a7b205455ca87b298c18cbb18eecffcb2c"
+    },
+    "observations": {
+      "interrupted_migration_zero_loss": true,
+      "n_minus_1_binary_compat_verified": true,
+      "otel_default_off_and_oob_gated": true,
+      "otel_synthetic_secrets_stripped": true,
+      "daemon_zero_tcp_listening_ports": true,
+      "retention_and_purge_preserve_tombstones": true,
+      "operator_configs_unchanged": true
+    }
+  }
+]

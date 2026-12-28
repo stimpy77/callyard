@@ -1195,7 +1195,11 @@ fn resolve_write_target(target: &Path) -> Result<PathBuf, String> {
 
 /// Atomically writes `content` to `target` via a sibling temp file + `sync_all` + `rename`
 /// (`Medium 11`), resolving symlinks and preserving existing file permission bits (e.g. `0600`).
-fn atomic_write_string(target: &Path, content: &str, mode: Option<u32>) -> Result<(), String> {
+pub(crate) fn atomic_write_string(
+    target: &Path,
+    content: &str,
+    mode: Option<u32>,
+) -> Result<(), String> {
     let resolved = resolve_write_target(target)?;
     let existing_mode = fs::metadata(&resolved)
         .ok()

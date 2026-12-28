@@ -132,7 +132,8 @@ impl DaemonServer {
             .map_err(|e| io::Error::other(format!("broker init failed: {e}")))?
             .with_event_hub(event_hub)
             .with_event_runner(Arc::clone(&event_runner))
-            .with_focus_context(env::current_exe().ok(), Some(cfg.runtime_dir.clone()));
+            .with_focus_context(env::current_exe().ok(), Some(cfg.runtime_dir.clone()))
+            .with_state_dir(Some(cfg.state_dir.clone()));
 
         if let Some(notifier) = cfg.notifier {
             broker_raw = broker_raw.with_notifier(notifier);
@@ -340,6 +341,7 @@ impl DaemonServer {
             let shut = Arc::clone(&shutdown);
             let poll = cfg.worker_poll_interval;
             let sweep_every = cfg.retention_sweep_interval;
+            let sweep_state_dir = cfg.state_dir.clone();
             threads.push(thread::spawn(move || {
                 let mut last_sweep = Instant::now();
                 while !shut.load(Ordering::SeqCst) {
@@ -352,7 +354,13 @@ impl DaemonServer {
                         && broker_c.ensure_sleep_reconciled().is_ok()
                     {
                         let sweep_now = broker_c.now_secs();
-                        let _ = broker_c.store().sweep_retention(sweep_now);
+                        if let Ok(summary) = broker_c.store().sweep_retention(sweep_now) {
+                            let _ = Store::sweep_old_log_files(
+                                &sweep_state_dir,
+                                summary.retention_days,
+                                sweep_now,
+                            );
+                        }
                         let _ = broker_c.store().sweep_gone_members(sweep_now);
                         last_sweep = Instant::now();
                     }
@@ -376,12 +384,19 @@ impl DaemonServer {
             let broker_c = Arc::clone(&broker);
             let shut = Arc::clone(&shutdown);
             let poll = cfg.restart_poll_interval.max(Duration::from_millis(50));
+            let startup_state_dir = cfg.state_dir.clone();
             threads.push(thread::spawn(move || {
                 if !shut.load(Ordering::SeqCst) {
                     let _ = broker_c.restart_engine().probe_now(&broker_c);
                 }
                 let startup_now = broker_c.now_secs();
-                let _ = broker_c.store().sweep_retention(startup_now);
+                if let Ok(summary) = broker_c.store().sweep_retention(startup_now) {
+                    let _ = Store::sweep_old_log_files(
+                        &startup_state_dir,
+                        summary.retention_days,
+                        startup_now,
+                    );
+                }
                 let _ = broker_c.store().sweep_gone_members(startup_now);
                 let mut last_tick = Instant::now();
                 let mut last_event_drain = Instant::now();

@@ -402,6 +402,49 @@ impl Store {
         })
     }
 
+    /// Opens an existing SQLite database strictly **read-only** (no file creation, no migrations,
+    /// no writes) for offline `callyard doctor` inspection (`M1`).
+    pub fn open_readonly(path: &Path) -> Result<Self, StoreError> {
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        let _ = conn.execute_batch(
+            "PRAGMA busy_timeout = 2000; PRAGMA query_only = ON; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;",
+        );
+        let journal_mode: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap_or_default();
+        let synchronous: i64 = conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap_or(0);
+        let fk: i64 = conn
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap_or(0);
+        let fullfsync: i64 = conn
+            .pragma_query_value(None, "fullfsync", |r| r.get(0))
+            .unwrap_or(0);
+        let schema_version: i64 = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        Ok(Self {
+            conn: Mutex::new(conn),
+            durability: DurabilityReport {
+                journal_mode,
+                synchronous,
+                foreign_keys: fk == 1,
+                fullfsync: fullfsync == 1,
+                schema_version,
+            },
+            fail_next_attempting_commit: AtomicBool::new(false),
+        })
+    }
+
     /// Opens an in-memory SQLite store for fast unit tests.
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let mut conn = Connection::open_in_memory()?;
@@ -2071,6 +2114,7 @@ impl Store {
                        AND d.recipient_epoch = ?2
                        AND d.status IN ('stored', 'failed_retryable')
                        AND d.inbox_fetched_at IS NULL
+                       AND m.body IS NOT NULL
                        AND (d.lane = 'operator_priority' OR (?4 = 0 AND d.held_paused = 0))
                        AND d.held_dnd = 0
                        AND d.attempt_count >= 1
@@ -5403,11 +5447,13 @@ impl Store {
                 "SELECT d.delivery_id, d.recipient_conv_id, d.recipient_epoch, d.lane,
                         d.recipient_seq, a.attachment_gen, a.attachment_id, a.root_pid, d.attempt_count
                  FROM deliveries d
+                 JOIN messages msg ON msg.msg_id = d.msg_id
                  JOIN memberships m
                    ON m.conversation_id = d.recipient_conv_id AND m.epoch = d.recipient_epoch
                  JOIN attachments a
                    ON a.conversation_id = d.recipient_conv_id AND a.active = 1
                  WHERE m.status = 'active'
+                   AND msg.body IS NOT NULL
                    AND d.held_paused = 0
                    AND d.held_dnd = 0
                    AND d.inbox_fetched_at IS NULL
@@ -7170,13 +7216,13 @@ impl Store {
         let event_log_deleted =
             tx.execute("DELETE FROM event_log WHERE created_at < ?1", [cutoff])?;
         // Purge old `registry_events.payload_json` and old `brb_responses.resume_note` under the
-        // 30-day retention window while preserving immutable ID/tombstone metadata (`ADR-0004`, `M12`).
-        let _ = tx.execute(
+        // 30-day retention window while preserving immutable ID/tombstone metadata (`ADR-0004`, `M12`, `M6-03`).
+        let registry_events_scrubbed = tx.execute(
             "UPDATE registry_events SET payload_json = '{}'
              WHERE created_at < ?1 AND payload_json != '{}'",
             [cutoff],
         )?;
-        let _ = tx.execute(
+        let resume_notes_scrubbed = tx.execute(
             "UPDATE brb_responses SET resume_note = NULL, wait_reason = NULL
              WHERE updated_at < ?1
                AND (resume_note IS NOT NULL OR wait_reason IS NOT NULL)
@@ -7185,6 +7231,13 @@ impl Store {
                    WHERE r.run_id = brb_responses.run_id
                      AND r.status IN ('cancelled', 'finished', 'completed', 'then_launched', 'then_uncertain', 'awaiting_operator')
                )",
+            [cutoff],
+        )?;
+        let _ = tx.execute(
+            "UPDATE brb_runs SET reason = ''
+             WHERE updated_at < ?1
+               AND reason != ''
+               AND status IN ('cancelled', 'finished', 'completed')",
             [cutoff],
         )?;
 
@@ -7200,7 +7253,366 @@ impl Store {
             confirmations_deleted,
             passes_deleted,
             event_log_deleted,
+            registry_events_scrubbed,
+            resume_notes_scrubbed,
+            log_files_pruned: 0,
         })
+    }
+
+    /// Prunes or truncates Callyard-owned log files (`launchd-*.log`, `daemon-*.log`,
+    /// `callyard-*.log`) inside `state_dir` (`M6-03`, `M12`).
+    ///
+    /// - Active `launchd-stdout.log` / `launchd-stderr.log` files are **truncated in place**
+    ///   (never unlinked) when `retention_days == 0` or older than `cutoff` or larger than
+    ///   10 MiB, so a live `launchd`-managed daemon's open stdout/stderr fd never loses output!
+    /// - Rotated/historical `daemon-*.log` and `callyard-*.log` files strictly older than cutoff
+    ///   (or all when `retention_days == 0`) are unlinked cleanly.
+    /// - Never touches `callyard.db`, WAL/SHM files, manifests, or backups.
+    pub fn sweep_old_log_files(
+        state_dir: &std::path::Path,
+        retention_days: u32,
+        now_epoch_secs: i64,
+    ) -> usize {
+        const ACTIVE_LOG_TRUNCATE_BYTES: u64 = 10 * 1024 * 1024;
+        let cutoff = if retention_days == 0 {
+            now_epoch_secs.saturating_add(1)
+        } else {
+            now_epoch_secs.saturating_sub(i64::from(retention_days).saturating_mul(86_400))
+        };
+        let Ok(entries) = std::fs::read_dir(state_dir) else {
+            return 0;
+        };
+        let mut pruned = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let is_callyard_log = std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("log"))
+                && (name.starts_with("launchd-")
+                    || name.starts_with("daemon-")
+                    || name.starts_with("callyard-"));
+            if !is_callyard_log {
+                continue;
+            }
+            let mtime_secs = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_secs()).ok())
+                .unwrap_or(now_epoch_secs);
+            let is_live_launchd_log = name == "launchd-stdout.log" || name == "launchd-stderr.log";
+            if is_live_launchd_log {
+                let needs_trunc = meta.len() > 0
+                    && (retention_days == 0
+                        || mtime_secs < cutoff
+                        || meta.len() >= ACTIVE_LOG_TRUNCATE_BYTES);
+                if needs_trunc
+                    && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path)
+                    && f.set_len(0).is_ok()
+                {
+                    pruned += 1;
+                }
+            } else if mtime_secs < cutoff && std::fs::remove_file(&path).is_ok() {
+                pruned += 1;
+            }
+        }
+        pruned
+    }
+
+    /// Explicitly purges plaintext message bodies, event payloads, resume notes, alerts, and
+    /// optionally departed/`gone` memberships (`callyard purge`, `M6-03`, `H5`, `M13`, `L8`),
+    /// while ALWAYS preserving:
+    /// - Undelivered/in-flight mail (`stored`, `claimed`, `attempting`, `failed_retryable`) and
+    ///   open `request_obligations` so agents are NEVER delivered blank messages (`H5`),
+    /// - Active/in-progress `brb_runs` resume notes & reasons (`H5`),
+    /// - `short_id_registry` tombstones so retired short IDs can never be silently reused, and
+    /// - Persistent per-conversation `max_membership_epoch` watermarks so purged members never
+    ///   reset to epoch 1 (`L8`).
+    ///
+    /// Executes `PRAGMA wal_checkpoint(TRUNCATE)` after commit so purged text does not linger in
+    /// the SQLite WAL file (`M13`).
+    pub fn purge_history(
+        &self,
+        older_than_days: Option<u32>,
+        include_gone: bool,
+        now_epoch_secs: i64,
+    ) -> Result<callyard_protocol::PurgeSummary, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let summary = Self::purge_history_tx(&tx, older_than_days, include_gone, now_epoch_secs)?;
+        tx.commit()?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(summary)
+    }
+
+    /// Transactional body of [`Self::purge_history`] so `Broker` can atomically combine
+    /// `consume_confirmation_tx` + `purge_history_tx` + audit event inside `execute_idempotent` (`M4`).
+    #[allow(clippy::too_many_lines)]
+    pub fn purge_history_tx(
+        tx: &rusqlite::Transaction<'_>,
+        older_than_days: Option<u32>,
+        include_gone: bool,
+        now_epoch_secs: i64,
+    ) -> Result<callyard_protocol::PurgeSummary, StoreError> {
+        let cutoff = match older_than_days {
+            Some(0) | None => now_epoch_secs.saturating_add(1),
+            Some(days) => now_epoch_secs.saturating_sub(i64::from(days).saturating_mul(86_400)),
+        };
+
+        // `H5`: Reuse `sweep_retention` safety exclusions — NEVER null out `messages.body` while
+        // any undelivered/in-flight delivery (`stored`, `claimed`, `attempting`, `failed_retryable`)
+        // or open Type-2 request obligation still depends on it!
+        let mut stmt = tx.prepare(
+            "SELECT m.msg_id, m.short_id
+             FROM messages m
+             WHERE m.body IS NOT NULL
+               AND m.created_at < ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM deliveries d
+                   WHERE d.msg_id = m.msg_id
+                     AND d.status IN ('stored', 'claimed', 'attempting', 'failed_retryable')
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM request_obligations o
+                   WHERE o.msg_id = m.msg_id
+                     AND o.state = 'open'
+               )",
+        )?;
+        let to_purge: Vec<(String, String)> = stmt
+            .query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut bodies_purged = 0usize;
+        for (msg_id, short_id) in &to_purge {
+            bodies_purged += tx.execute(
+                "UPDATE messages SET body = NULL, body_purged_at = ?1 WHERE msg_id = ?2",
+                params![now_epoch_secs, msg_id],
+            )?;
+            tx.execute(
+                "UPDATE short_id_registry
+                 SET tombstoned_at = COALESCE(tombstoned_at, ?1)
+                 WHERE short_id = ?2",
+                params![now_epoch_secs, short_id],
+            )?;
+        }
+
+        let event_log_deleted =
+            tx.execute("DELETE FROM event_log WHERE created_at < ?1", [cutoff])?;
+        let registry_events_scrubbed = tx.execute(
+            "UPDATE registry_events SET payload_json = '{}'
+             WHERE created_at < ?1 AND payload_json != '{}'",
+            [cutoff],
+        )?;
+        // `H5`: Never scrub resume notes or reasons for active/in-progress `brb` runs.
+        let resume_notes_scrubbed = tx.execute(
+            "UPDATE brb_responses SET resume_note = NULL, wait_reason = NULL
+             WHERE updated_at < ?1
+               AND (resume_note IS NOT NULL OR wait_reason IS NOT NULL)
+               AND EXISTS (
+                   SELECT 1 FROM brb_runs r
+                   WHERE r.run_id = brb_responses.run_id
+                     AND r.status IN ('cancelled', 'finished', 'completed')
+               )",
+            [cutoff],
+        )?;
+        // `M13`: Scrub historical `brb_runs.reason` for completed/cancelled/finished runs too.
+        let _ = tx.execute(
+            "UPDATE brb_runs SET reason = ''
+             WHERE updated_at < ?1
+               AND reason != ''
+               AND status IN ('cancelled', 'finished', 'completed')",
+            [cutoff],
+        )?;
+        let alerts_deleted = tx.execute("DELETE FROM alerts WHERE created_at < ?1", [cutoff])?;
+        let _ = tx.execute(
+            "DELETE FROM operator_mailbox WHERE received_at < ?1",
+            [cutoff],
+        )?;
+
+        let mut gone_memberships_deleted = 0usize;
+        if include_gone {
+            let mut g_stmt = tx.prepare(
+                "SELECT conversation_id, epoch FROM memberships
+                 WHERE status IN ('gone', 'left')
+                   AND COALESCE(left_at, joined_at) < ?1",
+            )?;
+            let gone_rows: Vec<(String, i64)> = g_stmt
+                .query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(g_stmt);
+
+            for (cid, epoch) in &gone_rows {
+                tx.execute(
+                    "DELETE FROM subscriptions WHERE conversation_id = ?1 AND membership_epoch = ?2",
+                    params![cid, epoch],
+                )?;
+                tx.execute(
+                    "DELETE FROM group_members WHERE conversation_id = ?1 AND membership_epoch = ?2",
+                    params![cid, epoch],
+                )?;
+                tx.execute(
+                    "DELETE FROM request_obligations WHERE recipient_conv_id = ?1 AND recipient_epoch = ?2 AND state != 'open'",
+                    params![cid, epoch],
+                )?;
+                let has_refs: bool = tx.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM deliveries WHERE recipient_conv_id = ?1 AND recipient_epoch = ?2
+                         UNION ALL
+                         SELECT 1 FROM request_obligations WHERE recipient_conv_id = ?1 AND recipient_epoch = ?2
+                         UNION ALL
+                         SELECT 1 FROM brb_responses WHERE conversation_id = ?1 AND membership_epoch = ?2
+                     )",
+                    params![cid, epoch],
+                    |r| r.get(0),
+                )?;
+                if !has_refs {
+                    // `L8`: Persist monotonic high-water epoch before deleting the departed row
+                    // so future joins on the same `conversation_id` never reset to epoch 1!
+                    let watermark_key = format!("max_epoch:{cid}");
+                    let prev_max: i64 = tx
+                        .query_row(
+                            "SELECT value FROM meta WHERE key = ?1",
+                            [&watermark_key],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    let new_max = prev_max.max(*epoch);
+                    tx.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                        params![watermark_key, new_max.to_string()],
+                    )?;
+                    gone_memberships_deleted += tx.execute(
+                        "DELETE FROM memberships WHERE conversation_id = ?1 AND epoch = ?2",
+                        params![cid, epoch],
+                    )?;
+                }
+            }
+        }
+
+        let tombstones_preserved: usize = usize::try_from(
+            tx.query_row(
+                "SELECT COUNT(*) FROM short_id_registry WHERE tombstoned_at IS NOT NULL",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?
+            .max(0),
+        )
+        .unwrap_or(0);
+
+        Ok(callyard_protocol::PurgeSummary {
+            older_than_days,
+            include_gone,
+            bodies_purged,
+            tombstones_preserved,
+            event_log_deleted,
+            registry_events_scrubbed,
+            resume_notes_scrubbed,
+            alerts_deleted,
+            gone_memberships_deleted,
+            log_files_pruned: 0,
+        })
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` on the database so purged text does not remain in
+    /// the WAL file (`M13`).
+    pub fn checkpoint_truncate(&self) {
+        if let Ok(conn) = self.lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+    }
+
+    /// Performs a live SQLite health check (`PRAGMA quick_check` + live durability pragmas) for
+    /// `selfcheck` / `doctor` rather than returning cached open-time settings (`M3`).
+    pub fn check_live_sqlite_health(&self) -> bool {
+        let Ok(conn) = self.lock() else {
+            return false;
+        };
+        let fk: i64 = conn
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap_or(0);
+        let sync: i64 = conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap_or(0);
+        let qc: String = conn
+            .pragma_query_value(None, "quick_check", |r| r.get(0))
+            .unwrap_or_default();
+        fk == 1 && sync >= 2 && qc.eq_ignore_ascii_case("ok")
+    }
+
+    /// Lists `(harness, sandbox_mode, permission_mode)` for every currently active attachment
+    /// so `selfcheck` / `doctor` can report the **actual** (weakest active) isolation boundary
+    /// instead of hardcoded best-case modes (`H9`).
+    pub fn list_active_attachment_modes(
+        &self,
+    ) -> Result<Vec<(String, String, String)>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT harness, sandbox_mode, permission_mode
+             FROM attachments
+             WHERE active = 1",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Updates `attachments.harness_version` after background version resolution (`H7`).
+    pub fn update_attachment_harness_version(
+        &self,
+        attachment_id: &str,
+        version: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE attachments SET harness_version = ?1, updated_at = ?2 WHERE attachment_id = ?3",
+            params![version, now, attachment_id],
+        )?;
+        Ok(())
+    }
+
+    /// Writes a `meta` key inside an existing transaction (`M4`).
+    pub fn set_meta_value_tx(
+        tx: &rusqlite::Transaction<'_>,
+        key: &str,
+        value: &str,
+    ) -> Result<(), StoreError> {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Reads an optional string key from the `meta` table (`M6`).
+    pub fn get_meta_value(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.lock()?;
+        conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Writes a string key into the `meta` table (`M6`).
+    pub fn set_meta_value(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
     }
 
     /// Checks whether a short ID exists in `short_id_registry` and whether it is tombstoned.
@@ -7464,11 +7876,24 @@ fn join_conversation_with_events_tx(
         });
     }
 
-    let next_epoch: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(epoch), 0) + 1 FROM memberships WHERE conversation_id = ?1",
+    let table_max_epoch: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(epoch), 0) FROM memberships WHERE conversation_id = ?1",
         [conversation_id],
         |r| r.get(0),
     )?;
+    // `L8`: Respect persistent monotonic high-water epoch watermark so purging departed rows
+    // never resets epoch back to 1.
+    let watermark_key = format!("max_epoch:{conversation_id}");
+    let meta_max_epoch: i64 = tx
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            [&watermark_key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let next_epoch = table_max_epoch.max(meta_max_epoch) + 1;
 
     let has_active_att: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM attachments WHERE conversation_id = ?1 AND active = 1)",

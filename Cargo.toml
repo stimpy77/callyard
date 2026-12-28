@@ -26,6 +26,7 @@ callyard-harnesses = { path = "crates/callyard-harnesses" }
 callyard-hosts = { path = "crates/callyard-hosts" }
 callyard-notify = { path = "crates/callyard-notify" }
 callyard-watch = { path = "crates/callyard-watch" }
+callyard-telemetry = { path = "crates/callyard-telemetry" }
 callyard-daemon = { path = "crates/callyard-daemon" }
 
 base64 = "0.22"

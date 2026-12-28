@@ -4802,15 +4802,185 @@ check_m55() {
   check_evidence_redacted
 }
 
+validate_m6_live_results_json() {
+  local json_path="$1"
+  local ev_dir="$2"
+  local enforce_bin_sha="${3:-0}"
+  local target_ms="${4:-m6}"
+  validate_live_results_json "$json_path" "$ev_dir" 2
+  python3 - "$json_path" "$ev_dir" "$enforce_bin_sha" "$target_ms" <<'PY' || fail "M6 live lifecycle verdict check failed for $json_path"
+import hashlib, json, os, re, sys
+from pathlib import Path
+
+json_path, ev_dir, enforce_bin_sha, target_ms = sys.argv[1:5]
+
+def die(msg: str) -> None:
+    print(f"FAIL: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+for forbidden_env in (
+    "CALLYARD_SKIP_BIN_SHA_MATCH",
+    "CALLYARD_SKIP_M6_PROVENANCE",
+    "CALLYARD_ALLOW_UNVERIFIED_M6",
+):
+    if os.environ.get(forbidden_env):
+        die(f"bypass env var '{forbidden_env}' is forbidden in M6 verification")
+
+ev_real = os.path.realpath(ev_dir)
+with open(json_path, "r", encoding="utf-8") as fh:
+    cases = json.load(fh)
+
+if not isinstance(cases, list) or len(cases) < 2:
+    die(f"M6 {json_path} must be a JSON list with >= 2 structured cases")
+
+by_id = {c.get("case_id"): c for c in cases if isinstance(c, dict)}
+expected_cases = {
+    "m6-live-install-doctor-selfcheck-uninstall": [
+        "install_succeeded",
+        "install_manifest_created",
+        "launchd_plist_created",
+        "cyrd_symlink_works_offline",
+        "doctor_live_ok",
+        "doctor_isolation_labels_present",
+        "auto_self_check_detects_broken_and_alerts",
+        "uninstall_oob_confirmed_in_standard",
+        "uninstall_succeeded",
+        "user_edited_hook_preserved",
+        "user_db_preserved_on_uninstall",
+        "zero_stray_callyard_artifacts",
+        "operator_configs_unchanged",
+    ],
+    "m6-live-upgrades-n-minus-1-retention-purge-otel": [
+        "interrupted_migration_zero_loss",
+        "n_minus_1_binary_compat_verified",
+        "otel_default_off_and_oob_gated",
+        "otel_synthetic_secrets_stripped",
+        "daemon_zero_tcp_listening_ports",
+        "retention_and_purge_preserve_tombstones",
+        "operator_configs_unchanged",
+    ],
+}
+
+hex64 = re.compile(r"^[0-9a-f]{64}$")
+prov_keys = (
+    "callyard_bin_sha256",
+    "full_install_rs_sha256",
+    "doctor_rs_sha256",
+    "selfcheck_rs_sha256",
+    "telemetry_rs_sha256",
+    "probe_script_sha256",
+)
+
+ref_prov = None
+ref_run_id = None
+md_path = None
+for cid, req_bools in expected_cases.items():
+    rec = by_id.get(cid)
+    if rec is None:
+        die(f"M6 {json_path} missing required live case '{cid}'")
+    if rec.get("status") != "pass":
+        die(f"M6 case '{cid}' status is {rec.get('status')!r} (expected 'pass')")
+    run_id = rec.get("run_id")
+    if not isinstance(run_id, str) or not run_id.strip():
+        die(f"M6 case '{cid}' missing non-empty run_id")
+    if ref_run_id is None:
+        ref_run_id = run_id
+    elif run_id != ref_run_id:
+        die(f"M6 case '{cid}' run_id '{run_id}' != '{ref_run_id}'")
+    prov = rec.get("provenance")
+    if not isinstance(prov, dict):
+        die(f"M6 case '{cid}' missing provenance dict")
+    for pk in prov_keys:
+        v = prov.get(pk)
+        if not isinstance(v, str) or not hex64.match(v):
+            die(f"M6 case '{cid}' provenance.{pk} must be 64-hex SHA-256")
+    if ref_prov is None:
+        ref_prov = prov
+    elif prov != ref_prov:
+        die(f"M6 case '{cid}' provenance disagrees with prior case")
+
+    obs = rec.get("observations")
+    if not isinstance(obs, dict):
+        die(f"M6 case '{cid}' missing observations dict")
+    for bk in req_bools:
+        if obs.get(bk) is not True:
+            die(f"M6 case '{cid}' requires observations.{bk} == True (got {obs.get(bk)!r})")
+
+    ev_file = rec.get("evidence_file")
+    if ev_file != "docs/evidence/M6/live-m6-lifecycle.md":
+        die(f"M6 case '{cid}' evidence_file must be 'docs/evidence/M6/live-m6-lifecycle.md', got {ev_file!r}")
+    md_path = Path(ev_file)
+
+if md_path is None or md_path.is_symlink() or not md_path.is_file():
+    die("M6 canonical markdown report missing or symlinked")
+if os.path.commonpath([ev_real, os.path.realpath(md_path)]) != ev_real:
+    die("M6 markdown report escapes docs/evidence/M6")
+
+md_txt = md_path.read_text(encoding="utf-8")
+for req_line in (
+    f"- **Run ID:** `{ref_run_id}`",
+    "- **Overall Result:** `PASS`",
+    f"- **Binary SHA-256 (`target/release/callyard`):** `{ref_prov['callyard_bin_sha256']}`",
+    f"- **Installer SHA-256 (`crates/callyard-cli/src/full_install.rs`):** `{ref_prov['full_install_rs_sha256']}`",
+    f"- **Doctor SHA-256 (`crates/callyard-cli/src/doctor.rs`):** `{ref_prov['doctor_rs_sha256']}`",
+    f"- **Self-Check SHA-256 (`crates/callyard-daemon/src/selfcheck.rs`):** `{ref_prov['selfcheck_rs_sha256']}`",
+    f"- **Telemetry SHA-256 (`crates/callyard-telemetry/src/lib.rs`):** `{ref_prov['telemetry_rs_sha256']}`",
+    f"- **Probe Script SHA-256 (`probes/m6/live-packaging-doctor-otel.py`):** `{ref_prov['probe_script_sha256']}`",
+):
+    if req_line not in md_txt:
+        die(f"M6 report '{md_path}' missing required canonical line: {req_line!r}")
+
+for req_bools in expected_cases.values():
+    for bk in req_bools:
+        row = f"| `{bk}` | `True` |"
+        if row not in md_txt:
+            die(f"M6 report '{md_path}' missing verified observation row: {row!r}")
+
+if enforce_bin_sha == "1":
+    file_bindings = {
+        "callyard_bin_sha256": Path("target/release/callyard"),
+        "full_install_rs_sha256": Path("crates/callyard-cli/src/full_install.rs"),
+        "doctor_rs_sha256": Path("crates/callyard-cli/src/doctor.rs"),
+        "selfcheck_rs_sha256": Path("crates/callyard-daemon/src/selfcheck.rs"),
+        "telemetry_rs_sha256": Path("crates/callyard-telemetry/src/lib.rs"),
+        "probe_script_sha256": Path("probes/m6/live-packaging-doctor-otel.py"),
+    }
+    for key, fpath in file_bindings.items():
+        if fpath.is_symlink() or not fpath.is_file():
+            die(f"missing or symlinked M6 provenance file for '{key}': {fpath}")
+        actual = hashlib.sha256(fpath.read_bytes()).hexdigest()
+        if ref_prov[key] != actual:
+            die(f"M6 provenance mismatch on '{key}': evidence={ref_prov[key]} != disk={actual} ({fpath})")
+    print(
+        f"    M6 live 6-way provenance verified: callyard={ref_prov['callyard_bin_sha256'][:12]}.. "
+        f"install={ref_prov['full_install_rs_sha256'][:12]}.. probe={ref_prov['probe_script_sha256'][:12]}.."
+    )
+else:
+    print(f"    M6 historical live 6-way provenance verified (target={target_ms}; disk match enforced on m6 only)")
+PY
+}
+
 check_m6() {
   echo "==> [M6] Full installer, self-check, doctor, interrupted migration, retention & OTel"
+  require_nonempty_file "docs/milestones/M6-packaging-doctor-otel.md"
+  require_executable_probes "probes/m6" live-packaging-doctor-otel.py
+  require_rust_module "crates/callyard-telemetry/src/lib" "callyard-telemetry crate"
+  require_rust_module "crates/callyard-cli/src/full_install" "manifest installer/uninstaller"
+  require_rust_module "crates/callyard-cli/src/doctor" "doctor command"
+  require_rust_module "crates/callyard-daemon/src/selfcheck" "automatic self-check engine"
   require_executed_tests callyard-telemetry "m6_telemetry_redact_" 1 "callyard-telemetry::m6_telemetry_redact_"
   require_executed_tests callyard-cli "m6_install_" 1 "callyard-cli::m6_install_"
   require_executed_tests callyard-cli "m6_uninstall_" 1 "callyard-cli::m6_uninstall_"
   require_executed_tests callyard-cli "m6_doctor_" 1 "callyard-cli::m6_doctor_"
   require_executed_tests callyard-daemon "m6_migration_" 1 "callyard-daemon::m6_migration_"
   require_executed_tests callyard-daemon "m6_retention_" 1 "callyard-daemon::m6_retention_"
-  validate_live_results_json "docs/evidence/M6/live-results.json" "docs/evidence/M6" 2
+
+  local enforce_bin_sha="0"
+  if [[ "${MILESTONE:-m6}" == "m6" ]]; then
+    enforce_bin_sha="1"
+    cargo build -q --release --locked -p callyard-cli || fail "release --locked build of callyard-cli failed"
+  fi
+  validate_m6_live_results_json "docs/evidence/M6/live-results.json" "docs/evidence/M6" "$enforce_bin_sha" "${MILESTONE:-m6}"
   check_evidence_redacted
 }
 

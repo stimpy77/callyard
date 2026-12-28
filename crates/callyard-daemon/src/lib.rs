@@ -12,6 +12,7 @@ pub mod event_runner;
 pub mod launchd;
 pub mod plugin_http;
 pub mod restarts;
+pub mod selfcheck;
 pub mod server;
 pub mod sys;
 pub mod worker;
@@ -34,12 +35,17 @@ pub use event_runner::{
     validate_event_command_spec,
 };
 pub use launchd::{
-    DEFAULT_LAUNCHD_LABEL, LaunchAgentConfig, LaunchAgentStatus, extract_plist_env_var,
-    install_launch_agent, launch_agent_status, plist_path_for, render_launch_agent_plist,
-    uninstall_launch_agent, validate_launchd_label,
+    DEFAULT_LAUNCHD_LABEL, LaunchAgentConfig, LaunchAgentStatus, bootout_launch_agent_only,
+    extract_plist_env_var, install_launch_agent, launch_agent_status, plist_path_for,
+    render_launch_agent_plist, uninstall_launch_agent, validate_launchd_label,
 };
 pub use plugin_http::{DEFAULT_PLUGIN_ACK_TIMEOUT, PluginHub, parse_plugin_agent_argv};
 pub use restarts::{RestartEngine, RestartProbeSummary, SLEEP_DETECT_THRESHOLD_SECS};
+pub use selfcheck::{
+    META_SELFCHECK_LAST_GEN, META_SELFCHECK_LAST_REPORT, META_SELFCHECK_VERSIONS, SelfCheckPaths,
+    resolve_harness_version_cached, run_non_disruptive_self_check,
+    run_non_disruptive_self_check_readonly, should_auto_trigger_self_check,
+};
 pub use server::{
     BROKER_SOCK_NAME, DB_FILE_NAME, DaemonServer, HOOK_SOCK_NAME, LOCK_FILE_NAME, PLUGIN_SOCK_NAME,
     ServerConfig,
