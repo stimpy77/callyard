@@ -1,0 +1,68 @@
+{
+  "milestone": "M5.5",
+  "run_id": "m55-1798448894-d3fd0d",
+  "timestamp_utc": "2026-12-28T09:08:14Z",
+  "overall": "pass",
+  "provenance": {
+    "run_id": "m55-1798448894-d3fd0d",
+    "timestamp_utc": "2026-12-28T09:08:14Z",
+    "callyard_bin_sha256": "c2ed83f44849aabc19dc685a1fc1b6c226e87a621fb749dbf9b0d4b810f31f60",
+    "devin_rs_sha256": "74b147fcc002a39167ac00bbcfd8d947943cb61975a371a7434af8a5a191cd29",
+    "devin_plugin_json_sha256": "cdd30de9a939ce835409bdeb954749273caf168fcdc729b1c2c8af3bc95250fa",
+    "devin_plugin_hooks_sha256": "634ee63c909384b5e3bfef24db4f9872b65851a980b3ff5c0ebd3d1f964ffe81",
+    "devin_plugin_skill_sha256": "d624808b4b9d2aee5ccc47fafbfce71edf22d72e26b81a008946128503e2089d",
+    "probe_script_sha256": "2ad646bd90753bd356951bf647234af503cad37059bf45a98f03c09e98aba16e"
+  },
+  "cases": [
+    {
+      "case_id": "m55-live-devin-full-matrix",
+      "harness": "devin",
+      "version": "3000.18.13",
+      "route": "devin-daemon-acp",
+      "sandbox_mode": "sandbox",
+      "permission_mode": "normal",
+      "status": "pass",
+      "evidence_file": "docs/evidence/M5.5/live-devin-qualification.md",
+      "observations": {
+        "plugin_installed_cleanly": true,
+        "plugin_zero_mcp_servers": true,
+        "plugin_zero_always_on_rules": true,
+        "daemon_down_fail_open_ms": {
+          "session-start": 8.5,
+          "pre-tool-use": 6.34
+        },
+        "daemon_down_within_150ms": true,
+        "daemon_zero_tcp_listening_ports": true,
+        "sibling_distinct_session_ids": true,
+        "devin_sandbox_mode_verified": true,
+        "devin_daemon_sock_captured": true,
+        "devin_tmux_host_captured": true,
+        "joined_both_siblings": true,
+        "idle_delivery_and_computed_reply_verified": true,
+        "sandbox_uds_tcp_decoy_write_blocked": true,
+        "outside_sandbox_hook_relay_verified": true,
+        "sibling_private_mail_acl_403_verified": true,
+        "busy_delivery_verified": true,
+        "pause_held_verified": true,
+        "resume_released_and_delivered": true,
+        "click_to_focus_verified": true,
+        "service_restart_recovery_verified": true,
+        "brb_planned_restart_ready_reply_verified": true,
+        "subagent_blocked_affirmatively": true,
+        "post_compact_recorded_epoch": true,
+        "post_compaction_guidance_restored_and_acked": true,
+        "offline_held_false_not_delivered_headlessly": true,
+        "offline_resume_cmd_exact": true,
+        "operator_devin_profile_unchanged": true,
+        "run_id": "m55-1798448894-d3fd0d",
+        "timestamp_utc": "2026-12-28T09:08:14Z",
+        "callyard_bin_sha256": "c2ed83f44849aabc19dc685a1fc1b6c226e87a621fb749dbf9b0d4b810f31f60",
+        "devin_rs_sha256": "74b147fcc002a39167ac00bbcfd8d947943cb61975a371a7434af8a5a191cd29",
+        "devin_plugin_json_sha256": "cdd30de9a939ce835409bdeb954749273caf168fcdc729b1c2c8af3bc95250fa",
+        "devin_plugin_hooks_sha256": "634ee63c909384b5e3bfef24db4f9872b65851a980b3ff5c0ebd3d1f964ffe81",
+        "devin_plugin_skill_sha256": "d624808b4b9d2aee5ccc47fafbfce71edf22d72e26b81a008946128503e2089d",
+        "probe_script_sha256": "2ad646bd90753bd356951bf647234af503cad37059bf45a98f03c09e98aba16e"
+      }
+    }
+  ]
+}

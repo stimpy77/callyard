@@ -1180,7 +1180,7 @@ impl Store {
         // pair `new_conv_id -> old_conv_id` (cross-checked against `derived_from_session_id` when
         // supplied) and offer one-step `--reclaim`. Never pairs forks or already-joined sessions!
         let mut reclaim_candidate: Option<ReclaimCandidate> = None;
-        let is_clear_source = p.start_source.as_deref() == Some("clear")
+        let is_clear_source = (p.harness != "devin" && p.start_source.as_deref() == Some("clear"))
             || ((p.harness == "pi" || p.harness == "omp")
                 && p.start_source.as_deref() == Some("new"));
         if already_joined_as.is_none() && is_clear_source && p.root_pid > 0 {
@@ -1373,10 +1373,12 @@ impl Store {
         }
 
         // Record `/clear` reclaim lineage ONLY when a primary active attachment (NOT a secondary
-        // Window-2 `obs-*` observer row) detached (`Opus LOW` false-lineage fix).
+        // Window-2 `obs-*` observer row) detached (`Opus LOW` false-lineage fix). Never record
+        // `devin` because daemon-mode siblings share `devin daemon`'s PID (`M5.5 M2`, `ADR-0013`).
         let mut clear_lineage_recorded = false;
         if detached_primary > 0
             && is_clear_reason
+            && harness != "devin"
             && root_pid > 0
             && let Some(live) = get_live_membership_conn(&tx, &conv_id)?
         {

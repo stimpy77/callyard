@@ -1,11 +1,13 @@
 //! Harness adapters, delivery contracts, and hook handlers
-//! (`claude`, `codex`, `agy`, `pi`, `omp`, `opencode`).
+//! (`claude`, `codex`, `agy`, `pi`, `omp`, `opencode`, `devin`).
 //!
-//! `claude` and `codex` land in Milestone `M2a`/`M2b`; `agy`, `pi`, `omp`, and `opencode` land in `M5`.
+//! `claude` and `codex` land in Milestone `M2a`/`M2b`; `agy`, `pi`, `omp`, and `opencode` land in
+//! `M5`; `devin` lands in `M5.5`.
 
 pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod devin;
 pub mod omp;
 pub mod opencode;
 pub mod pi;
@@ -31,6 +33,7 @@ pub enum HarnessKind {
     Pi,
     Omp,
     OpenCode,
+    Devin,
 }
 
 impl HarnessKind {
@@ -43,6 +46,7 @@ impl HarnessKind {
             Self::Pi => "pi",
             Self::Omp => "omp",
             Self::OpenCode => "opencode",
+            Self::Devin => "devin",
         }
     }
 
@@ -55,6 +59,7 @@ impl HarnessKind {
             "pi" => Some(Self::Pi),
             "omp" => Some(Self::Omp),
             "opencode" => Some(Self::OpenCode),
+            "devin" => Some(Self::Devin),
             _ => None,
         }
     }

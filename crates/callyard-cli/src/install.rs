@@ -21,6 +21,7 @@ use callyard_harnesses::claude::{
     claude_settings_hooks_json, render_claude_register_js,
 };
 use callyard_harnesses::codex::{CODEX_SKILL_MD, codex_hooks_json};
+use callyard_harnesses::devin::{DEVIN_PLUGIN_MANIFEST_JSON, DEVIN_SKILL_MD, devin_hooks_json};
 use callyard_protocol::{CallerClaim, RpcMethod, RpcResult};
 use callyard_store::Store;
 use serde::{Deserialize, Serialize};
@@ -35,12 +36,14 @@ pub struct InstallPaths {
     pub state_dir: PathBuf,
     pub claude_dir: PathBuf,
     pub codex_home: PathBuf,
+    pub devin_config_dir: PathBuf,
+    pub devin_data_dir: PathBuf,
     pub workspace_dir: PathBuf,
 }
 
 impl InstallPaths {
     /// Resolves install target paths from explicit flags or environment variables
-    /// (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `CALLYARD_RUNTIME_DIR`, `CALLYARD_STATE_DIR`).
+    /// (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `CALLYARD_RUNTIME_DIR`, `CALLYARD_STATE_DIR`).
     pub fn resolve(
         claude_dir: Option<PathBuf>,
         codex_home: Option<PathBuf>,
@@ -56,6 +59,16 @@ impl InstallPaths {
         let codex_home = codex_home.unwrap_or_else(|| {
             env::var("CODEX_HOME").map_or_else(|_| home.join(".codex"), PathBuf::from)
         });
+        let devin_config_dir = env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map_or_else(|| home.join(".config"), PathBuf::from)
+            .join("devin");
+        let devin_data_dir = env::var("XDG_DATA_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map_or_else(|| home.join(".local/share"), PathBuf::from)
+            .join("devin");
         let workspace_dir = workspace_dir
             .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         Self {
@@ -64,6 +77,8 @@ impl InstallPaths {
             state_dir,
             claude_dir,
             codex_home,
+            devin_config_dir,
+            devin_data_dir,
             workspace_dir,
         }
     }
@@ -82,6 +97,11 @@ struct HarnessInstallRecord {
     intent_id: String,
     #[serde(default)]
     added_unix_sockets: Vec<String>,
+    /// Prior `process_model` value in Devin `config.json` before `dev-install devin` (`M5.5 M3`).
+    #[serde(default)]
+    devin_prior_process_model: Option<serde_json::Value>,
+    #[serde(default)]
+    devin_had_process_model: bool,
     #[serde(default)]
     entries: Vec<BackupEntry>,
 }
@@ -111,7 +131,7 @@ pub fn run_dev_install(
     if selected.is_empty() {
         let _ = writeln!(
             out,
-            "callyard dev-install: specify `claude`, `codex`, or both"
+            "callyard dev-install: specify one or more of `claude`, `codex`, `devin`"
         );
         return ExitCode::from(2);
     }
@@ -179,6 +199,14 @@ pub fn run_dev_install(
                 &mut manifest,
                 out,
             ),
+            "devin" => install_devin(
+                paths,
+                &backup_dir,
+                &intent_handle.intent_id,
+                now,
+                &mut manifest,
+                out,
+            ),
             _ => Ok(()),
         };
         if let Err(err) = res {
@@ -217,6 +245,18 @@ pub fn run_dev_install(
         let _ = writeln!(
             out,
             "  Codex note: on first launch, run `/hooks` in Codex (one-time trust) to approve Callyard's PreToolUse/SessionStart/PostCompact hooks."
+        );
+    }
+    if selected.iter().any(|h| h == "devin") {
+        let _ = writeln!(
+            out,
+            "  Devin plugin dir: {}",
+            paths.devin_data_dir.join("cli/plugins/callyard").display()
+        );
+        let _ = writeln!(
+            out,
+            "  Devin config: {} (process_model=\"daemon\" enabled for live idle ACP push)",
+            paths.devin_config_dir.join("config.json").display()
         );
     }
     ExitCode::SUCCESS
@@ -301,6 +341,13 @@ pub fn run_dev_uninstall(
                         out,
                     ),
                     "codex" => uninstall_codex_hooks_surgically(target, entry.existed_before, out),
+                    "devin" => uninstall_devin_config_surgically(
+                        target,
+                        rec.devin_had_process_model,
+                        rec.devin_prior_process_model.as_ref(),
+                        entry.existed_before,
+                        out,
+                    ),
                     _ => Ok(()),
                 };
                 if let Err(err) = res {
@@ -333,6 +380,8 @@ pub fn run_dev_uninstall(
                 let _ = fs::remove_dir_all(paths.claude_dir.join("callyard-plugin"));
             } else if harness == "codex" {
                 let _ = fs::remove_dir_all(paths.workspace_dir.join(".agents/skills/callyard"));
+            } else if harness == "devin" {
+                let _ = fs::remove_dir_all(paths.devin_data_dir.join("cli/plugins/callyard"));
             }
             manifest.harnesses.remove(harness);
         } else {
@@ -484,6 +533,8 @@ fn install_claude(
             installed_at: now,
             intent_id: intent_id.to_string(),
             added_unix_sockets: Vec::new(),
+            devin_prior_process_model: None,
+            devin_had_process_model: false,
             entries: Vec::new(),
         });
     rec.installed_at = now;
@@ -616,6 +667,8 @@ fn install_codex(
             installed_at: now,
             intent_id: intent_id.to_string(),
             added_unix_sockets: Vec::new(),
+            devin_prior_process_model: None,
+            devin_had_process_model: false,
             entries: Vec::new(),
         });
     rec.installed_at = now;
@@ -665,6 +718,143 @@ fn install_codex(
         false,
         out,
     )?;
+    Ok(())
+}
+
+/// Surgically installs Callyard's zero-MCP Devin CLI plugin under `<devin_data_dir>/cli/plugins/callyard`
+/// and merges `"process_model": "daemon"` into `<devin_config_dir>/config.json` with backup (`ADR-0013`, `M5.5 M3`).
+fn install_devin(
+    paths: &InstallPaths,
+    backup_dir: &Path,
+    intent_id: &str,
+    now: i64,
+    manifest: &mut BackupManifest,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    let cfg_path = paths.devin_config_dir.join("config.json");
+    let mut existing = if cfg_path.exists() {
+        let raw = fs::read_to_string(&cfg_path).map_err(|e| e.to_string())?;
+        serde_json::from_str::<serde_json::Value>(&raw)
+            .map_err(|e| format!("parse {}: {e}", cfg_path.display()))?
+    } else {
+        serde_json::json!({})
+    };
+    let root_obj = existing
+        .as_object_mut()
+        .ok_or_else(|| format!("{} must be a JSON object", cfg_path.display()))?;
+
+    let prior_pm = root_obj.get("process_model").cloned();
+    let had_pm = prior_pm.is_some();
+
+    let rec = manifest
+        .harnesses
+        .entry("devin".to_string())
+        .or_insert_with(|| HarnessInstallRecord {
+            installed_at: now,
+            intent_id: intent_id.to_string(),
+            added_unix_sockets: Vec::new(),
+            devin_prior_process_model: prior_pm,
+            devin_had_process_model: had_pm,
+            entries: Vec::new(),
+        });
+    rec.installed_at = now;
+    rec.intent_id = intent_id.to_string();
+
+    root_obj.insert(
+        "process_model".to_string(),
+        serde_json::Value::String("daemon".to_string()),
+    );
+    let rendered_cfg = serde_json::to_string_pretty(&existing).map_err(|e| e.to_string())? + "\n";
+    write_file_with_incremental_manifest(
+        paths,
+        manifest,
+        "devin",
+        &cfg_path,
+        &rendered_cfg,
+        backup_dir,
+        true,
+        out,
+    )?;
+
+    let plugin_root = paths.devin_data_dir.join("cli/plugins/callyard");
+    let manifest_file = plugin_root.join(".devin-plugin/plugin.json");
+    write_file_with_incremental_manifest(
+        paths,
+        manifest,
+        "devin",
+        &manifest_file,
+        DEVIN_PLUGIN_MANIFEST_JSON,
+        backup_dir,
+        false,
+        out,
+    )?;
+
+    let hooks_file = plugin_root.join("hooks.json");
+    let rendered_hooks =
+        serde_json::to_string_pretty(&devin_hooks_json(&paths.callyard_bin.to_string_lossy()))
+            .map_err(|e| e.to_string())?
+            + "\n";
+    write_file_with_incremental_manifest(
+        paths,
+        manifest,
+        "devin",
+        &hooks_file,
+        &rendered_hooks,
+        backup_dir,
+        false,
+        out,
+    )?;
+
+    let skill_file = plugin_root.join("skills/callyard/SKILL.md");
+    write_file_with_incremental_manifest(
+        paths,
+        manifest,
+        "devin",
+        &skill_file,
+        DEVIN_SKILL_MD,
+        backup_dir,
+        false,
+        out,
+    )?;
+    Ok(())
+}
+
+/// Surgically restores or removes `"process_model"` in Devin's `config.json` on `dev-uninstall devin`,
+/// preserving all other pre-existing and post-install user settings (`M5.5 M3`).
+fn uninstall_devin_config_surgically(
+    cfg_path: &Path,
+    had_prior_process_model: bool,
+    prior_process_model: Option<&serde_json::Value>,
+    existed_before: bool,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    if !cfg_path.exists() {
+        return Ok(());
+    }
+    let old_raw = fs::read_to_string(cfg_path).map_err(|e| e.to_string())?;
+    let mut val: serde_json::Value =
+        serde_json::from_str(&old_raw).map_err(|e| format!("parse {}: {e}", cfg_path.display()))?;
+    let Some(obj) = val.as_object_mut() else {
+        return Err(format!("{} is not a JSON object", cfg_path.display()));
+    };
+
+    if had_prior_process_model {
+        if let Some(prev) = prior_process_model {
+            obj.insert("process_model".to_string(), prev.clone());
+        }
+    } else if obj.get("process_model").and_then(serde_json::Value::as_str) == Some("daemon") {
+        obj.remove("process_model");
+    }
+
+    if !existed_before && obj.is_empty() {
+        fs::remove_file(cfg_path).map_err(|e| format!("remove {}: {e}", cfg_path.display()))?;
+        let _ = writeln!(out, "removed {}", cfg_path.display());
+        return Ok(());
+    }
+
+    let rendered = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())? + "\n";
+    print_ordered_diff(out, cfg_path, &old_raw, &rendered, true);
+    atomic_write_string(cfg_path, &rendered, None)?;
     Ok(())
 }
 
@@ -1071,7 +1261,7 @@ fn normalize_harnesses(harnesses: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for h in harnesses {
         let lower = h.trim().to_ascii_lowercase();
-        if (lower == "claude" || lower == "codex") && !out.contains(&lower) {
+        if matches!(lower.as_str(), "claude" | "codex" | "devin") && !out.contains(&lower) {
             out.push(lower);
         }
     }
@@ -1111,6 +1301,21 @@ fn planned_target_paths(selected: &[String], paths: &InstallPaths) -> Vec<String
                     .to_string_lossy()
                     .into_owned(),
             );
+        } else if h == "devin" {
+            out.push(
+                paths
+                    .devin_config_dir
+                    .join("config.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            out.push(
+                paths
+                    .devin_data_dir
+                    .join("cli/plugins/callyard")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
     }
     out
@@ -1130,6 +1335,8 @@ mod tests {
             state_dir: tmp.path().join("state"),
             claude_dir: tmp.path().join("claude"),
             codex_home: tmp.path().join("codex"),
+            devin_config_dir: tmp.path().join("devin-cfg"),
+            devin_data_dir: tmp.path().join("devin-data"),
             workspace_dir: tmp.path().join("ws"),
         };
 
@@ -1292,6 +1499,8 @@ mod tests {
             state_dir: tmp.path().join("state"),
             claude_dir: tmp.path().join("claude"),
             codex_home: tmp.path().join("codex"),
+            devin_config_dir: tmp.path().join("devin-cfg"),
+            devin_data_dir: tmp.path().join("devin-data"),
             workspace_dir: tmp.path().join("ws"),
         };
         fs::create_dir_all(&paths.claude_dir).expect("mkdir claude");
@@ -1414,5 +1623,61 @@ mod tests {
                 .any(|v| v.as_str() == Some(broker_sock_str.as_str())),
             "pre-existing broker.sock must NOT be removed by dev-uninstall"
         );
+    }
+
+    #[test]
+    fn dev_install_devin_sets_daemon_and_uninstalls_surgically() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = InstallPaths {
+            callyard_bin: PathBuf::from("/usr/local/bin/callyard"),
+            runtime_dir: tmp.path().join("rt"),
+            state_dir: tmp.path().join("state"),
+            claude_dir: tmp.path().join("claude"),
+            codex_home: tmp.path().join("codex"),
+            devin_config_dir: tmp.path().join("devin-cfg"),
+            devin_data_dir: tmp.path().join("devin-data"),
+            workspace_dir: tmp.path().join("ws"),
+        };
+        fs::create_dir_all(&paths.devin_config_dir).expect("mkdir cfg");
+        let cfg_path = paths.devin_config_dir.join("config.json");
+        fs::write(&cfg_path, "{\n  \"theme\": \"midnight\"\n}\n").expect("write cfg");
+
+        let mut out = Vec::new();
+        assert_eq!(
+            run_dev_install(&["devin".to_string()], &paths, None, true, &mut out),
+            ExitCode::SUCCESS
+        );
+        let installed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).expect("read")).expect("json");
+        assert_eq!(installed["process_model"], "daemon");
+        assert_eq!(installed["theme"], "midnight");
+        let plugin_hooks = paths.devin_data_dir.join("cli/plugins/callyard/hooks.json");
+        assert!(plugin_hooks.is_file());
+        let hooks_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&plugin_hooks).expect("read hooks"))
+                .expect("hooks json");
+        assert!(hooks_json.get("SubagentStop").is_some());
+
+        // Simulate user adding a post-install config key.
+        let mut edited = installed;
+        edited["model"] = serde_json::json!("swe-2-1-low");
+        fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&edited).unwrap() + "\n",
+        )
+        .expect("write edited");
+
+        let mut un_out = Vec::new();
+        assert_eq!(
+            run_dev_uninstall(&["devin".to_string()], &paths, None, true, &mut un_out),
+            ExitCode::SUCCESS
+        );
+        let after: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).expect("read after"))
+                .expect("json");
+        assert!(after.get("process_model").is_none());
+        assert_eq!(after["theme"], "midnight");
+        assert_eq!(after["model"], "swe-2-1-low");
+        assert!(!paths.devin_data_dir.join("cli/plugins/callyard").exists());
     }
 }

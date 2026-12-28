@@ -1,0 +1,5 @@
+{
+  "name": "callyard",
+  "version": "0.1.0",
+  "description": "Callyard local peer messaging adapter for Devin CLI (hooks + compact CLI skill, zero MCP servers)"
+}

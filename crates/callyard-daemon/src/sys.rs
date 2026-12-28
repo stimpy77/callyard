@@ -32,6 +32,10 @@ const AGENT_ENV_KEYS: &[&str] = &[
     "OMP_BASH_SESSION",
     "OPENCODE",
     "OPENCODE_SESSION_ID",
+    "DEVIN_PROJECT_DIR",
+    "DEVIN_SANDBOX",
+    "DEVIN_TRACEPARENT",
+    "CHISEL_SESSION_DB",
 ];
 
 /// Interactive terminal host process basenames accepted as positive operator-terminal ancestry
@@ -86,6 +90,7 @@ const AGENT_ANCESTOR_NAMES: &[&str] = &[
     "omp",
     "opencode",
     "antigravity",
+    "devin",
 ];
 
 /// Environment variable prefixes injected by supported coding-agent harnesses (`ADR-0007`, `H-E`).
@@ -97,6 +102,8 @@ const AGENT_ENV_PREFIXES: &[&str] = &[
     "PI_",
     "OMP_",
     "OPENCODE",
+    "DEVIN_",
+    "CHISEL_",
 ];
 
 /// JS/TS runtime wrapper basenames whose command line must be inspected for agent entrypoints (`H-E`).
@@ -211,6 +218,13 @@ pub trait OperatorProbe: Send + Sync {
         is_pid_self_callyard_binary(pid)
     }
 
+    /// Verifies that a `devin` `hook.sock` peer was spawned directly by `root_pid` (or via a clean
+    /// single `sh -c "<callyard> hook devin <event>"` wrapper directly under `root_pid`), rejecting
+    /// unsandboxed `exec` script-file / piped-shell smuggling (`M5.5 H1`).
+    fn verify_devin_hook_parent(&self, _root_pid: u32, _peer_pid: u32) -> bool {
+        true
+    }
+
     /// Checks whether `pid` is currently alive in the OS process table (`C2`, `H3`).
     fn is_pid_alive(&self, pid: u32) -> bool {
         is_pid_alive(pid)
@@ -272,6 +286,10 @@ impl OperatorProbe for OsOperatorProbe {
 
     fn is_self_callyard_binary(&self, pid: u32) -> bool {
         is_pid_self_callyard_binary(pid)
+    }
+
+    fn verify_devin_hook_parent(&self, root_pid: u32, peer_pid: u32) -> bool {
+        verify_pid_devin_hook_parent(root_pid, peer_pid)
     }
 
     fn is_pid_alive(&self, pid: u32) -> bool {
@@ -1448,6 +1466,7 @@ pub fn verify_harness_executable_and_args(path: &Path, args: Option<&str>, harne
                     || lower_tok.contains("/node_modules/.bin/codex")
             }
             "agy" => tok_base == "agy" || lower_tok.ends_with("/bin/agy"),
+            "devin" => tok_base == "devin" || lower_tok.ends_with("/bin/devin"),
             _ => false,
         };
         if matches {
@@ -1580,6 +1599,69 @@ pub fn is_pid_ancestor_of(ancestor_pid: u32, descendant_pid: u32) -> bool {
         cur = ppid;
     }
     false
+}
+
+/// Verifies that a `devin` `hook.sock` peer (`peer_pid`) was launched directly by `root_pid`
+/// (or via a single `sh -c "<callyard> hook devin <event>"` wrapper whose parent is `root_pid`),
+/// rejecting deeper script-file or piped-shell smuggling from an unsandboxed `exec` tool (`M5.5 H1`).
+pub fn verify_pid_devin_hook_parent(root_pid: u32, peer_pid: u32) -> bool {
+    if root_pid == 0 || peer_pid == 0 {
+        return false;
+    }
+    let Some(ppid) = process_parent_pid(peer_pid) else {
+        return false;
+    };
+    if ppid == root_pid {
+        return true;
+    }
+    let Some(gppid) = process_parent_pid(ppid) else {
+        return false;
+    };
+    if gppid != root_pid {
+        return false;
+    }
+    let Some(cmd) = process_cmdline(ppid) else {
+        return false;
+    };
+    is_clean_devin_hook_shell_wrapper(&cmd)
+}
+
+fn is_clean_devin_hook_shell_wrapper(cmdline: &str) -> bool {
+    let trimmed = cmdline.trim();
+    if trimmed.contains(['|', ';', '&', '`', '>', '<', '\n', '\r']) || trimmed.contains("$(") {
+        return false;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(shell) = parts.next() else {
+        return false;
+    };
+    if !matches!(binary_basename(shell).as_str(), "sh" | "bash" | "zsh") {
+        return false;
+    }
+    if parts.next() != Some("-c") {
+        return false;
+    }
+    let rest: Vec<&str> = parts.collect();
+    if rest.len() != 4 {
+        return false;
+    }
+    let bin = rest[0].trim_matches(|c| c == '\'' || c == '"');
+    let base = binary_basename(bin);
+    matches!(base.as_str(), "callyard" | "cyrd")
+        && rest[1] == "hook"
+        && rest[2] == "devin"
+        && matches!(
+            rest[3],
+            "session-start"
+                | "session-end"
+                | "user-prompt-submit"
+                | "pre-tool-use"
+                | "post-tool-use"
+                | "subagent-stop"
+                | "stop"
+                | "pre-compact"
+                | "post-compact"
+        )
 }
 
 fn binary_basename(comm: &str) -> String {

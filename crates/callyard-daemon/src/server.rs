@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use callyard_harnesses::agy::AgyDeliverer;
 use callyard_harnesses::codex::CodexDeliverer;
+use callyard_harnesses::devin::DevinDeliverer;
 use callyard_harnesses::{DeliveryAttemptOutcome, DeliveryDispatch, HarnessDeliverer};
 use callyard_hosts::CommandRunner;
 use callyard_notify::{
@@ -276,6 +277,7 @@ impl DaemonServer {
                 plugin_hub: Arc::clone(&plugin_hub),
                 codex: CodexDeliverer::default(),
                 agy: agy_deliverer,
+                devin: DevinDeliverer::default(),
             })
         });
 
@@ -487,6 +489,7 @@ struct CompositeDeliverer {
     plugin_hub: Arc<PluginHub>,
     codex: CodexDeliverer,
     agy: AgyDeliverer,
+    devin: DevinDeliverer,
 }
 
 impl HarnessDeliverer for CompositeDeliverer {
@@ -508,6 +511,9 @@ impl HarnessDeliverer for CompositeDeliverer {
                 .deliver_with_handoff(dispatch, on_handoff_initiated),
             "agy" => self
                 .agy
+                .deliver_with_handoff(dispatch, on_handoff_initiated),
+            "devin" => self
+                .devin
                 .deliver_with_handoff(dispatch, on_handoff_initiated),
             other => {
                 on_handoff_initiated();

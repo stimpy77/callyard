@@ -4588,6 +4588,220 @@ check_m5() {
   check_evidence_redacted
 }
 
+validate_m55_live_results_json() {
+  local json_path="$1"
+  local ev_dir="$2"
+  local enforce_bin_sha="${3:-0}"
+  local target_ms="${4:-m5.5}"
+
+  python3 - "$json_path" "$ev_dir" "$enforce_bin_sha" "$target_ms" <<'PY' || fail "M5.5 live evidence validation failed"
+import hashlib, json, math, os, re, sys
+from pathlib import Path
+
+json_path, ev_dir, enforce_bin_sha, target_ms = sys.argv[1:5]
+
+def die(msg: str) -> None:
+    print(f"FAIL: M5.5 {msg}", file=sys.stderr)
+    sys.exit(1)
+
+for env_key in ("CALLYARD_SKIP_BIN_SHA_MATCH", "CALLYARD_SKIP_M55_PROVENANCE"):
+    if os.environ.get(env_key):
+        die(f"forbidden provenance bypass env var set: {env_key}")
+
+def _strict_no_dup_pairs_hook(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            die(f"duplicate JSON object key rejected: {k!r}")
+        obj[k] = v
+    return obj
+
+jp = Path(json_path)
+if jp.is_symlink() or not jp.is_file() or jp.stat().st_size == 0:
+    die(f"missing, symlinked, or empty M5.5 live-results.json: {json_path}")
+
+try:
+    doc = json.loads(jp.read_text(encoding="utf-8"), object_pairs_hook=_strict_no_dup_pairs_hook)
+except SystemExit:
+    raise
+except Exception as exc:
+    die(f"failed to parse M5.5 live-results.json: {exc}")
+
+if not isinstance(doc, dict):
+    die(f"expected top-level JSON object in {json_path}")
+if doc.get("milestone") != "M5.5":
+    die(f"unexpected milestone={doc.get('milestone')!r} (expected 'M5.5')")
+if doc.get("overall") != "pass":
+    die(f"unexpected overall={doc.get('overall')!r} (expected 'pass')")
+
+cases = doc.get("cases")
+if not isinstance(cases, list) or len(cases) != 1:
+    die(f"expected exact 1 M5.5 live case, got {len(cases) if isinstance(cases, list) else type(cases).__name__}")
+rec = cases[0]
+if not isinstance(rec, dict):
+    die("M5.5 case entry must be a JSON object")
+if rec.get("case_id") != "m55-live-devin-full-matrix":
+    die(f"unexpected case_id={rec.get('case_id')!r}")
+if rec.get("harness") != "devin":
+    die(f"unexpected harness={rec.get('harness')!r}")
+if rec.get("route") != "devin-daemon-acp":
+    die(f"unexpected route={rec.get('route')!r}")
+if rec.get("sandbox_mode") != "sandbox" or rec.get("permission_mode") not in ("autonomous", "normal", "default"):
+    die(f"unexpected sandbox/permission mode: ({rec.get('sandbox_mode')!r}, {rec.get('permission_mode')!r})")
+if rec.get("status") != "pass":
+    die(f"unexpected case status={rec.get('status')!r} (expected 'pass')")
+if rec.get("evidence_file") != "docs/evidence/M5.5/live-devin-qualification.md":
+    die(f"unexpected evidence_file={rec.get('evidence_file')!r}")
+devin_ver = str(rec.get("version") or "").strip()
+if not re.match(r"^\d+\.\d+\.\d+", devin_ver):
+    die(f"invalid devin version string: {devin_ver!r}")
+
+obs = rec.get("observations")
+prov = doc.get("provenance")
+if not isinstance(obs, dict) or not isinstance(prov, dict):
+    die("missing observations or provenance object")
+
+hex64 = re.compile(r"^[0-9a-f]{64}$")
+run_id_re = re.compile(r"^[A-Za-z0-9._-]+$")
+utc_ts_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+run_id = doc.get("run_id")
+ts_utc = doc.get("timestamp_utc")
+if not isinstance(run_id, str) or not run_id_re.match(run_id):
+    die(f"invalid run_id={run_id!r}")
+if not isinstance(ts_utc, str) or not utc_ts_re.match(ts_utc):
+    die(f"invalid timestamp_utc={ts_utc!r}")
+if prov.get("run_id") != run_id or obs.get("run_id") != run_id:
+    die("run_id disagrees across top-level, provenance, and observations")
+if prov.get("timestamp_utc") != ts_utc or obs.get("timestamp_utc") != ts_utc:
+    die("timestamp_utc disagrees across top-level, provenance, and observations")
+
+prov_keys = (
+    "callyard_bin_sha256",
+    "devin_rs_sha256",
+    "devin_plugin_json_sha256",
+    "devin_plugin_hooks_sha256",
+    "devin_plugin_skill_sha256",
+    "probe_script_sha256",
+)
+for pk in prov_keys:
+    pv = prov.get(pk)
+    ov = obs.get(pk)
+    if not isinstance(pv, str) or not hex64.match(pv) or pv == ("0" * 64):
+        die(f"invalid provenance['{pk}']={pv!r}")
+    if ov != pv:
+        die(f"observations['{pk}'] disagrees with provenance['{pk}']")
+
+required_bools = (
+    "plugin_installed_cleanly",
+    "plugin_zero_mcp_servers",
+    "plugin_zero_always_on_rules",
+    "daemon_down_within_150ms",
+    "daemon_zero_tcp_listening_ports",
+    "sibling_distinct_session_ids",
+    "devin_sandbox_mode_verified",
+    "devin_daemon_sock_captured",
+    "devin_tmux_host_captured",
+    "joined_both_siblings",
+    "idle_delivery_and_computed_reply_verified",
+    "sandbox_uds_tcp_decoy_write_blocked",
+    "outside_sandbox_hook_relay_verified",
+    "sibling_private_mail_acl_403_verified",
+    "busy_delivery_verified",
+    "pause_held_verified",
+    "resume_released_and_delivered",
+    "click_to_focus_verified",
+    "service_restart_recovery_verified",
+    "brb_planned_restart_ready_reply_verified",
+    "subagent_blocked_affirmatively",
+    "post_compact_recorded_epoch",
+    "post_compaction_guidance_restored_and_acked",
+    "offline_held_false_not_delivered_headlessly",
+    "offline_resume_cmd_exact",
+    "operator_devin_profile_unchanged",
+)
+for k in required_bools:
+    v = obs.get(k)
+    if type(v) is not bool or v is not True:
+        die(f"observation '{k}'={v!r} (expected strict bool True)")
+
+dd_map = obs.get("daemon_down_fail_open_ms")
+if not isinstance(dd_map, dict) or set(dd_map.keys()) != {"session-start", "pre-tool-use"}:
+    die(f"daemon_down_fail_open_ms must have exact keys session-start/pre-tool-use, got {dd_map!r}")
+for hk, hv in dd_map.items():
+    if type(hv) not in (int, float) or not math.isfinite(float(hv)) or not (0.0 < float(hv) <= 150.0):
+        die(f"daemon_down_fail_open_ms['{hk}']={hv!r} out of (0, 150] ms budget")
+
+ev_real = Path(ev_dir).resolve()
+md_path = ev_real / "live-devin-qualification.md"
+if md_path.is_symlink() or not md_path.is_file() or md_path.stat().st_size < 400:
+    die(f"missing, symlinked, or undersized M5.5 report: {md_path}")
+md_txt = md_path.read_text(encoding="utf-8")
+if re.search(r"\|\s*`False`\s*\|", md_txt) or re.search(r"Overall Status:\*\*\s*`FAIL`", md_txt):
+    die(f"M5.5 report '{md_path}' contains failing status/cell")
+for req_line in (
+    f"- **Run ID:** `{run_id}`",
+    f"- **Timestamp (UTC):** `{ts_utc}`",
+    f"- **Devin Version:** `{devin_ver}`",
+    "- **Overall Status:** `PASS`",
+    "- **Operator Devin Profile Unchanged:** `True`",
+    f"- **Binary SHA-256 (`target/release/callyard`):** `{prov['callyard_bin_sha256']}`",
+    f"- **Adapter SHA-256 (`crates/callyard-harnesses/src/devin.rs`):** `{prov['devin_rs_sha256']}`",
+    f"- **Plugin Hooks SHA-256 (`adapters/devin-plugin/hooks.json`):** `{prov['devin_plugin_hooks_sha256']}`",
+    f"- **Probe Script SHA-256 (`probes/m5.5/live-devin-qualification.py`):** `{prov['probe_script_sha256']}`",
+):
+    if req_line not in md_txt:
+        die(f"M5.5 report '{md_path}' missing required canonical line: {req_line!r}")
+for k in required_bools:
+    row = f"| `{k}` | `True` |"
+    if row not in md_txt:
+        die(f"M5.5 report '{md_path}' missing verified observation row: {row!r}")
+
+if enforce_bin_sha == "1":
+    file_bindings = {
+        "callyard_bin_sha256": Path("target/release/callyard"),
+        "devin_rs_sha256": Path("crates/callyard-harnesses/src/devin.rs"),
+        "devin_plugin_json_sha256": Path("adapters/devin-plugin/.devin-plugin/plugin.json"),
+        "devin_plugin_hooks_sha256": Path("adapters/devin-plugin/hooks.json"),
+        "devin_plugin_skill_sha256": Path("adapters/devin-plugin/skills/callyard/SKILL.md"),
+        "probe_script_sha256": Path("probes/m5.5/live-devin-qualification.py"),
+    }
+    for key, fpath in file_bindings.items():
+        if fpath.is_symlink() or not fpath.is_file():
+            die(f"missing or symlinked M5.5 provenance file for '{key}': {fpath}")
+        actual = hashlib.sha256(fpath.read_bytes()).hexdigest()
+        if prov[key] != actual:
+            die(f"M5.5 provenance mismatch on '{key}': evidence={prov[key]} != disk={actual} ({fpath})")
+    print(
+        f"    M5.5 live 6-way provenance verified: callyard={prov['callyard_bin_sha256'][:12]}.. "
+        f"devin_rs={prov['devin_rs_sha256'][:12]}.. probe={prov['probe_script_sha256'][:12]}.."
+    )
+else:
+    print(f"    M5.5 historical live 6-way provenance verified (target={target_ms}; disk match enforced on m5.5 only)")
+PY
+}
+
+check_m55() {
+  echo "==> [M5.5] Devin CLI (devin) qualification, ADR-0013, production adapter & live matrix"
+  require_accepted_adr 0013
+  require_nonempty_file "docs/milestones/M5.5-devin-cli.md"
+  require_nonempty_file "adapters/devin-plugin/.devin-plugin/plugin.json"
+  require_nonempty_file "adapters/devin-plugin/hooks.json"
+  require_nonempty_file "adapters/devin-plugin/skills/callyard/SKILL.md"
+  require_executable_probes "probes/m5.5" live-devin-qualification.py
+  require_rust_module "crates/callyard-harnesses/src/devin" "devin harness adapter"
+  require_executed_tests callyard-harnesses "devin" 2 "callyard-harnesses::devin"
+  require_executed_tests callyard-daemon "m55_" 1 "callyard-daemon::m55_"
+
+  local enforce_bin_sha="0"
+  if [[ "${MILESTONE:-m5.5}" == "m5.5" ]]; then
+    enforce_bin_sha="1"
+    cargo build -q --release --locked -p callyard-cli || fail "release --locked build of callyard-cli failed"
+  fi
+  validate_m55_live_results_json "docs/evidence/M5.5/live-results.json" "docs/evidence/M5.5" "$enforce_bin_sha" "${MILESTONE:-m5.5}"
+  check_evidence_redacted
+}
+
 check_m6() {
   echo "==> [M6] Full installer, self-check, doctor, interrupted migration, retention & OTel"
   require_executed_tests callyard-telemetry "m6_telemetry_redact_" 1 "callyard-telemetry::m6_telemetry_redact_"
@@ -4664,20 +4878,23 @@ case "$MILESTONE" in
   m5)
     check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a; check_m45b; check_m5
     ;;
+  m5.5)
+    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a; check_m45b; check_m5; check_m55
+    ;;
   m6)
-    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a; check_m45b; check_m5; check_m6
+    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a; check_m45b; check_m5; check_m55; check_m6
     ;;
   m7a)
-    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a; check_m45b; check_m5; check_m6; check_m7a
+    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a; check_m45b; check_m5; check_m55; check_m6; check_m7a
     ;;
   m7b)
-    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a; check_m45b; check_m5; check_m6; check_m7a; check_m7b
+    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a; check_m45b; check_m5; check_m55; check_m6; check_m7a; check_m7b
     ;;
   m7c)
-    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a; check_m45b; check_m5; check_m6; check_m7a; check_m7b; check_m7c
+    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a; check_m45b; check_m5; check_m55; check_m6; check_m7a; check_m7b; check_m7c
     ;;
   m7d)
-    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a; check_m45b; check_m5; check_m6; check_m7a; check_m7b; check_m7c; check_m7d
+    check_m0; check_m1a; check_m1b; check_m2a; check_m2b; check_m3; check_m4; check_m45a; check_m45b; check_m5; check_m55; check_m6; check_m7a; check_m7b; check_m7c; check_m7d
     ;;
   *)
     fail "unknown milestone '$MILESTONE'"

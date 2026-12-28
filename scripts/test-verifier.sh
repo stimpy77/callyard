@@ -3149,4 +3149,182 @@ if out="$(run_verifier_fn "$M5_LEAK" "check_evidence_redacted" 2>&1)"; then
 fi
 pass_msg "M5 redaction leak rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
 
+echo "==> [M5.5] Devin CLI typed live-results.json, 6-way provenance & report reconciliation mutations"
+M55_FIX="$TMP_WORK/m55-fix"
+mkdir -p \
+  "$M55_FIX/docs/evidence/M5.5" \
+  "$M55_FIX/scripts" \
+  "$M55_FIX/target/release" \
+  "$M55_FIX/crates/callyard-harnesses/src" \
+  "$M55_FIX/adapters/devin-plugin/.devin-plugin" \
+  "$M55_FIX/adapters/devin-plugin/skills/callyard" \
+  "$M55_FIX/probes/m5.5"
+cp "$ROOT_DIR/scripts/verify-milestone.sh" "$M55_FIX/scripts/verify-milestone.sh"
+printf 'synthetic-callyard-m55-bin\n' > "$M55_FIX/target/release/callyard"
+printf '// synthetic devin.rs\n' > "$M55_FIX/crates/callyard-harnesses/src/devin.rs"
+printf '{"name":"callyard"}\n' > "$M55_FIX/adapters/devin-plugin/.devin-plugin/plugin.json"
+printf '{"hooks":{}}\n' > "$M55_FIX/adapters/devin-plugin/hooks.json"
+printf '# Callyard Skill\n' > "$M55_FIX/adapters/devin-plugin/skills/callyard/SKILL.md"
+printf '#!/usr/bin/env python3\n# synthetic probe\n' > "$M55_FIX/probes/m5.5/live-devin-qualification.py"
+chmod +x "$M55_FIX/probes/m5.5/live-devin-qualification.py"
+
+python3 - "$M55_FIX" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+fix = Path(sys.argv[1])
+def sha(rel):
+    return hashlib.sha256((fix / rel).read_bytes()).hexdigest()
+
+run_id = "m55-fixture-001"
+ts = "2026-12-28T08:00:00Z"
+prov = {
+    "run_id": run_id,
+    "timestamp_utc": ts,
+    "callyard_bin_sha256": sha("target/release/callyard"),
+    "devin_rs_sha256": sha("crates/callyard-harnesses/src/devin.rs"),
+    "devin_plugin_json_sha256": sha("adapters/devin-plugin/.devin-plugin/plugin.json"),
+    "devin_plugin_hooks_sha256": sha("adapters/devin-plugin/hooks.json"),
+    "devin_plugin_skill_sha256": sha("adapters/devin-plugin/skills/callyard/SKILL.md"),
+    "probe_script_sha256": sha("probes/m5.5/live-devin-qualification.py"),
+}
+req_bools = [
+    "plugin_installed_cleanly",
+    "plugin_zero_mcp_servers",
+    "plugin_zero_always_on_rules",
+    "daemon_down_within_150ms",
+    "daemon_zero_tcp_listening_ports",
+    "sibling_distinct_session_ids",
+    "devin_sandbox_mode_verified",
+    "devin_daemon_sock_captured",
+    "devin_tmux_host_captured",
+    "joined_both_siblings",
+    "idle_delivery_and_computed_reply_verified",
+    "sandbox_uds_tcp_decoy_write_blocked",
+    "outside_sandbox_hook_relay_verified",
+    "sibling_private_mail_acl_403_verified",
+    "busy_delivery_verified",
+    "pause_held_verified",
+    "resume_released_and_delivered",
+    "click_to_focus_verified",
+    "service_restart_recovery_verified",
+    "brb_planned_restart_ready_reply_verified",
+    "subagent_blocked_affirmatively",
+    "post_compact_recorded_epoch",
+    "post_compaction_guidance_restored_and_acked",
+    "offline_held_false_not_delivered_headlessly",
+    "offline_resume_cmd_exact",
+    "operator_devin_profile_unchanged",
+]
+obs = {k: True for k in req_bools}
+obs["daemon_down_fail_open_ms"] = {"session-start": 9.1, "pre-tool-use": 6.4}
+obs.update(prov)
+
+doc = {
+    "milestone": "M5.5",
+    "run_id": run_id,
+    "timestamp_utc": ts,
+    "overall": "pass",
+    "provenance": prov,
+    "cases": [
+        {
+            "case_id": "m55-live-devin-full-matrix",
+            "harness": "devin",
+            "version": "3000.18.13",
+            "route": "devin-daemon-acp",
+            "sandbox_mode": "sandbox",
+            "permission_mode": "autonomous",
+            "status": "pass",
+            "evidence_file": "docs/evidence/M5.5/live-devin-qualification.md",
+            "observations": obs,
+        }
+    ],
+}
+ev = fix / "docs" / "evidence" / "M5.5"
+(ev / "live-results.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+md_lines = [
+    "# M5.5 Live Empirical Qualification Report — Devin CLI (`devin`)",
+    "",
+    f"- **Run ID:** `{run_id}`",
+    f"- **Timestamp (UTC):** `{ts}`",
+    "- **Devin Version:** `3000.18.13`",
+    "- **Overall Status:** `PASS`",
+    "- **Operator Devin Profile Unchanged:** `True`",
+    f"- **Binary SHA-256 (`target/release/callyard`):** `{prov['callyard_bin_sha256']}`",
+    f"- **Adapter SHA-256 (`crates/callyard-harnesses/src/devin.rs`):** `{prov['devin_rs_sha256']}`",
+    f"- **Plugin Hooks SHA-256 (`adapters/devin-plugin/hooks.json`):** `{prov['devin_plugin_hooks_sha256']}`",
+    f"- **Probe Script SHA-256 (`probes/m5.5/live-devin-qualification.py`):** `{prov['probe_script_sha256']}`",
+    "",
+    "## Qualification Observations",
+    "",
+    "| Check | Verified |",
+    "|---|---|",
+    *[f"| `{k}` | `True` |" for k in req_bools],
+    "",
+]
+(ev / "live-devin-qualification.md").write_text("\n".join(md_lines), encoding="utf-8")
+PY
+
+run_verifier_fn "$M55_FIX" "validate_m55_live_results_json docs/evidence/M5.5/live-results.json docs/evidence/M5.5 0 m6" >/dev/null \
+  || die "complete M5.5 fixture (post-M5.5 historical mode) should have PASSED!"
+pass_msg "complete M5.5 fixture PASSED (post-M5.5 historical mode)"
+
+out="$(run_verifier_fn "$M55_FIX" "validate_m55_live_results_json docs/evidence/M5.5/live-results.json docs/evidence/M5.5 1 m5.5" 2>&1)" \
+  || die "M5.5 matching 6-way provenance fixture should have PASSED! Output: $out"
+echo "$out" | grep -Fq "M5.5 live 6-way provenance verified:" \
+  || die "M5.5 matching provenance failed to print verified line! Output: $out"
+pass_msg "M5.5 matching 6-way provenance fixture PASSED"
+
+if out="$(CALLYARD_SKIP_M55_PROVENANCE=1 run_verifier_fn "$M55_FIX" "validate_m55_live_results_json docs/evidence/M5.5/live-results.json docs/evidence/M5.5 1 m5.5" 2>&1)"; then
+  die "M5.5 CALLYARD_SKIP_M55_PROVENANCE env bypass UNEXPECTEDLY PASSED!"
+fi
+pass_msg "M5.5 env bypass rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
+
+assert_m55_mutation_fails() {
+  local name="$1"
+  local enforce_flag="$2"
+  local mut_py="$3"
+  local copy="$TMP_WORK/m55-mut-$name"
+  rm -rf "$copy"
+  cp -R "$M55_FIX" "$copy"
+  (cd "$copy" && python3 -c "$mut_py")
+  if out="$(run_verifier_fn "$copy" "validate_m55_live_results_json docs/evidence/M5.5/live-results.json docs/evidence/M5.5 $enforce_flag m5.5" 2>&1)"; then
+    die "M5.5 MUTATION '$name' UNEXPECTEDLY PASSED!"
+  fi
+  local fail_line
+  fail_line="$(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1 || true)"
+  [[ -n "$fail_line" ]] || die "M5.5 MUTATION '$name' failed without FAIL: diagnostic (output was: $out)"
+  pass_msg "M5.5 mutation rejected [$name]: $fail_line"
+}
+
+assert_m55_mutation_fails "stale-callyard-bin-sha" 1 \
+  'open("target/release/callyard","wb").write(b"rebuilt-bin\n")'
+assert_m55_mutation_fails "stale-devin-rs-sha" 1 \
+  'open("crates/callyard-harnesses/src/devin.rs","a").write("// tampered\n")'
+assert_m55_mutation_fails "stale-devin-hooks-sha" 1 \
+  'open("adapters/devin-plugin/hooks.json","w").write("{\"tampered\":true}\n")'
+assert_m55_mutation_fails "stale-probe-script-sha" 1 \
+  'open("probes/m5.5/live-devin-qualification.py","a").write("# tampered\n")'
+assert_m55_mutation_fails "subagent-blocked-false" 0 \
+  'import json; p="docs/evidence/M5.5/live-results.json"; d=json.load(open(p)); d["cases"][0]["observations"]["subagent_blocked_affirmatively"]=False; json.dump(d,open(p,"w"))'
+assert_m55_mutation_fails "offline-held-false-not-enforced" 0 \
+  'import json; p="docs/evidence/M5.5/live-results.json"; d=json.load(open(p)); d["cases"][0]["observations"]["offline_held_false_not_delivered_headlessly"]=False; json.dump(d,open(p,"w"))'
+assert_m55_mutation_fails "daemon-down-over-150ms" 0 \
+  'import json; p="docs/evidence/M5.5/live-results.json"; d=json.load(open(p)); d["cases"][0]["observations"]["daemon_down_fail_open_ms"]["pre-tool-use"]=151.0; json.dump(d,open(p,"w"))'
+assert_m55_mutation_fails "operator-profile-drifted" 0 \
+  'import json; p="docs/evidence/M5.5/live-results.json"; d=json.load(open(p)); d["cases"][0]["observations"]["operator_devin_profile_unchanged"]=False; json.dump(d,open(p,"w"))'
+assert_m55_mutation_fails "md-row-false" 0 \
+  'import pathlib; p=pathlib.Path("docs/evidence/M5.5/live-devin-qualification.md"); p.write_text(p.read_text().replace("| `subagent_blocked_affirmatively` | `True` |", "| `subagent_blocked_affirmatively` | `False` |"))'
+assert_m55_mutation_fails "md-missing-digest" 0 \
+  'import pathlib, re; p=pathlib.Path("docs/evidence/M5.5/live-devin-qualification.md"); p.write_text(re.sub(r"[0-9a-f]{64}", "0"*64, p.read_text(), count=1))'
+
+M55_LEAK="$TMP_WORK/m55-redaction-leak"
+rm -rf "$M55_LEAK"
+cp -R "$M55_FIX" "$M55_LEAK"
+printf '\nleaked path: /Users/bob/private/callyard-m55.log\n' >> "$M55_LEAK/docs/evidence/M5.5/live-devin-qualification.md"
+if out="$(run_verifier_fn "$M55_LEAK" "check_evidence_redacted" 2>&1)"; then
+  die "M5.5 unredacted personal path leak UNEXPECTEDLY PASSED!"
+fi
+pass_msg "M5.5 redaction leak rejected: $(printf '%s\n' "$out" | grep '^FAIL:' | head -n 1)"
+
 echo "==> All verifier regression tests PASSED!"

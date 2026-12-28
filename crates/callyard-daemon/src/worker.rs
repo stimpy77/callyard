@@ -598,16 +598,28 @@ impl DeliveryWorker {
                     finish_now.saturating_add(backoff),
                     finish_now,
                 );
-                // If the registered root PID exited during handoff, transition offline (`H3`).
-                if claimed.root_pid > 0 && !self.probe.is_pid_alive(claimed.root_pid) {
+                // If the registered root PID exited during handoff OR a daemon-mode `devin` TUI
+                // closed (`held=false` while shared `devin daemon` stays alive, `M5.5 M1`),
+                // detach the dead attachment so the roster and `brb` reflect offline state promptly.
+                let devin_tui_closed =
+                    claimed.harness == "devin" && reason.contains("is not held by a live TUI");
+                if (claimed.root_pid > 0 && !self.probe.is_pid_alive(claimed.root_pid))
+                    || devin_tui_closed
+                {
                     let _permit = self.barrier.acquire(&claimed.recipient_conv_id);
+                    let detach_reason = if devin_tui_closed {
+                        "devin TUI exited (daemon held=false; detected by delivery worker)"
+                            .to_string()
+                    } else {
+                        format!(
+                            "root PID {} exited (detected by delivery worker)",
+                            claimed.root_pid
+                        )
+                    };
                     let _ = self.store.detach_dead_attachment(
                         &claimed.attachment_id,
                         RestartCause::SessionReplaced,
-                        &format!(
-                            "root PID {} exited (detected by delivery worker)",
-                            claimed.root_pid
-                        ),
+                        &detach_reason,
                         finish_now,
                     );
                 }

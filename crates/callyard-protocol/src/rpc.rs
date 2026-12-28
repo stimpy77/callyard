@@ -179,6 +179,13 @@ pub fn classify_isolation(
                 IsolationBoundary::NoOsIsolationBestEffort
             }
         }
+        "devin" => {
+            if s == "sandbox" || s == "seatbelt" {
+                IsolationBoundary::OsIsolatedWriteConfined
+            } else {
+                IsolationBoundary::NoOsIsolationBestEffort
+            }
+        }
         _ => IsolationBoundary::NoOsIsolationBestEffort,
     }
 }

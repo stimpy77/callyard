@@ -12,6 +12,13 @@ use crate::{
     TerminalHost, TerminalHostKind, find_on_path,
 };
 
+/// Locale override preventing `tmux` from escaping literal `\t` format delimiters to `_` when
+/// `callyard daemon` runs under `launchd` or a minimal `C` locale (`M5.5`).
+#[cfg(target_os = "macos")]
+const TMUX_UTF8_ENV: &[(&str, &str)] = &[("LC_CTYPE", "UTF-8")];
+#[cfg(not(target_os = "macos"))]
+const TMUX_UTF8_ENV: &[(&str, &str)] = &[("LC_CTYPE", "C.UTF-8")];
+
 /// Optional host adapter for `tmux`.
 pub struct TmuxHost {
     runner: Arc<dyn CommandRunner>,
@@ -137,7 +144,10 @@ impl TerminalHost for TmuxHost {
         ]);
 
         let (workspace_id, tab_id, resolved_tty, title) =
-            match self.runner.run(&bin, &args, &[], DEFAULT_HOST_CMD_TIMEOUT) {
+            match self
+                .runner
+                .run(&bin, &args, TMUX_UTF8_ENV, DEFAULT_HOST_CMD_TIMEOUT)
+            {
                 Ok(out) if out.exit_code == 0 => {
                     let fields: Vec<&str> = out.stdout.trim().split('\t').collect();
                     let ws = fields
@@ -208,7 +218,10 @@ impl TerminalHost for TmuxHost {
             "-F".to_string(),
             "#{pane_id}\t#{pane_dead}\t#{session_id}\t#{window_id}".to_string(),
         ]);
-        let out = match self.runner.run(&bin, &args, &[], DEFAULT_HOST_CMD_TIMEOUT) {
+        let out = match self
+            .runner
+            .run(&bin, &args, TMUX_UTF8_ENV, DEFAULT_HOST_CMD_TIMEOUT)
+        {
             Ok(o) => o,
             Err(err) => {
                 return Ok(SurfaceValidity::HostUnavailable {
@@ -272,7 +285,7 @@ impl TerminalHost for TmuxHost {
             w_args.extend(["select-window".to_string(), "-t".to_string(), win.clone()]);
             let out = self
                 .runner
-                .run(&bin, &w_args, &[], DEFAULT_HOST_CMD_TIMEOUT)?;
+                .run(&bin, &w_args, TMUX_UTF8_ENV, DEFAULT_HOST_CMD_TIMEOUT)?;
             if out.exit_code != 0 {
                 return Ok(FocusOutcome::StaleSurface {
                     reason: format!("tmux select-window failed: {}", out.stderr.trim()),
@@ -288,7 +301,7 @@ impl TerminalHost for TmuxHost {
         ]);
         let out = self
             .runner
-            .run(&bin, &p_args, &[], DEFAULT_HOST_CMD_TIMEOUT)?;
+            .run(&bin, &p_args, TMUX_UTF8_ENV, DEFAULT_HOST_CMD_TIMEOUT)?;
         if out.exit_code != 0 {
             return Ok(FocusOutcome::StaleSurface {
                 reason: format!("tmux select-pane failed: {}", out.stderr.trim()),
@@ -308,7 +321,7 @@ impl TerminalHost for TmuxHost {
         let clients: Vec<(String, i64, Option<u32>)> =
             match self
                 .runner
-                .run(&bin, &lc_args, &[], DEFAULT_HOST_CMD_TIMEOUT)
+                .run(&bin, &lc_args, TMUX_UTF8_ENV, DEFAULT_HOST_CMD_TIMEOUT)
             {
                 Ok(o) if o.exit_code == 0 => o
                     .stdout
@@ -359,7 +372,7 @@ impl TerminalHost for TmuxHost {
             sw_args.push(ws.clone());
             match self
                 .runner
-                .run(&bin, &sw_args, &[], DEFAULT_HOST_CMD_TIMEOUT)
+                .run(&bin, &sw_args, TMUX_UTF8_ENV, DEFAULT_HOST_CMD_TIMEOUT)
             {
                 Ok(sw_out) if sw_out.exit_code == 0 => {
                     if clients.len() > 1 {
@@ -413,7 +426,7 @@ impl TerminalHost for TmuxHost {
         ]);
         let out = self
             .runner
-            .run(&bin, &lc_args, &[], DEFAULT_HOST_CMD_TIMEOUT)
+            .run(&bin, &lc_args, TMUX_UTF8_ENV, DEFAULT_HOST_CMD_TIMEOUT)
             .ok()?;
         if out.exit_code != 0 {
             return None;
@@ -488,7 +501,10 @@ impl TerminalHost for TmuxHost {
             "-F".to_string(),
             "#{pane_id}\t#{pane_dead}".to_string(),
         ]);
-        let out = match self.runner.run(&bin, &args, &[], DEFAULT_HOST_CMD_TIMEOUT) {
+        let out = match self
+            .runner
+            .run(&bin, &args, TMUX_UTF8_ENV, DEFAULT_HOST_CMD_TIMEOUT)
+        {
             Ok(o) if o.exit_code == 0 => o,
             Ok(o) => {
                 // Re-check recorded server PID: if still alive, non-zero exit is transient and

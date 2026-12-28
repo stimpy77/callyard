@@ -59,8 +59,9 @@ pub const KNOWN_TERMINAL_BUNDLE_IDS: &[&str] = &[
 
 /// Non-GUI harness/shell/server process names that must NEVER be targeted as a GUI window PID.
 const NON_GUI_PROCESS_NAMES: &[&str] = &[
-    "claude", "codex", "agy", "pi", "omp", "opencode", "tmux", "zsh", "bash", "sh", "fish", "nu",
-    "node", "bun", "python", "python3", "ruby", "login", "sshd", "rex", "cmux-tui", "acpmux",
+    "claude", "codex", "agy", "pi", "omp", "opencode", "devin", "tmux", "zsh", "bash", "sh",
+    "fish", "nu", "node", "bun", "python", "python3", "ruby", "login", "sshd", "rex", "cmux-tui",
+    "acpmux",
 ];
 
 /// Canonical top-left global desktop rectangle (points).

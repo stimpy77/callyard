@@ -1927,8 +1927,9 @@ impl Broker {
                     .get_active_attachment_by_native(&harness_lower, native_session_id)
                     .map_err(store_to_rpc_err)?;
                 // Refuse unauthorized takeover of a live attachment owned by a different still-alive
-                // harness process (`C2`), while permitting resume if the old PID exited or was reused
-                // by a non-harness process after reboot (`Medium 5`).
+                // harness process (`C2`), while permitting resume if the old PID exited, was reused
+                // by a non-harness process after reboot (`Medium 5`), or is a closed `devin` TUI
+                // whose shared daemon now reports `held=false` (`M5.5 M1`).
                 let allow_takeover = is_outside_op
                     || match existing.as_ref() {
                         None => true,
@@ -1938,6 +1939,8 @@ impl Broker {
                                 || !self
                                     .probe
                                     .verify_harness_executable(old.root_pid, &old.harness)
+                                || (old.harness == "devin"
+                                    && devin_attachment_not_held_by_daemon(old))
                         }
                     };
                 let mut clean_meta = endpoint_meta.clone();
@@ -9405,10 +9408,10 @@ impl Broker {
                     ));
                 }
                 let harness_lc = claim.harness.as_deref().unwrap_or("").to_ascii_lowercase();
-                if !matches!(harness_lc.as_str(), "codex" | "agy") {
+                if !matches!(harness_lc.as_str(), "codex" | "agy" | "devin") {
                     return Err(RpcError::new(
                         ErrorCode::Forbidden,
-                        "hook.sock member relay is restricted to Codex/agy outside-sandbox hooks (Claude must use single-use call tickets on broker.sock)",
+                        "hook.sock member relay is restricted to Codex/agy/devin outside-sandbox hooks (Claude must use single-use call tickets on broker.sock)",
                     ));
                 }
                 let sid = claim.native_session_id.as_deref().ok_or_else(|| {
@@ -9518,6 +9521,15 @@ impl Broker {
                 "peer PID does not match registered root ancestry",
             ));
         }
+        if !is_outside_op
+            && harness.eq_ignore_ascii_case("devin")
+            && !self.probe.verify_devin_hook_parent(att.root_pid, peer.pid)
+        {
+            return Err(RpcError::new(
+                ErrorCode::Forbidden,
+                "devin hook.sock caller must be a direct devin hook process, not an exec shell script",
+            ));
+        }
         Ok(att)
     }
 
@@ -9543,6 +9555,35 @@ impl Broker {
                 harness: att.harness.clone(),
             })
         }
+    }
+}
+
+/// Returns `true` when an existing `devin` attachment points to a daemon socket that explicitly
+/// reports `held == false` (or no longer exists), allowing a resumed `devin -r <sid>` session
+/// (e.g. in-process with a different PID) to take over cleanly (`M5.5 M1`).
+fn devin_attachment_not_held_by_daemon(old: &AttachmentRecord) -> bool {
+    let Some(sock_str) = old
+        .endpoint_meta
+        .get("devin_daemon_sock")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let sock_path = std::path::Path::new(sock_str);
+    let timeout = Duration::from_millis(500);
+    let deadline = Instant::now() + timeout;
+    let Ok(mut client) = callyard_harnesses::devin::DevinAcpClient::connect(sock_path, timeout)
+    else {
+        return !sock_path.exists();
+    };
+    if client.initialize(deadline).is_err() {
+        return false;
+    }
+    match client.session_held_status(&old.native_session_id, deadline) {
+        Ok((_, held, _)) => !held,
+        Err(_) => false,
     }
 }
 

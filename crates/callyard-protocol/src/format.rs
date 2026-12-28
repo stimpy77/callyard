@@ -538,6 +538,7 @@ pub fn format_safe_resume_cmd(harness: &str, native_id: &str) -> String {
         "pi" => format!("pi --session {quoted_id}"),
         "omp" => format!("omp --resume {quoted_id}"),
         "opencode" => format!("opencode --session {quoted_id}"),
+        "devin" => format!("devin -r {quoted_id}"),
         other => format!("{other} resume {quoted_id}"),
     }
 }

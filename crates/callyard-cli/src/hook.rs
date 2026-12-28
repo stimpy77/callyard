@@ -30,6 +30,7 @@ use callyard_daemon::{
     find_harness_ancestor_pid, process_cmdline, process_start_time_secs, verify_client_endpoint,
 };
 use callyard_harnesses::HOOK_BUDGET_MS;
+use callyard_harnesses::STANDING_GUIDANCE;
 use callyard_harnesses::agy::{
     AgentApiRunOutcome, AgyHookInput, AgyPreToolDecision, AgySlashParse, AgySourceMetadata,
     DEFAULT_AGY_PUSH_TIMEOUT, agy_deny_output, agy_inject_ticket_output, agy_preinvocation_output,
@@ -46,6 +47,11 @@ use callyard_harnesses::claude::{
 use callyard_harnesses::codex::{
     CodexHookInput, CodexPreToolDecision, classify_codex_pre_tool_use, codex_deny_output,
     codex_relay_output,
+};
+use callyard_harnesses::devin::{
+    DevinHookInput, DevinPreToolDecision, classify_devin_pre_tool_use,
+    devin_additional_context_output, devin_deny_output, devin_relay_updated_input_output,
+    verify_devin_daemon_socket,
 };
 use callyard_protocol::{
     CallerClaim, ErrorCode, PluginAckRequest, PluginOutboundEvent, RpcMethod, RpcRequest,
@@ -138,16 +144,52 @@ pub fn run_hook(harness: &str, event: &str, stdout: &mut impl Write) -> ExitCode
 
     let raw_stdin = read_bounded_stdin_with_deadline(deadline);
 
+    let mut post_flush_devin_ack: Option<(String, i64, i64)> = None;
     let (outcome_tag, out_json) = match harness.to_ascii_lowercase().as_str() {
         "claude" => handle_claude_hook(event, &raw_stdin, deadline),
         "codex" => handle_codex_hook(event, &raw_stdin, deadline),
         "agy" => handle_agy_hook(event, &raw_stdin, deadline),
+        "devin" => {
+            let (tag, json, pending_ack) = handle_devin_hook(event, &raw_stdin, deadline);
+            post_flush_devin_ack = pending_ack;
+            (tag, json)
+        }
         _ => ("unknown_harness", serde_json::json!({})),
     };
 
     let text = serde_json::to_string(&out_json).unwrap_or_else(|_| "{}".to_string());
-    let _ = writeln!(stdout, "{text}");
-    let _ = stdout.flush();
+    let flush_ok = writeln!(stdout, "{text}").is_ok() && stdout.flush().is_ok();
+
+    // `L1`: Acknowledge Devin `UserPromptSubmit` additionalContext guidance ONLY AFTER the JSON
+    // payload has been written & flushed to stdout so a crash before flush never loses guidance.
+    if flush_ok && let Some((sid, compaction_epoch, membership_epoch)) = post_flush_devin_ack {
+        let client = BrokerClient::for_hook_from_env();
+        let ack_req = RpcRequest::new(
+            None,
+            CallerClaim {
+                harness: Some("devin".to_string()),
+                native_session_id: Some(sid),
+                ..CallerClaim::default()
+            },
+            RpcMethod::AckGuidance {
+                harness: "devin".to_string(),
+                native_session_id: String::new(),
+                attachment_id: String::new(),
+                epoch: compaction_epoch,
+                membership_epoch,
+            },
+        );
+        let mut ack_req = ack_req;
+        if let RpcMethod::AckGuidance {
+            ref mut native_session_id,
+            ..
+        } = ack_req.method
+            && let Some(s) = ack_req.caller.native_session_id.clone()
+        {
+            *native_session_id = s;
+        }
+        let _ = client.call_within_deadline(&ack_req, deadline);
+    }
 
     let hook_cid = extract_timing_cid(&raw_stdin);
     maybe_log_hook_timing(
@@ -157,6 +199,11 @@ pub fn run_hook(harness: &str, event: &str, stdout: &mut impl Write) -> ExitCode
         started.elapsed(),
         hook_cid.as_deref(),
     );
+    if harness.eq_ignore_ascii_case("devin")
+        && matches!(outcome_tag, "denied" | "subagent_denied" | "parse_rejected")
+    {
+        return ExitCode::from(2);
+    }
     ExitCode::SUCCESS
 }
 
@@ -818,6 +865,721 @@ fn codex_endpoint_meta() -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct DevinLocalState {
+    #[serde(default)]
+    active_subagents: Vec<String>,
+    #[serde(default)]
+    active_background_subagents: Vec<String>,
+    #[serde(default)]
+    last_compact_turn_id: Option<String>,
+}
+
+fn devin_state_file_path(sid: &str) -> Option<PathBuf> {
+    let rt_dir = env::var("CALLYARD_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map_or_else(default_runtime_dir, PathBuf::from);
+    let _ = ensure_socket_dir(&rt_dir).ok()?;
+    let digest = sha256_hex(sid.as_bytes());
+    let short = &digest[..16];
+    Some(rt_dir.join(format!("devin-state-{short}.json")))
+}
+
+/// Exclusive `flock` guard protecting concurrent read-modify-write of a session's `DevinLocalState`
+/// (`M5.5 H2`).
+struct DevinStateLock {
+    file: fs::File,
+}
+
+impl Drop for DevinStateLock {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+fn lock_devin_local_state(sid: &str) -> Result<DevinStateLock, ()> {
+    let path = devin_state_file_path(sid).ok_or(())?;
+    let lock_path = path.with_extension("lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .map_err(|_| ())?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(());
+    }
+    Ok(DevinStateLock { file })
+}
+
+/// Loads `DevinLocalState` strictly: returns `Ok(default)` ONLY when the state file does not yet
+/// exist (`NotFound`), and returns `Err(())` on I/O or JSON corruption so `PreToolUse` fails
+/// closed (`M5.5 H2`).
+fn load_devin_local_state_checked(sid: &str) -> Result<DevinLocalState, ()> {
+    let path = devin_state_file_path(sid).ok_or(())?;
+    let mut f = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(DevinLocalState::default()),
+        Err(_) => return Err(()),
+    };
+    let mut raw = String::new();
+    f.read_to_string(&mut raw).map_err(|_| ())?;
+    serde_json::from_str(&raw).map_err(|_| ())
+}
+
+fn save_devin_local_state_checked(sid: &str, st: &DevinLocalState) -> Result<(), ()> {
+    let path = devin_state_file_path(sid).ok_or(())?;
+    let bytes = serde_json::to_vec(st).map_err(|_| ())?;
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .map_err(|_| ())?;
+    if f.write_all(&bytes).is_ok() && fs::rename(&tmp, &path).is_ok() {
+        Ok(())
+    } else {
+        let _ = fs::remove_file(&tmp);
+        Err(())
+    }
+}
+
+fn remove_devin_local_state(sid: &str) {
+    if let Some(path) = devin_state_file_path(sid) {
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("lock"));
+    }
+}
+
+fn devin_permission_mode_for_input(input: &DevinHookInput) -> String {
+    input
+        .permission_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            env::var("DEVIN_PERMISSION_MODE")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "normal".to_string())
+}
+
+fn devin_daemon_sock_path() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("CALLYARD_DEVIN_DAEMON_SOCK")
+        && !explicit.trim().is_empty()
+    {
+        return Some(PathBuf::from(explicit));
+    }
+    let data_home = env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var("HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|h| PathBuf::from(h).join(".local/share"))
+        })?;
+    Some(data_home.join("devin/cli/daemon/daemon.sock"))
+}
+
+fn devin_endpoint_meta(cwd: &str) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "cwd".to_string(),
+        serde_json::Value::String(cwd.to_string()),
+    );
+    if let Some(sock) = devin_daemon_sock_path()
+        && verify_devin_daemon_socket(&sock).is_ok()
+    {
+        map.insert(
+            "devin_daemon_sock".to_string(),
+            serde_json::Value::String(sock.to_string_lossy().into_owned()),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
+fn handle_devin_hook(
+    event: &str,
+    raw_stdin: &str,
+    deadline: Instant,
+) -> (&'static str, serde_json::Value, Option<(String, i64, i64)>) {
+    let client = BrokerClient::for_hook_from_env();
+    handle_devin_hook_with_client(event, raw_stdin, deadline, &client)
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_devin_hook_with_client(
+    event: &str,
+    raw_stdin: &str,
+    deadline: Instant,
+    hook_client: &BrokerClient,
+) -> (&'static str, serde_json::Value, Option<(String, i64, i64)>) {
+    let input: DevinHookInput = serde_json::from_str(raw_stdin).unwrap_or_default();
+    let Some(sid) = input
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return ("no_sid", serde_json::json!({}), None);
+    };
+
+    let cwd = input
+        .cwd
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            env::var("DEVIN_PROJECT_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| {
+            env::current_dir()
+                .map_or_else(|_| ".".to_string(), |p| p.to_string_lossy().into_owned())
+        });
+    let endpoint_meta = devin_endpoint_meta(&cwd);
+    let perm_mode = devin_permission_mode_for_input(&input);
+
+    match event.to_ascii_lowercase().as_str() {
+        "session-start" => {
+            if input.has_explicit_subagent_id() {
+                return ("subagent_ignored", serde_json::json!({}), None);
+            }
+            // `L3`: Clear any stale subagent tracking left by an earlier crash mid-subagent.
+            if let Ok(_guard) = lock_devin_local_state(sid) {
+                let mut st = load_devin_local_state_checked(sid).unwrap_or_default();
+                if !st.active_subagents.is_empty() || !st.active_background_subagents.is_empty() {
+                    st.active_subagents.clear();
+                    st.active_background_subagents.clear();
+                    let _ = save_devin_local_state_checked(sid, &st);
+                }
+            }
+            let _ = register_on_hook_client(
+                hook_client,
+                "devin",
+                sid,
+                &cwd,
+                &perm_mode,
+                input.model.as_deref(),
+                endpoint_meta,
+                Some("startup"),
+                None,
+                deadline,
+            );
+            ("session_start", serde_json::json!({}), None)
+        }
+        "session-end" => {
+            if input.has_explicit_subagent_id() {
+                return ("subagent_ignored", serde_json::json!({}), None);
+            }
+            remove_devin_local_state(sid);
+            let reason = input
+                .reason
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("other")
+                .to_string();
+            let root_pid =
+                find_harness_ancestor_pid(current_ppid(), "devin").unwrap_or_else(current_ppid);
+            let req = RpcRequest::new(
+                None,
+                CallerClaim {
+                    harness: Some("devin".to_string()),
+                    native_session_id: Some(sid.to_string()),
+                    ..CallerClaim::default()
+                },
+                RpcMethod::SessionEnd {
+                    harness: "devin".to_string(),
+                    native_session_id: sid.to_string(),
+                    reason,
+                    root_pid,
+                    agent_id: input.agent_id.clone(),
+                },
+            );
+            let _ = hook_client.call_within_deadline(&req, deadline);
+            ("session_end", serde_json::json!({}), None)
+        }
+        "user-prompt-submit" => {
+            if input.has_explicit_subagent_id() {
+                return ("subagent_ignored", serde_json::json!({}), None);
+            }
+            let prompt_text = input.prompt.as_deref().unwrap_or("");
+            let mut observed_delivery = false;
+            if let Some((short_id, envelope_sha256)) = extract_incoming_envelope_sha256(prompt_text)
+            {
+                let corr = input
+                    .prompt_id
+                    .clone()
+                    .unwrap_or_else(|| format!("devin-ups-{}", Uuid::now_v7().simple()));
+                let obs_req = RpcRequest::new(
+                    None,
+                    CallerClaim {
+                        harness: Some("devin".to_string()),
+                        native_session_id: Some(sid.to_string()),
+                        ..CallerClaim::default()
+                    },
+                    RpcMethod::ObservePrompt {
+                        harness: "devin".to_string(),
+                        native_session_id: sid.to_string(),
+                        short_id,
+                        envelope_sha256,
+                        native_corr_id: corr,
+                    },
+                );
+                if let Ok(RpcResult::PromptObserved {
+                    resolved_delivery_id: Some(_),
+                    ..
+                }) = hook_client.call_within_deadline(&obs_req, deadline)
+                {
+                    observed_delivery = true;
+                }
+            }
+
+            let state_req = RpcRequest::new(
+                None,
+                CallerClaim {
+                    harness: Some("devin".to_string()),
+                    native_session_id: Some(sid.to_string()),
+                    ..CallerClaim::default()
+                },
+                RpcMethod::ReportAttachmentState {
+                    harness: "devin".to_string(),
+                    native_session_id: sid.to_string(),
+                    attachment_id: None,
+                    state: "working".to_string(),
+                    agent_id: input.agent_id.clone(),
+                },
+            );
+            let _ = hook_client.call_within_deadline(&state_req, deadline);
+
+            let has_inline_guidance =
+                prompt_text.contains("Callyard standing guidance (post-compaction reminder):");
+            if has_inline_guidance && observed_delivery {
+                // `H3`: If ACP delivery settled `Unknown` before `ObservePrompt` promoted it,
+                // acknowledge the already-prepended guidance here so Mail #2 does not re-prepend it.
+                let chk_req = RpcRequest::new(
+                    None,
+                    CallerClaim {
+                        harness: Some("devin".to_string()),
+                        native_session_id: Some(sid.to_string()),
+                        ..CallerClaim::default()
+                    },
+                    RpcMethod::CheckGuidance {
+                        harness: "devin".to_string(),
+                        native_session_id: sid.to_string(),
+                        attachment_id: String::new(),
+                    },
+                );
+                if let Ok(RpcResult::GuidanceCheck {
+                    restore_guidance: true,
+                    compaction_epoch,
+                    membership_epoch,
+                    ..
+                }) = hook_client.call_within_deadline(&chk_req, deadline)
+                {
+                    let ack_req = RpcRequest::new(
+                        None,
+                        CallerClaim {
+                            harness: Some("devin".to_string()),
+                            native_session_id: Some(sid.to_string()),
+                            ..CallerClaim::default()
+                        },
+                        RpcMethod::AckGuidance {
+                            harness: "devin".to_string(),
+                            native_session_id: sid.to_string(),
+                            attachment_id: String::new(),
+                            epoch: compaction_epoch,
+                            membership_epoch,
+                        },
+                    );
+                    let _ = hook_client.call_within_deadline(&ack_req, deadline);
+                }
+            } else if !has_inline_guidance {
+                // If guidance is pending on a manual turn, inject via `additionalContext` and
+                // defer `AckGuidance` until AFTER hook stdout flushes (`L1`).
+                let chk_req = RpcRequest::new(
+                    None,
+                    CallerClaim {
+                        harness: Some("devin".to_string()),
+                        native_session_id: Some(sid.to_string()),
+                        ..CallerClaim::default()
+                    },
+                    RpcMethod::CheckGuidance {
+                        harness: "devin".to_string(),
+                        native_session_id: sid.to_string(),
+                        attachment_id: String::new(),
+                    },
+                );
+                if let Ok(RpcResult::GuidanceCheck {
+                    restore_guidance: true,
+                    compaction_epoch,
+                    membership_epoch,
+                    guidance_text,
+                    ..
+                }) = hook_client.call_within_deadline(&chk_req, deadline)
+                {
+                    let g = guidance_text
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(STANDING_GUIDANCE);
+                    return (
+                        "ups_guidance",
+                        devin_additional_context_output("UserPromptSubmit", g),
+                        Some((sid.to_string(), compaction_epoch, membership_epoch)),
+                    );
+                }
+            }
+            ("user_prompt_submit", serde_json::json!({}), None)
+        }
+        "pre-tool-use" => {
+            let lock_res = lock_devin_local_state(sid);
+            let state_res = lock_res
+                .as_ref()
+                .ok()
+                .and_then(|_| load_devin_local_state_checked(sid).ok());
+            // `H2`: Fail closed if state lock/read/parse failed so corruption cannot bypass subagent denial.
+            let subagent_active = match &state_res {
+                Some(st) => {
+                    !st.active_subagents.is_empty() || !st.active_background_subagents.is_empty()
+                }
+                None => true,
+            };
+            let self_bin = env::current_exe().ok();
+            match classify_devin_pre_tool_use(&input, subagent_active, self_bin.as_deref()) {
+                DevinPreToolDecision::Ignore => ("ignored", serde_json::json!({}), None),
+                DevinPreToolDecision::TrackSubagentStart {
+                    tool_use_id,
+                    is_background,
+                } => {
+                    if let (Ok(_guard), Some(mut st)) = (lock_res, state_res) {
+                        let list = if is_background {
+                            &mut st.active_background_subagents
+                        } else {
+                            &mut st.active_subagents
+                        };
+                        if !list.contains(&tool_use_id) {
+                            list.push(tool_use_id);
+                            if list.len() > 32 {
+                                list.remove(0);
+                            }
+                            if save_devin_local_state_checked(sid, &st).is_err() {
+                                return (
+                                    "subagent_state_err",
+                                    devin_deny_output(
+                                        "callyard: failed to persist subagent state (fail-closed)",
+                                    ),
+                                    None,
+                                );
+                            }
+                        }
+                    } else {
+                        return (
+                            "subagent_state_err",
+                            devin_deny_output(
+                                "callyard: failed to lock/load subagent state (fail-closed)",
+                            ),
+                            None,
+                        );
+                    }
+                    ("subagent_tracked", serde_json::json!({}), None)
+                }
+                DevinPreToolDecision::Deny { reason } => {
+                    let tag = if subagent_active || input.has_explicit_subagent_id() {
+                        "subagent_denied"
+                    } else {
+                        "denied"
+                    };
+                    (tag, devin_deny_output(&reason), None)
+                }
+                DevinPreToolDecision::RelayRootCommand { argv } => {
+                    drop(lock_res);
+                    let (mutating, method) = match parse_relayed_callyard_argv(&argv) {
+                        Ok(m) => m,
+                        Err(msg) => return ("parse_rejected", devin_deny_output(&msg), None),
+                    };
+
+                    let op_id = mutating.then(|| format!("op-{}", Uuid::now_v7().simple()));
+                    let tool_use_id = input
+                        .tool_use_id
+                        .clone()
+                        .unwrap_or_else(|| format!("tu-{}", Uuid::now_v7().simple()));
+                    let req = RpcRequest::new(
+                        op_id,
+                        CallerClaim {
+                            harness: Some("devin".to_string()),
+                            native_session_id: Some(sid.to_string()),
+                            tool_use_id: Some(tool_use_id),
+                            ..CallerClaim::default()
+                        },
+                        method,
+                    );
+
+                    let mut res = hook_client.call_within_deadline(&req, deadline);
+                    if matches!(
+                        &res,
+                        Err(ClientError::Broker(err)) if err.code == ErrorCode::StaleAttachment
+                    ) {
+                        if let Err(reg_err) = register_on_hook_client(
+                            hook_client,
+                            "devin",
+                            sid,
+                            &cwd,
+                            &perm_mode,
+                            input.model.as_deref(),
+                            endpoint_meta,
+                            Some("startup"),
+                            None,
+                            deadline,
+                        ) {
+                            return (
+                                "reg_failed",
+                                devin_relay_updated_input_output(
+                                    input.tool_input.as_ref(),
+                                    &format!(
+                                        "callyard relay failed (session registration): {reg_err}"
+                                    ),
+                                    false,
+                                ),
+                                None,
+                            );
+                        }
+                        res = hook_client.call_within_deadline(&req, deadline);
+                    }
+
+                    match res {
+                        Ok(val) => (
+                            "relayed",
+                            devin_relay_updated_input_output(
+                                input.tool_input.as_ref(),
+                                &crate::format_rpc_result(&val),
+                                true,
+                            ),
+                            None,
+                        ),
+                        Err(err) => (
+                            "relay_error",
+                            devin_relay_updated_input_output(
+                                input.tool_input.as_ref(),
+                                &err.to_string(),
+                                false,
+                            ),
+                            None,
+                        ),
+                    }
+                }
+            }
+        }
+        "post-tool-use" => {
+            let tool_name = input
+                .tool_name
+                .as_deref()
+                .map_or("", str::trim)
+                .to_ascii_lowercase();
+            if tool_name == "run_subagent" {
+                if let Ok(_guard) = lock_devin_local_state(sid)
+                    && let Ok(mut st) = load_devin_local_state_checked(sid)
+                {
+                    // `H2`: Only remove the exact matching foreground `tool_use_id`; NEVER pop an
+                    // unrelated subagent's entry and NEVER clear `active_background_subagents` here.
+                    if let Some(tid) = input
+                        .tool_use_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let before = st.active_subagents.len();
+                        st.active_subagents.retain(|x| x != tid);
+                        if st.active_subagents.len() != before {
+                            let _ = save_devin_local_state_checked(sid, &st);
+                        }
+                    } else if st.active_subagents.iter().any(|x| x == "run_subagent") {
+                        st.active_subagents.retain(|x| x != "run_subagent");
+                        let _ = save_devin_local_state_checked(sid, &st);
+                    }
+                }
+                return ("subagent_ended", serde_json::json!({}), None);
+            }
+            if input.has_explicit_subagent_id() {
+                return ("subagent_ignored", serde_json::json!({}), None);
+            }
+            let subagent_active = lock_devin_local_state(sid)
+                .ok()
+                .and_then(|_g| load_devin_local_state_checked(sid).ok())
+                .is_none_or(|st| {
+                    !st.active_subagents.is_empty() || !st.active_background_subagents.is_empty()
+                });
+            if subagent_active {
+                return ("subagent_tool_ignored", serde_json::json!({}), None);
+            }
+            if !matches!(tool_name.as_str(), "exec" | "bash" | "shell") {
+                return ("ignored", serde_json::json!({}), None);
+            }
+            let actual_outcome = extract_post_tool_outcome(raw_stdin);
+            let method = if let Some(tid) = input
+                .tool_use_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                RpcMethod::CorrelateToolResult {
+                    harness: "devin".to_string(),
+                    native_session_id: sid.to_string(),
+                    attachment_id: None,
+                    tool_use_id: tid.to_string(),
+                    outcome: actual_outcome,
+                    state: "working".to_string(),
+                    agent_id: input.agent_id.clone(),
+                }
+            } else {
+                RpcMethod::ReportAttachmentState {
+                    harness: "devin".to_string(),
+                    native_session_id: sid.to_string(),
+                    attachment_id: None,
+                    state: "working".to_string(),
+                    agent_id: input.agent_id.clone(),
+                }
+            };
+            let req = RpcRequest::new(
+                None,
+                CallerClaim {
+                    harness: Some("devin".to_string()),
+                    native_session_id: Some(sid.to_string()),
+                    ..CallerClaim::default()
+                },
+                method,
+            );
+            let _ = hook_client.call_within_deadline(&req, deadline);
+            ("post_tool_working", serde_json::json!({}), None)
+        }
+        "subagent-stop" => {
+            if let Ok(_guard) = lock_devin_local_state(sid)
+                && let Ok(mut st) = load_devin_local_state_checked(sid)
+            {
+                let maybe_id = input
+                    .tool_use_id
+                    .as_deref()
+                    .or(input.subagent_id.as_deref())
+                    .or(input.agent_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(id) = maybe_id {
+                    let before_bg = st.active_background_subagents.len();
+                    st.active_background_subagents.retain(|x| x != id);
+                    st.active_subagents.retain(|x| x != id);
+                    // If `SubagentStop` sends a subagent UUID rather than the launch `tool_use_id`,
+                    // pop one background entry cleanly.
+                    if st.active_background_subagents.len() == before_bg
+                        && !st.active_background_subagents.is_empty()
+                    {
+                        st.active_background_subagents.remove(0);
+                    }
+                } else if !st.active_background_subagents.is_empty() {
+                    st.active_background_subagents.remove(0);
+                }
+                let _ = save_devin_local_state_checked(sid, &st);
+            }
+            ("subagent_stop", serde_json::json!({}), None)
+        }
+        "stop" => {
+            if input.has_explicit_subagent_id() {
+                return ("subagent_ignored", serde_json::json!({}), None);
+            }
+            // Clear foreground `active_subagents` at turn boundary, while preserving any
+            // `active_background_subagents` until `SubagentStop` (`M5.5 H2`).
+            if let Ok(_guard) = lock_devin_local_state(sid)
+                && let Ok(mut st) = load_devin_local_state_checked(sid)
+                && !st.active_subagents.is_empty()
+            {
+                st.active_subagents.clear();
+                let _ = save_devin_local_state_checked(sid, &st);
+            }
+            let req = RpcRequest::new(
+                None,
+                CallerClaim {
+                    harness: Some("devin".to_string()),
+                    native_session_id: Some(sid.to_string()),
+                    ..CallerClaim::default()
+                },
+                RpcMethod::ReportAttachmentState {
+                    harness: "devin".to_string(),
+                    native_session_id: sid.to_string(),
+                    attachment_id: None,
+                    state: "idle".to_string(),
+                    agent_id: input.agent_id.clone(),
+                },
+            );
+            let _ = hook_client.call_within_deadline(&req, deadline);
+            ("stop_idle", serde_json::json!({}), None)
+        }
+        "pre-compact" => ("pre_compact", serde_json::json!({}), None),
+        "post-compact" => {
+            if input.has_explicit_subagent_id() {
+                return ("subagent_ignored", serde_json::json!({}), None);
+            }
+            let turn_id = input
+                .turn_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let deduped = lock_devin_local_state(sid)
+                .ok()
+                .and_then(|_g| load_devin_local_state_checked(sid).ok())
+                .is_some_and(|st| turn_id.is_some() && st.last_compact_turn_id == turn_id);
+            if deduped {
+                return ("post_compact_deduped", serde_json::json!({}), None);
+            }
+            let req = RpcRequest::new(
+                None,
+                CallerClaim {
+                    harness: Some("devin".to_string()),
+                    native_session_id: Some(sid.to_string()),
+                    ..CallerClaim::default()
+                },
+                RpcMethod::RecordCompaction {
+                    harness: "devin".to_string(),
+                    native_session_id: sid.to_string(),
+                    attachment_id: None,
+                    agent_id: input.agent_id.clone(),
+                },
+            );
+            if hook_client.call_within_deadline(&req, deadline).is_ok() {
+                if turn_id.is_some()
+                    && let Ok(_guard) = lock_devin_local_state(sid)
+                    && let Ok(mut st) = load_devin_local_state_checked(sid)
+                {
+                    st.last_compact_turn_id = turn_id;
+                    let _ = save_devin_local_state_checked(sid, &st);
+                }
+                ("post_compact", serde_json::json!({}), None)
+            } else {
+                ("post_compact_failed", serde_json::json!({}), None)
+            }
+        }
+        _ => ("unknown_event", serde_json::json!({}), None),
+    }
+}
+
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct AgyLocalState {
@@ -995,7 +1757,6 @@ fn agy_endpoint_meta(input: &AgyHookInput) -> serde_json::Value {
     }
     serde_json::Value::Object(map)
 }
-
 fn handle_agy_hook(
     event: &str,
     raw_stdin: &str,
@@ -2556,6 +3317,38 @@ fn derive_real_sandbox_and_permission(
     let codex_sandbox_env = env::var("CODEX_SANDBOX")
         .ok()
         .filter(|s| !s.trim().is_empty());
+
+    if harness == "devin" {
+        // `M4`: Rely on per-session `DEVIN_SANDBOX` env var (set by Devin for hooks in both daemon
+        // and in-process modes). Only inspect `cmdline` when `root_pid` is an in-process `devin`
+        // (NOT `devin daemon`) and `--sandbox` appears as a CLI flag before `--` or prompt args.
+        let env_sandbox =
+            env::var("DEVIN_SANDBOX").is_ok_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+        let cli_sandbox = !env_sandbox
+            && env::var("DEVIN_SANDBOX").is_err()
+            && cmdline.as_deref().is_some_and(|c| {
+                let toks: Vec<&str> = c.split_whitespace().collect();
+                let is_daemon = toks.get(1).copied() == Some("daemon");
+                if is_daemon {
+                    return false;
+                }
+                for tok in toks.iter().skip(1) {
+                    if *tok == "--" || !tok.starts_with('-') {
+                        break;
+                    }
+                    if *tok == "--sandbox" {
+                        return true;
+                    }
+                }
+                false
+            });
+        let sb = if env_sandbox || cli_sandbox {
+            "sandbox".to_string()
+        } else {
+            "default".to_string()
+        };
+        return (sb, hook_permission_mode.to_string());
+    }
 
     derive_sandbox_and_permission_from_inputs(
         harness,

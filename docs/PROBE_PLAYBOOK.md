@@ -1,15 +1,23 @@
 # Callyard Harness Qualification & Re-Evaluation Playbook
 
-Coding-agent harnesses evolve quickly (Claude Code, Codex, `agy`, `pi`, `omp`, OpenCode, `cmux`), and new significantly adopted harnesses enter the ecosystem regularly. Callyard treats harness behavior as **empirically verified facts**, never assumptions: every critical capability has a rerunnable probe under [`probes/`](../probes/) backed by machine-checked JSON verdicts under [`docs/evidence/`](evidence/) and numbered ADRs under [`docs/adr/`](adr/).
+Coding-agent harnesses evolve quickly (Claude Code, Codex, `agy`, `pi`, `omp`, OpenCode, Devin CLI `devin`, `cmux`), and new significantly adopted harnesses enter the ecosystem regularly. Callyard treats harness behavior as **empirically verified facts**, never assumptions: every critical capability has a rerunnable probe under [`probes/`](../probes/) backed by machine-checked JSON verdicts under [`docs/evidence/`](evidence/) and numbered ADRs under [`docs/adr/`](adr/).
 
 ## 1. Re-Qualification Cadence
 
 Re-run the relevant probe suites on **either** trigger:
 1. **Calendar cadence:** Every **2–3 months**, even if no bugs were reported (catches silent sandbox, flag, hook, or permission-mode drift).
 2. **Event-driven trigger:**
-   - Any minor/major upgrade of a supported harness (`claude`, `codex`, `agy`, `pi`, `omp`, `opencode`) or terminal host (`cmux`, `tmux`).
+   - Any minor/major upgrade of a supported harness (`claude`, `codex`, `agy`, `pi`, `omp`, `opencode`, `devin`) or terminal host (`cmux`, `tmux`).
    - Any macOS / Linux / Windows OS upgrade affecting Seatbelt, `AF_UNIX`, `launchd`, or `UNUserNotificationCenter`.
-   - Before cutting a milestone tag that depends on harness behavior (`M2a`, `M2b`, `M3`, `M4`, `M5`, `M6`, `M7`).
+   - Before cutting a milestone tag that depends on harness behavior (`M2a`, `M2b`, `M3`, `M4`, `M5`, `M5.5`, `M6`, `M7`).
+
+### Rerunning the `M5.5` Devin CLI Live Qualification Suite
+```sh
+# Isolated XDG_DATA_HOME/XDG_CONFIG_HOME/XDG_CACHE_HOME live Devin CLI qualification (zero mutation to ~/.config/devin or ~/.local/share/devin)
+python3 -B -u ./probes/m5.5/live-devin-qualification.py
+./scripts/verify-milestone.sh m5.5
+/bin/bash ./scripts/test-verifier.sh
+```
 
 ### Rerunning the `M5` Full 6-Harness Live Qualification Suite
 ```sh
