@@ -220,6 +220,10 @@ pub enum ActionClass {
     /// `install`/`dev-install`/`uninstall`, urgent ACLs, `config set retention-days`.
     /// NEVER agent-callable, even in `yolo` mode!
     HighImpactHostControl,
+    /// Security-policy overrides orthogonal to `guardrails` (e.g. enabling
+    /// `auth.bang-shell-session-auth`): strictly outside-operator-only AND requires OOB
+    /// confirmation in EVERY guardrail mode (`standard`, `relaxed`, and `yolo`).
+    AlwaysConfirmedHostControl,
     /// Changing `guardrails` mode (`standard` / `relaxed` / `yolo`).
     /// Operator ONLY; returning to `standard` directly allowed without friction.
     GuardrailsChange { target: GuardrailMode },
@@ -313,6 +317,19 @@ pub fn authorize_control_action(
                     }
                 }
                 GuardrailMode::Relaxed | GuardrailMode::Yolo => AuthDecision::Allowed,
+            }
+        }
+        ActionClass::AlwaysConfirmedHostControl => {
+            if !principal.is_outside_operator() {
+                return AuthDecision::Denied(RpcError::new(
+                    ErrorCode::NotOperatorTerminal,
+                    "host security override requires a verified outside operator terminal (never callable by agents, even in `yolo` mode)",
+                ));
+            }
+            if has_valid_oob_confirmation {
+                AuthDecision::Allowed
+            } else {
+                AuthDecision::NeedsOobConfirmation
             }
         }
         ActionClass::GuardrailsChange { target } => {

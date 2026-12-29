@@ -805,3 +805,382 @@ fn m6_retention_gone_sweep_four_data_classes_tombstones_purge_and_telemetry_gati
         GuardrailMode::Standard
     );
 }
+
+#[test]
+fn bang_shell_session_auth_defaults_strict_with_guidance_and_supports_bounded_host_override() {
+    use callyard_daemon::PeerAgentIdentity;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    struct BangProbe {
+        op_pid: u32,
+        identities: Mutex<HashMap<u32, PeerAgentIdentity>>,
+        descendants: Mutex<Vec<(u32, u32)>>,
+    }
+
+    impl OperatorProbe for BangProbe {
+        fn check_current_process(&self) -> OperatorTerminalVerdict {
+            OperatorTerminalVerdict::allowed(100, "/dev/ttys001")
+        }
+        fn check_peer_pid(&self, pid: u32) -> OperatorTerminalVerdict {
+            if pid == self.op_pid {
+                OperatorTerminalVerdict::allowed(100, "/dev/ttys001")
+            } else {
+                OperatorTerminalVerdict::denied(100, "agent process ancestor")
+            }
+        }
+        fn is_pid_descendant_of(&self, ancestor_pid: u32, descendant_pid: u32) -> bool {
+            ancestor_pid == descendant_pid
+                || self
+                    .descendants
+                    .lock()
+                    .unwrap()
+                    .contains(&(ancestor_pid, descendant_pid))
+        }
+        fn verify_harness_executable(&self, pid: u32, _harness: &str) -> bool {
+            pid > 1
+        }
+        fn is_self_callyard_binary(&self, _pid: u32) -> bool {
+            true
+        }
+        fn is_pid_alive(&self, _pid: u32) -> bool {
+            true
+        }
+        fn inspect_peer_agent_identity(&self, pid: u32) -> Option<PeerAgentIdentity> {
+            self.identities.lock().unwrap().get(&pid).cloned()
+        }
+    }
+
+    let store = Arc::new(Store::open_in_memory().expect("store"));
+    let op_pid = 1001;
+    let agy_root_pid = 2000;
+    let agy_bang_pid = 2001;
+    let agy_sub_pid = 2002;
+    let sibling_spoof_pid = 3001;
+
+    let mut ids = HashMap::new();
+    ids.insert(
+        agy_bang_pid,
+        PeerAgentIdentity {
+            harness: "agy".to_string(),
+            root_pid: agy_root_pid,
+            native_session_id: Some("conv-bang-1".to_string()),
+            is_subagent: false,
+            cwd: "/tmp/callyard".to_string(),
+            agy_ls_address: None,
+            agy_csrf_token: None,
+        },
+    );
+    ids.insert(
+        agy_sub_pid,
+        PeerAgentIdentity {
+            harness: "agy".to_string(),
+            root_pid: agy_root_pid,
+            native_session_id: Some("conv-sub-1".to_string()),
+            is_subagent: true,
+            cwd: "/tmp/callyard".to_string(),
+            agy_ls_address: None,
+            agy_csrf_token: None,
+        },
+    );
+    ids.insert(
+        sibling_spoof_pid,
+        PeerAgentIdentity {
+            harness: "agy".to_string(),
+            root_pid: 3000,
+            native_session_id: Some("conv-bang-1".to_string()),
+            is_subagent: false,
+            cwd: "/tmp/callyard".to_string(),
+            agy_ls_address: None,
+            agy_csrf_token: None,
+        },
+    );
+
+    let probe = Arc::new(BangProbe {
+        op_pid,
+        identities: Mutex::new(ids),
+        descendants: Mutex::new(vec![
+            (agy_root_pid, agy_bang_pid),
+            (agy_root_pid, agy_sub_pid),
+            (3000, sibling_spoof_pid),
+        ]),
+    });
+
+    let broker = Broker::new(
+        Arc::clone(&store),
+        BrokerConfig {
+            clock: Arc::new(FixedClock::new(1_800_000_000)),
+            operator_probe: probe,
+            ..BrokerConfig::default()
+        },
+    )
+    .expect("broker");
+
+    let uid = callyard_daemon::current_euid();
+    let op_peer = PeerCreds::new(uid, op_pid);
+    let bang_peer = PeerCreds::new(uid, agy_bang_pid);
+    let sub_peer = PeerCreds::new(uid, agy_sub_pid);
+    let spoof_peer = PeerCreds::new(uid, sibling_spoof_pid);
+
+    // 1. Default is STRICT (`false`): bang-shell peer gets actionable guidance!
+    let cfg0 = broker.handle_request_on(
+        SocketChannel::Broker,
+        op_peer,
+        &RpcRequest::new(None, CallerClaim::default(), RpcMethod::ConfigList),
+    );
+    match cfg0.ok {
+        Some(RpcResult::Config {
+            auth_bang_shell_session_auth,
+            ..
+        }) => assert_eq!(auth_bang_shell_session_auth, Some(false)),
+        other => panic!("unexpected config: {other:?}"),
+    }
+
+    let strict_err = broker.handle_request_on(
+        SocketChannel::Broker,
+        bang_peer,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::JoinAs {
+                name: Some("callyard-support".to_string()),
+                target_session: None,
+                reclaim: false,
+                description: "support".to_string(),
+                confirmation_id: None,
+            },
+        ),
+    );
+    let err = strict_err.error.expect("strict default must reject bang");
+    assert_eq!(err.code, ErrorCode::NotOperatorTerminal);
+    assert!(err.message.contains("/callyard"));
+    assert!(
+        err.message
+            .contains("callyard config set auth.bang-shell-session-auth true")
+    );
+
+    // 2. Enabling requires OOB confirmation in `standard` mode (strictly separate from `yolo`).
+    let enable_req = broker.handle_request_on(
+        SocketChannel::Broker,
+        op_peer,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::ConfigSetBangShellAuth {
+                enabled: true,
+                confirmation_id: None,
+            },
+        ),
+    );
+    let cfm_id = enable_req
+        .error
+        .as_ref()
+        .and_then(|e| e.confirmation.as_ref())
+        .map(|c| c.confirmation_id.clone())
+        .expect("enabling bang-shell auth must require OOB confirmation");
+    let _ = broker
+        .handle_request_on(
+            SocketChannel::Broker,
+            op_peer,
+            &RpcRequest::new(
+                None,
+                CallerClaim::default(),
+                RpcMethod::Confirm {
+                    confirmation_id: cfm_id.clone(),
+                },
+            ),
+        )
+        .into_result()
+        .expect("confirm enable");
+    let enabled_res = broker
+        .handle_request_on(
+            SocketChannel::Broker,
+            op_peer,
+            &RpcRequest::new(
+                None,
+                CallerClaim::default(),
+                RpcMethod::ConfigSetBangShellAuth {
+                    enabled: true,
+                    confirmation_id: Some(cfm_id),
+                },
+            ),
+        )
+        .into_result()
+        .expect("enable bang-shell auth");
+    match enabled_res {
+        RpcResult::Config {
+            guardrails_mode,
+            auth_bang_shell_session_auth,
+            ..
+        } => {
+            assert_eq!(guardrails_mode, GuardrailMode::Standard);
+            assert_eq!(auth_bang_shell_session_auth, Some(true));
+        }
+        other => panic!("unexpected enabled config: {other:?}"),
+    }
+
+    // 3. With host override ON:
+    //    - Non-`JoinAs` RPC from an unregistered bang peer does NOT auto-register (`NotFound`).
+    let unreg_list = broker.handle_request_on(
+        SocketChannel::Broker,
+        bang_peer,
+        &RpcRequest::new(None, CallerClaim::default(), RpcMethod::List),
+    );
+    assert_eq!(
+        unreg_list.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::NotFound)
+    );
+    //    - `! cyrd joinas` auto-registers and runs `join_proposal` in standard mode!
+    let join_prop = broker.handle_request_on(
+        SocketChannel::Broker,
+        bang_peer,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::JoinAs {
+                name: Some("callyard-support".to_string()),
+                target_session: None,
+                reclaim: false,
+                description: "support".to_string(),
+                confirmation_id: None,
+            },
+        ),
+    );
+    let join_cfm = join_prop
+        .error
+        .as_ref()
+        .and_then(|e| e.confirmation.as_ref())
+        .map(|c| c.confirmation_id.clone())
+        .expect("unjoined bang root in standard mode should get join_proposal confirmation");
+    let _ = broker
+        .handle_request_on(
+            SocketChannel::Broker,
+            op_peer,
+            &RpcRequest::new(
+                None,
+                CallerClaim::default(),
+                RpcMethod::Confirm {
+                    confirmation_id: join_cfm,
+                },
+            ),
+        )
+        .into_result()
+        .expect("confirm join proposal");
+    let joined = broker
+        .handle_request_on(
+            SocketChannel::Broker,
+            bang_peer,
+            &RpcRequest::new(
+                None,
+                CallerClaim::default(),
+                RpcMethod::JoinAs {
+                    name: Some("callyard-support".to_string()),
+                    target_session: None,
+                    reclaim: false,
+                    description: "support".to_string(),
+                    confirmation_id: None,
+                },
+            ),
+        )
+        .into_result()
+        .expect("bang joinas should succeed after confirmation");
+    assert!(matches!(joined, RpcResult::Joined { name, .. } if name == "callyard-support"));
+
+    // 4. Joined bang peer can run member commands (`ListMembers`), NEVER operator commands (`Purge`, `ConfigSetBangShellAuth`).
+    let listed = broker
+        .handle_request_on(
+            SocketChannel::Broker,
+            bang_peer,
+            &RpcRequest::new(None, CallerClaim::default(), RpcMethod::List),
+        )
+        .into_result()
+        .expect("bang member list");
+    assert!(matches!(listed, RpcResult::MemberList { members, .. } if members.len() == 1));
+
+    let bang_purge = broker.handle_request_on(
+        SocketChannel::Broker,
+        bang_peer,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::Purge {
+                older_than_days: Some(30),
+                include_gone: false,
+                confirmation_id: None,
+            },
+        ),
+    );
+    assert_eq!(
+        bang_purge.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::NotOperatorTerminal)
+    );
+
+    let bang_toggle = broker.handle_request_on(
+        SocketChannel::Broker,
+        bang_peer,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::ConfigSetBangShellAuth {
+                enabled: false,
+                confirmation_id: None,
+            },
+        ),
+    );
+    assert!(bang_toggle.error.is_some());
+
+    // 5. Subagents are DENIED even when bang-shell override is enabled!
+    let sub_res = broker.handle_request_on(
+        SocketChannel::Broker,
+        sub_peer,
+        &RpcRequest::new(None, CallerClaim::default(), RpcMethod::List),
+    );
+    assert_eq!(
+        sub_res.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::Forbidden)
+    );
+
+    // 6. Sibling root spoofing an active session's `native_session_id` is DENIED (`PeerPidMismatch`)!
+    let spoof_res = broker.handle_request_on(
+        SocketChannel::Broker,
+        spoof_peer,
+        &RpcRequest::new(None, CallerClaim::default(), RpcMethod::List),
+    );
+    assert_eq!(
+        spoof_res.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::PeerPidMismatch)
+    );
+
+    // 7. Operator disabling restores strict default immediately with zero confirmation friction!
+    let disabled = broker
+        .handle_request_on(
+            SocketChannel::Broker,
+            op_peer,
+            &RpcRequest::new(
+                None,
+                CallerClaim::default(),
+                RpcMethod::ConfigSetBangShellAuth {
+                    enabled: false,
+                    confirmation_id: None,
+                },
+            ),
+        )
+        .into_result()
+        .expect("disable bang-shell auth immediately");
+    match disabled {
+        RpcResult::Config {
+            auth_bang_shell_session_auth,
+            ..
+        } => assert_eq!(auth_bang_shell_session_auth, Some(false)),
+        other => panic!("unexpected disabled config: {other:?}"),
+    }
+    let blocked_again = broker.handle_request_on(
+        SocketChannel::Broker,
+        bang_peer,
+        &RpcRequest::new(None, CallerClaim::default(), RpcMethod::List),
+    );
+    assert_eq!(
+        blocked_again.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::NotOperatorTerminal)
+    );
+}

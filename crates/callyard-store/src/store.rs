@@ -650,6 +650,39 @@ impl Store {
         Ok(())
     }
 
+    pub fn bang_shell_session_auth(&self) -> Result<bool, StoreError> {
+        Ok(self.get_meta("bang_shell_session_auth")?.as_deref() == Some("1"))
+    }
+
+    pub fn bang_shell_session_auth_tx(tx: &Transaction<'_>) -> Result<bool, StoreError> {
+        let val: Option<String> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'bang_shell_session_auth'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val.as_deref() == Some("1"))
+    }
+
+    /// Atomically consumes any pending OOB confirmation and updates `bang_shell_session_auth`
+    /// inside an existing SQLite transaction (default `false`; strictly separate from `yolo`).
+    pub fn set_bang_shell_session_auth_in_tx(
+        tx: &Transaction<'_>,
+        enabled: bool,
+        consume_confirm: Option<(&str, &str, &str)>,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        if let Some((cid, ak, sha)) = consume_confirm {
+            Self::consume_confirmation_tx(tx, cid, ak, sha, now)?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('bang_shell_session_auth', ?1)",
+            [if enabled { "1" } else { "0" }],
+        )?;
+        Ok(())
+    }
+
     pub fn is_paused(&self) -> Result<bool, StoreError> {
         Ok(self.get_meta("paused")?.as_deref() == Some("1"))
     }

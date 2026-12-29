@@ -43,6 +43,7 @@ use crate::client::{BrokerClient, ClientError};
 pub struct DoctorReport {
     pub daemon_reachable: bool,
     pub guardrails_mode: GuardrailMode,
+    pub bang_shell_session_auth: Option<bool>,
     pub telemetry_enabled: bool,
     pub telemetry_transport_notice: String,
     pub otel_redaction_self_check_ok: bool,
@@ -77,6 +78,15 @@ pub fn run_doctor(live_disposable: bool, as_json: bool, out: &mut impl Write) ->
             out,
             "  guardrails mode:  {}",
             report.guardrails_mode.as_str()
+        );
+        let _ = writeln!(
+            out,
+            "  bang-shell auth:  {}",
+            match report.bang_shell_session_auth {
+                Some(true) => "enabled (HOST OVERRIDE: `!` subshells may auth as speaking sessions)",
+                Some(false) => "off (strict ADR-0008 default)",
+                None => "unknown (config unavailable)",
+            }
         );
         let _ = writeln!(
             out,
@@ -167,6 +177,7 @@ pub fn collect_doctor_report(
 ) -> DoctorReport {
     let broker_sock = runtime_dir.join(BROKER_SOCK_NAME);
     let mut daemon_reachable = false;
+    let mut bang_shell_session_auth: Option<bool> = None;
     let mut self_check_opt: Option<SelfCheckReport> = None;
     let mut rpc_failure_reason: Option<String> = None;
 
@@ -176,6 +187,13 @@ pub fn collect_doctor_report(
             Ok(RpcResult::SelfCheck(rep)) => {
                 daemon_reachable = true;
                 self_check_opt = Some(rep);
+                if let Ok(RpcResult::Config {
+                    auth_bang_shell_session_auth,
+                    ..
+                }) = client.call(false, CallerClaim::default(), RpcMethod::ConfigList)
+                {
+                    bang_shell_session_auth = auth_bang_shell_session_auth;
+                }
             }
             Ok(other) => {
                 rpc_failure_reason = Some(format!(
@@ -219,6 +237,7 @@ pub fn collect_doctor_report(
             let gm = st
                 .persisted_guardrails_mode()
                 .unwrap_or(GuardrailMode::Standard);
+            bang_shell_session_auth = st.bang_shell_session_auth().ok();
             let tel_enabled = st
                 .get_meta_value("telemetry_policy_json")
                 .ok()
@@ -261,6 +280,7 @@ pub fn collect_doctor_report(
     DoctorReport {
         daemon_reachable,
         guardrails_mode: self_check.guardrails_mode,
+        bang_shell_session_auth,
         telemetry_enabled: self_check.telemetry_enabled,
         telemetry_transport_notice: TELEMETRY_TRANSPORT_NOTICE.to_string(),
         otel_redaction_self_check_ok,

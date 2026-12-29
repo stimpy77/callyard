@@ -417,6 +417,15 @@ pub enum RpcMethod {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         confirmation_id: Option<String>,
     },
+    /// Operator-only opt-in toggle allowing direct `!` bang-shell escapes inside coding-agent
+    /// harnesses (`agy`, `claude`, etc.) to authenticate as speaking sessions via kernel PID +
+    /// session env when no PreToolUse hook ran (default `false`; strictly separate from `yolo`,
+    /// never grants operator authority, OOB-confirmed to enable).
+    ConfigSetBangShellAuth {
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_id: Option<String>,
+    },
     RegisterSession {
         harness: String,
         profile_ns: String,
@@ -1227,6 +1236,8 @@ pub enum RpcResult {
         quiet_hours: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owed_reminder_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_bang_shell_session_auth: Option<bool>,
     },
     RegisteredSession {
         conversation_id: String,

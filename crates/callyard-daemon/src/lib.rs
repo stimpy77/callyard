@@ -52,14 +52,14 @@ pub use server::{
 };
 pub use sys::{
     DirIdentity, MAX_SOCKET_PATH_BYTES, OperatorProbe, OperatorTerminalVerdict, OsOperatorProbe,
-    PeerCreds, acquire_daemon_lock, classify_agent_process_path_and_args, current_euid,
-    current_ppid, default_runtime_dir, default_state_dir, ensure_socket_dir,
-    env_key_is_agent_marker, find_harness_ancestor_pid, is_pid_alive, is_pid_ancestor_of,
-    is_pid_self_callyard_binary, now_epoch_secs, os_awake_uptime_secs, os_boot_epoch_secs,
-    os_boot_id, peer_credentials, prepare_socket_path, process_cmdline, process_executable_path,
-    process_parent_pid, process_start_time_secs, restrict_socket_permissions,
-    verify_client_endpoint, verify_dir_identity, verify_harness_executable_path,
-    verify_pid_harness_executable,
+    PeerAgentIdentity, PeerCreds, acquire_daemon_lock, classify_agent_process_path_and_args,
+    current_euid, current_ppid, default_runtime_dir, default_state_dir, ensure_socket_dir,
+    env_key_is_agent_marker, find_harness_ancestor_pid, inspect_pid_agent_identity, is_pid_alive,
+    is_pid_ancestor_of, is_pid_self_callyard_binary, now_epoch_secs, os_awake_uptime_secs,
+    os_boot_epoch_secs, os_boot_id, peer_credentials, prepare_socket_path, process_cmdline,
+    process_executable_path, process_executable_path_result, process_parent_pid,
+    process_start_time_secs, restrict_socket_permissions, verify_client_endpoint,
+    verify_dir_identity, verify_harness_executable_path, verify_pid_harness_executable,
 };
 pub use worker::{
     BarrierPermit, DeliveryWorker, DispatchBarrier, GlobalPausePermit, NoopWorkerHooks,

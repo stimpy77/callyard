@@ -2119,6 +2119,20 @@ impl Broker {
                     now,
                 )
             }
+            RpcMethod::ConfigSetBangShellAuth {
+                enabled,
+                confirmation_id,
+            } => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_set_bang_shell_auth(
+                    &principal,
+                    req.op_id.as_deref(),
+                    &req.method,
+                    *enabled,
+                    confirmation_id.as_deref(),
+                    now,
+                )
+            }
             RpcMethod::RegisterSession {
                 harness,
                 profile_ns,
@@ -4185,6 +4199,10 @@ impl Broker {
         now: i64,
     ) -> Result<RpcResult, RpcError> {
         let ac = self.store.get_alert_config(now).map_err(store_to_rpc_err)?;
+        let bang_shell_auth = self
+            .store
+            .bang_shell_session_auth()
+            .map_err(store_to_rpc_err)?;
         Ok(RpcResult::Config {
             guardrails_mode,
             persisted_guardrails_mode,
@@ -4195,6 +4213,7 @@ impl Broker {
             alerts_muted: Some(ac.muted),
             quiet_hours: ac.quiet_hours_spec,
             owed_reminder_secs: Some(ac.owed_reminder_secs),
+            auth_bang_shell_session_auth: Some(bang_shell_auth),
         })
     }
 
@@ -4266,6 +4285,7 @@ impl Broker {
                             .as_ref()
                             .map(|(cid, ak, sha)| (cid.as_str(), ak.as_str(), sha.as_str()));
                         let _ = Store::apply_guardrails_mode_in_tx(tx, target, consume_ref, now)?;
+                        let bang_shell_auth = Store::bang_shell_session_auth_tx(tx)?;
                         Ok(RpcResult::Config {
                             guardrails_mode: target,
                             persisted_guardrails_mode: target,
@@ -4276,6 +4296,7 @@ impl Broker {
                             alerts_muted: Some(ac.muted),
                             quiet_hours: ac.quiet_hours_spec.clone(),
                             owed_reminder_secs: Some(ac.owed_reminder_secs),
+                            auth_bang_shell_session_auth: Some(bang_shell_auth),
                         })
                     },
                 )
@@ -4354,6 +4375,7 @@ impl Broker {
                             .as_ref()
                             .map(|(cid, ak, sha)| (cid.as_str(), ak.as_str(), sha.as_str()));
                         Store::set_retention_days_in_tx(tx, days, consume_ref, now)?;
+                        let bang_shell_auth = Store::bang_shell_session_auth_tx(tx)?;
                         Ok(RpcResult::Config {
                             guardrails_mode: eff,
                             persisted_guardrails_mode: persisted,
@@ -4364,6 +4386,7 @@ impl Broker {
                             alerts_muted: Some(ac.muted),
                             quiet_hours: ac.quiet_hours_spec.clone(),
                             owed_reminder_secs: Some(ac.owed_reminder_secs),
+                            auth_bang_shell_session_auth: Some(bang_shell_auth),
                         })
                     },
                 )
@@ -4374,6 +4397,108 @@ impl Broker {
             self.emit_event(
                 "retention_days_changed",
                 serde_json::json!({ "retention_days": days }),
+                now,
+            );
+        }
+        Ok(result)
+    }
+
+    fn handle_set_bang_shell_auth(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        enabled: bool,
+        confirmation_id: Option<&str>,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        if let Some(oid) = op_id
+            && let Some((stored_digest, cached)) = self
+                .store
+                .lookup_idempotency_op::<RpcResult>(&principal.idempotency_key(), oid, now)
+                .map_err(store_to_rpc_err)?
+        {
+            if stored_digest != digest {
+                return Err(RpcError::new(
+                    ErrorCode::IdempotencyConflict,
+                    format!("idempotency conflict for op_id `{oid}`"),
+                ));
+            }
+            return Ok(cached);
+        }
+
+        let (executed, result) = {
+            let g = self
+                .guardrails
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Enabling loosens speaking-session auth (`ADR-0008` host override, separate from `yolo`),
+            // so it is strictly outside-operator-only and requires OOB confirmation in EVERY
+            // guardrail mode (`standard`, `relaxed`, AND `yolo`); disabling restores strict
+            // `ADR-0008` immediately for any outside operator without friction.
+            let action_class = if enabled {
+                ActionClass::AlwaysConfirmedHostControl
+            } else {
+                ActionClass::GuardrailsChange {
+                    target: GuardrailMode::Standard,
+                }
+            };
+            let summary = if enabled {
+                "enable host-level bang-shell session auth (`auth.bang-shell-session-auth=true`; allows `! cyrd` inside agy/claude/etc. via kernel PID + session env without PreToolUse hooks; separate from yolo, never grants operator authority)"
+            } else {
+                "disable host-level bang-shell session auth (`auth.bang-shell-session-auth=false`; restore strict ADR-0008 hook auth)"
+            };
+            let pending = self.prepare_control_with_confirmation_locked(
+                &g,
+                principal,
+                action_class,
+                "config_set_bang_shell_auth",
+                &serde_json::json!({ "enabled": enabled }),
+                summary,
+                confirmation_id,
+                now,
+            )?;
+            let eff = g.effective_mode();
+            let persisted = g.persisted_mode();
+            let yolo_override = g.process_yolo_override();
+            let retention_days = self.store.retention_days().map_err(store_to_rpc_err)?;
+            let ac = self.store.get_alert_config(now).map_err(store_to_rpc_err)?;
+            let outcome = self
+                .store
+                .execute_idempotent(
+                    &principal.idempotency_key(),
+                    op_id,
+                    &digest,
+                    now,
+                    DEFAULT_IDEMPOTENCY_TTL_SECS,
+                    |tx| {
+                        let consume_ref = pending
+                            .as_ref()
+                            .map(|(cid, ak, sha)| (cid.as_str(), ak.as_str(), sha.as_str()));
+                        Store::set_bang_shell_session_auth_in_tx(tx, enabled, consume_ref, now)?;
+                        Ok(RpcResult::Config {
+                            guardrails_mode: eff,
+                            persisted_guardrails_mode: persisted,
+                            process_yolo_override: yolo_override,
+                            retention_days,
+                            alerts_urgent_sound: Some(ac.urgent_sound.clone()),
+                            alerts_paired_audio_fallback: Some(ac.paired_audio_fallback),
+                            alerts_muted: Some(ac.muted),
+                            quiet_hours: ac.quiet_hours_spec.clone(),
+                            owed_reminder_secs: Some(ac.owed_reminder_secs),
+                            auth_bang_shell_session_auth: Some(enabled),
+                        })
+                    },
+                )
+                .map_err(store_to_rpc_err)?;
+            (outcome.is_executed(), outcome.into_inner())
+        };
+        if executed {
+            self.emit_event(
+                "bang_shell_auth_changed",
+                serde_json::json!({ "enabled": enabled }),
                 now,
             );
         }
@@ -8170,6 +8295,7 @@ impl Broker {
                         .and_then(|s| s.parse::<u32>().ok())
                         .unwrap_or(callyard_store::DEFAULT_RETENTION_DAYS);
                     let ac = Store::get_alert_config_tx(tx, now)?;
+                    let bang_shell_auth = Store::bang_shell_session_auth_tx(tx)?;
                     Ok(RpcResult::Config {
                         guardrails_mode: eff,
                         persisted_guardrails_mode: persisted,
@@ -8180,6 +8306,7 @@ impl Broker {
                         alerts_muted: Some(ac.muted),
                         quiet_hours: ac.quiet_hours_spec,
                         owed_reminder_secs: Some(ac.owed_reminder_secs),
+                        auth_bang_shell_session_auth: Some(bang_shell_auth),
                     })
                 },
             )
@@ -9975,6 +10102,7 @@ impl Broker {
                 }
 
                 // Path 3: Enrolled, kernel-verified `CallyardCompanion.app` (`ADR-0012` §4, `B1`/`B2`, `H4`).
+                let mut companion_err: Option<String> = None;
                 if let Ok((Some(enrolled), trust_generation)) = self.load_enrolled_companion_trust()
                 {
                     match self.probe.check_companion_peer(peer, &enrolled) {
@@ -9995,17 +10123,7 @@ impl Broker {
                             }));
                         }
                         Err(comp_err) => {
-                            eprintln!(
-                                "callyard daemon: companion_auth_rejected pid={} reason={comp_err}",
-                                peer.pid
-                            );
-                            return Err(RpcError::new(
-                                ErrorCode::NotOperatorTerminal,
-                                format!(
-                                    "caller lacks verified session credentials, operator terminal proof ({}), and Companion trust verification ({comp_err})",
-                                    verdict.reason
-                                ),
-                            ));
+                            companion_err = Some(comp_err);
                         }
                     }
                 } else if verdict.reason.contains("CallyardCompanion")
@@ -10017,6 +10135,151 @@ impl Broker {
                         "callyard daemon: companion_auth_rejected pid={} reason=unenrolled_or_untrusted ({})",
                         peer.pid, verdict.reason
                     );
+                }
+
+                // Path 4: Coding-agent `!` bang-shell / non-hook subshell inspection (`ADR-0008`).
+                // Default is STRICT (`auth.bang-shell-session-auth = false`): explain why `!` shell
+                // escapes bypass hooks and guide the user to `/callyard ...`, an outside terminal,
+                // or the explicit host-level override (`callyard config set auth.bang-shell-session-auth true`).
+                // When opted in by the operator on this host, bind strictly as a speaking session
+                // (UnjoinedRoot / JoinedRoot) via kernel PID ancestry + kernel OS env — NEVER operator!
+                if let Some(agent_id) = self.probe.inspect_peer_agent_identity(peer.pid) {
+                    let allow_bang = self
+                        .store
+                        .bang_shell_session_auth()
+                        .map_err(store_to_rpc_err)?;
+                    if !allow_bang {
+                        return Err(RpcError::new(
+                            ErrorCode::NotOperatorTerminal,
+                            format!(
+                                "direct `!` shell escapes inside `{}` bypass harness auth hooks (`ADR-0008`). Use `/callyard ...` inside `{}` (restart sessions opened before `callyard install`) or run `cyrd ...` from an outside terminal. To opt in to host-level bang-shell session auth (separate from `yolo`), run `callyard config set auth.bang-shell-session-auth true` from an outside operator terminal.",
+                                agent_id.harness, agent_id.harness
+                            ),
+                        ));
+                    }
+                    if agent_id.is_subagent {
+                        return Err(RpcError::new(
+                            ErrorCode::Forbidden,
+                            format!(
+                                "subagents inside `{}` cannot authenticate via bang-shell session auth (`ADR-0009`)",
+                                agent_id.harness
+                            ),
+                        ));
+                    }
+                    let Some(native_sid) = agent_id.native_session_id.as_deref() else {
+                        return Err(RpcError::new(
+                            ErrorCode::NotOperatorTerminal,
+                            format!(
+                                "bang-shell session auth is enabled, but `{}` did not expose a session ID environment variable to this subshell; use `/callyard ...` or run from an outside terminal",
+                                agent_id.harness
+                            ),
+                        ));
+                    };
+                    let att = if let Some(existing) = self
+                        .store
+                        .get_active_attachment_by_native(&agent_id.harness, native_sid)
+                        .map_err(store_to_rpc_err)?
+                    {
+                        if existing.root_pid > 1
+                            && !self.probe.is_pid_descendant_of(existing.root_pid, peer.pid)
+                        {
+                            return Err(RpcError::new(
+                                ErrorCode::PeerPidMismatch,
+                                format!(
+                                    "bang-shell peer pid {} is not a descendant of active `{}` session root_pid {}",
+                                    peer.pid, agent_id.harness, existing.root_pid
+                                ),
+                            ));
+                        }
+                        existing
+                    } else {
+                        // Restrict unhooked auto-registration strictly to `JoinAs` (which still
+                        // enforces `join_proposal` OOB confirmation in `standard`/`relaxed`), so
+                        // arbitrary non-join subshells cannot create unverified attachments.
+                        if !matches!(&req.method, RpcMethod::JoinAs { .. }) {
+                            return Err(RpcError::new(
+                                ErrorCode::NotFound,
+                                format!(
+                                    "no active registered `{}` session `{native_sid}` for bang-shell auth; run `cyrd joinas <name> -- <desc>` first or restart the session to load hooks",
+                                    agent_id.harness
+                                ),
+                            ));
+                        }
+                        if agent_id.root_pid <= 1
+                            || !self
+                                .probe
+                                .verify_harness_executable(agent_id.root_pid, &agent_id.harness)
+                        {
+                            return Err(RpcError::new(
+                                ErrorCode::Forbidden,
+                                format!(
+                                    "bang-shell auto-registration refused: unverified `{}` ancestor pid {}",
+                                    agent_id.harness, agent_id.root_pid
+                                ),
+                            ));
+                        }
+                        let reg = self
+                            .store
+                            .register_session(
+                                &RegisterSessionParams {
+                                    harness: agent_id.harness.clone(),
+                                    profile_ns: "default".to_string(),
+                                    native_session_id: native_sid.to_string(),
+                                    root_pid: agent_id.root_pid,
+                                    harness_version: "unknown".to_string(),
+                                    sandbox_mode: "bang-shell-opt-in".to_string(),
+                                    permission_mode: "bang-shell-opt-in".to_string(),
+                                    cwd: agent_id.cwd.clone(),
+                                    git_branch: None,
+                                    model: None,
+                                    endpoint_meta: serde_json::json!({
+                                        "auth_origin": "bang_shell_session_auth",
+                                    }),
+                                    start_source: Some("bang_shell_opt_in".to_string()),
+                                    derived_from_session_id: None,
+                                    now,
+                                },
+                                false,
+                            )
+                            .map_err(store_to_rpc_err)?;
+                        self.store
+                            .get_attachment(&reg.attachment_id)
+                            .map_err(store_to_rpc_err)?
+                            .ok_or_else(|| {
+                                RpcError::new(
+                                    ErrorCode::StaleAttachment,
+                                    "bang-shell registered attachment missing",
+                                )
+                            })?
+                    };
+                    if att.harness == "agy"
+                        && let (Some(addr), Some(csrf)) = (
+                            agent_id.agy_ls_address.as_deref(),
+                            agent_id.agy_csrf_token.as_deref(),
+                        )
+                    {
+                        self.agy_creds.insert_with_pid(
+                            att.conversation_id.clone(),
+                            addr.to_string(),
+                            csrf.to_string(),
+                            att.root_pid,
+                        );
+                    }
+                    return Ok(AuthOutcome::Ready(self.principal_for_attachment(&att)?));
+                }
+
+                if let Some(comp_err) = companion_err {
+                    eprintln!(
+                        "callyard daemon: companion_auth_rejected pid={} reason={comp_err}",
+                        peer.pid
+                    );
+                    return Err(RpcError::new(
+                        ErrorCode::NotOperatorTerminal,
+                        format!(
+                            "caller lacks verified session credentials, operator terminal proof ({}), and Companion trust verification ({comp_err})",
+                            verdict.reason
+                        ),
+                    ));
                 }
 
                 Err(RpcError::new(

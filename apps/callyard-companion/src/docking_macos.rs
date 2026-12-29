@@ -3088,7 +3088,12 @@ mod macos {
         /// Offloads AX window metadata enrichment onto the dedicated AX worker thread (`M8`).
         fn enumerate_windows(&mut self) -> Vec<AttachableWindow> {
             let gui_apps = running_gui_apps_snapshot();
-            let enrich = self.status.trust.is_trusted();
+            // Never blanket-probe `AXWindows` across every running app during dock picker
+            // enumeration: on macOS Tahoe (per-app Protection Override), touching AX on un-targeted
+            // background apps fires an "Allow Until Tomorrow" modal for every running harness.
+            // `CGWindowListCopyWindowInfo` provides candidate discovery with zero AX prompts, and
+            // AX is only touched for the single window the operator explicitly attaches/recovers.
+            let enrich = false;
             let cancelled = Arc::new(AtomicBool::new(false));
             let (tx, rx) = mpsc::sync_channel(1);
             self.send_cmd(WorkerCmd::EnumerateWindows {

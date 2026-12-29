@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::sys::{
     PeerCreds, classify_agent_process_path_and_args, current_euid, env_key_is_agent_marker,
-    process_executable_path, process_parent_pid,
+    process_executable_path_result, process_parent_pid,
 };
 
 /// Expected macOS bundle & code-signing identifier for `CallyardCompanion.app` (`ADR-0012`).
@@ -272,11 +272,18 @@ pub fn verify_dynamic_companion_peer(
             peer.pid
         ));
     }
-    let kernel_exe = process_executable_path(peer.pid).ok_or_else(|| {
-        format!(
-            "unable to inspect kernel executable path for peer {}",
-            peer.pid
-        )
+    let kernel_exe = process_executable_path_result(peer.pid).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "Companion peer pid {} executable path unavailable (ENOENT — process may have exited or be running a stale/replaced binary on disk; quit and reopen CallyardCompanion.app)",
+                peer.pid
+            )
+        } else {
+            format!(
+                "unable to inspect kernel executable path for peer {} ({err})",
+                peer.pid
+            )
+        }
     })?;
     let comm = kernel_exe
         .file_name()

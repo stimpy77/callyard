@@ -2034,21 +2034,24 @@ fn handle_agy_hook_with_client(
             if input.is_subagent(source_metadata_env) {
                 return ("subagent_ignored", serde_json::json!({}));
             }
-            // Enforce strict `invocationNum === 0` integer check (`ADR-0009`).
-            if input.strict_invocation_num() != Some(0) {
+            let invocation_num = input.strict_invocation_num();
+            let Some(inv_n) = invocation_num.filter(|&n| n >= 0) else {
                 return ("non_zero_invocation", serde_json::json!({}));
-            }
+            };
+            let is_turn_start = inv_n == 0;
 
             let state_path = agy_state_file_path(hook_client, cid);
             let mut local_state = load_agy_local_state(&state_path);
 
             // 1. Deterministic zero-token `/callyard <args...>` interception (`M5-01`, `O-H3`, `A-M4`, `Astra M6`):
             //    - Bare `/callyard` falls through to `SKILL.md` for suggestion.
+            //    - Also intercepts mid-turn queued `/callyard <args...>` when `invocationNum > 0`,
+            //      strictly gated on a brand-new concrete non-`SYSTEM_MESSAGE` transcript step so
+            //      an already-handled slash or `agentapi` wake-up can NEVER re-fire.
             //    - Guard against `agy` echoing a stale `lastUserInput` on a subsequent `agentapi`
             //      `SYSTEM_MESSAGE` wake-up turn (`O-H3`, `Astra M6`): require EITHER a concrete
             //      non-`SYSTEM_MESSAGE` transcript step (`latest_step.is_some()`) OR brand-new
-            //      turn 0 (`initial_num_steps == Some(0)` with unseen input digest), and NEVER
-            //      blindly default to step `0` when the transcript is unavailable on later turns!
+            //      turn 0 (`is_turn_start && initial_num_steps == Some(0)` with unseen input digest).
             let slash_parse = parse_agy_preinvocation_slash(input.last_user_input.as_deref());
             if matches!(
                 slash_parse,
@@ -2058,24 +2061,28 @@ fn handle_agy_hook_with_client(
                     .transcript_path
                     .as_deref()
                     .and_then(|tp| latest_agy_transcript_input_step(Path::new(tp)));
-                let raw_input_sha = sha256_hex(
-                    input
-                        .last_user_input
-                        .as_deref()
-                        .unwrap_or("")
-                        .trim()
-                        .as_bytes(),
-                );
+                let trimmed_input = input.last_user_input.as_deref().unwrap_or("").trim();
+                let raw_input_sha = sha256_hex(trimmed_input.as_bytes());
                 let (can_treat_as_fresh_slash, cur_step_idx) = match latest_step.as_ref() {
                     Some(step) if step.step_type == "SYSTEM_MESSAGE" => (false, step.step_index),
-                    Some(step) if step.step_index >= 0 => (
-                        local_state.last_slash_step_index != Some(step.step_index),
-                        step.step_index,
-                    ),
+                    Some(step) if step.step_type == "USER_INPUT" && step.step_index >= 0 => {
+                        let content_matches = if is_turn_start {
+                            step.content.is_empty() || step.content.contains(trimmed_input)
+                        } else {
+                            // Mid-turn queued slash (`invocationNum > 0`): require explicit
+                            // transcript content match so a stale `lastUserInput` never re-fires!
+                            !trimmed_input.is_empty() && step.content.contains(trimmed_input)
+                        };
+                        (
+                            content_matches
+                                && local_state.last_slash_step_index != Some(step.step_index),
+                            step.step_index,
+                        )
+                    }
                     _ => {
-                        // Transcript absent: ONLY allow fresh slash on brand-new turn 0 (`initial_num_steps == Some(0)`)
-                        // whose exact input digest was not already executed (`Astra M6`)!
-                        let is_turn_zero = input.initial_num_steps == Some(0);
+                        // Transcript absent: ONLY allow fresh slash on brand-new turn 0 (`invocationNum == 0`
+                        // and `initial_num_steps == Some(0)`) whose exact input digest was not already executed!
+                        let is_turn_zero = is_turn_start && input.initial_num_steps == Some(0);
                         let fresh = is_turn_zero
                             && local_state.last_slash_step_index != Some(0)
                             && local_state.last_slash_input_sha256.as_deref()
@@ -2141,6 +2148,11 @@ fn handle_agy_hook_with_client(
                         agy_preinvocation_output(&[], Some(&out_msg)),
                     );
                 }
+            }
+
+            // Enforce strict `invocationNum === 0` integer check (`ADR-0009`) for guidance/fallback injection.
+            if !is_turn_start {
+                return ("non_zero_invocation", serde_json::json!({}));
             }
 
             let mut state_dirty = false;

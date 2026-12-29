@@ -79,14 +79,15 @@ enum ConfigCommand {
     /// List current broker configuration values.
     List,
     /// Read a single configuration key (`guardrails`, `retention-days`, `alerts.urgent-sound`,
-    /// `alerts.paired-audio-fallback`, or `owed.reminder-secs`).
+    /// `alerts.paired-audio-fallback`, `owed.reminder-secs`, or `auth.bang-shell-session-auth`).
     Get {
         #[arg(value_parser = [
             "guardrails",
             "retention-days",
             "alerts.urgent-sound",
             "alerts.paired-audio-fallback",
-            "owed.reminder-secs"
+            "owed.reminder-secs",
+            "auth.bang-shell-session-auth"
         ])]
         key: String,
     },
@@ -129,6 +130,17 @@ enum ConfigSetting {
     OwedReminderSecs {
         #[arg(value_parser = clap::value_parser!(u64).range(1..=604_800))]
         secs: u64,
+    },
+    /// Allow or block direct `!` bang-shell escapes inside coding-agent harnesses (`agy`, `claude`,
+    /// etc.) to authenticate as speaking sessions via kernel PID + session env without PreToolUse
+    /// hooks (default: `false`; strictly separate from `yolo`, never grants operator authority).
+    #[command(name = "auth.bang-shell-session-auth")]
+    AuthBangShellSessionAuth {
+        #[arg(action = clap::ArgAction::Set)]
+        enabled: bool,
+        /// Confirmed out-of-band confirmation ID (from Companion or `callyard confirm <id>`).
+        #[arg(long = "confirmation-id")]
+        confirmation_id: Option<String>,
     },
 }
 
@@ -943,6 +955,7 @@ pub(crate) fn format_rpc_result(res: &RpcResult) -> String {
             alerts_muted,
             quiet_hours,
             owed_reminder_secs,
+            auth_bang_shell_session_auth,
         } => {
             let mut line = format!("guardrails = {guardrails_mode}");
             if *process_yolo_override {
@@ -970,6 +983,16 @@ pub(crate) fn format_rpc_result(res: &RpcResult) -> String {
             }
             if let Some(secs) = owed_reminder_secs {
                 let _ = write!(out, "\nowed.reminder-secs = {secs}");
+            }
+            if let Some(bang) = auth_bang_shell_session_auth {
+                if *bang {
+                    let _ = write!(
+                        out,
+                        "\nauth.bang-shell-session-auth = true [HOST OVERRIDE: `!` subshells may auth as speaking sessions]"
+                    );
+                } else {
+                    let _ = write!(out, "\nauth.bang-shell-session-auth = false");
+                }
             }
             out
         }
@@ -1753,6 +1776,16 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
                             owed_reminder_secs: Some(*secs),
                         },
                     ),
+                    ConfigSetting::AuthBangShellSessionAuth {
+                        enabled,
+                        confirmation_id,
+                    } => (
+                        true,
+                        RpcMethod::ConfigSetBangShellAuth {
+                            enabled: *enabled,
+                            confirmation_id: confirmation_id.clone(),
+                        },
+                    ),
                 },
             };
             let key_filter = match action {
@@ -1769,6 +1802,7 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
                             alerts_urgent_sound,
                             alerts_paired_audio_fallback,
                             owed_reminder_secs,
+                            auth_bang_shell_session_auth,
                             ..
                         },
                     ) = (key_filter, &res)
@@ -1782,6 +1816,9 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
                                 alerts_paired_audio_fallback.unwrap_or(false).to_string()
                             }
                             "owed.reminder-secs" => owed_reminder_secs.unwrap_or(1800).to_string(),
+                            "auth.bang-shell-session-auth" => {
+                                auth_bang_shell_session_auth.unwrap_or(false).to_string()
+                            }
                             _ => retention_days.to_string(),
                         };
                         let _ = writeln!(stdout, "{val}");

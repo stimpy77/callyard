@@ -456,6 +456,8 @@ pub fn run_full_install(
                 ),
                 "agy" => install_agy_entry(
                     opts,
+                    &bin_dst,
+                    env_prefix.as_deref(),
                     &backup_dir,
                     now,
                     &manifest_path,
@@ -1352,9 +1354,33 @@ fn install_devin_entry(
     Ok(())
 }
 
+fn rewrite_agy_hook_commands(val: &mut serde_json::Value, bin_q: &str, env_prefix: Option<&str>) {
+    let pref = env_prefix.unwrap_or("");
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::String(cmd)) = map.get_mut("command")
+                && let Some(rest) = cmd.strip_prefix("callyard ")
+            {
+                *cmd = format!("{pref}{bin_q} {rest}");
+            }
+            for v in map.values_mut() {
+                rewrite_agy_hook_commands(v, bin_q, env_prefix);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                rewrite_agy_hook_commands(v, bin_q, env_prefix);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn install_agy_entry(
     opts: &FullInstallOptions,
+    bin_dst: &Path,
+    env_prefix: Option<&str>,
     backup_dir: &Path,
     now: i64,
     manifest_path: &Path,
@@ -1379,17 +1405,60 @@ fn install_agy_entry(
         rec.managed_dirs.push(root_str);
     }
 
+    let abs_bin = fs::canonicalize(bin_dst).unwrap_or_else(|_| {
+        if bin_dst.is_absolute() {
+            bin_dst.to_path_buf()
+        } else {
+            env::current_dir()
+                .map_or_else(|_| bin_dst.to_path_buf(), |cwd| cwd.join(bin_dst))
+        }
+    });
+    let bin_str = abs_bin.to_string_lossy();
+    let bin_q = shell_quote(&bin_str);
+    let mut hooks_val: serde_json::Value =
+        serde_json::from_str(AGY_HOOKS_JSON).map_err(|e| format!("parse AGY_HOOKS_JSON: {e}"))?;
+    rewrite_agy_hook_commands(&mut hooks_val, &bin_q, env_prefix);
+    let rendered_hooks =
+        serde_json::to_string_pretty(&hooks_val).map_err(|e| e.to_string())? + "\n";
+
+    let mut sidecar_val: serde_json::Value = serde_json::from_str(AGY_SIDECAR_JSON)
+        .map_err(|e| format!("parse AGY_SIDECAR_JSON: {e}"))?;
+    if let Some(obj) = sidecar_val.as_object_mut() {
+        obj.insert(
+            "command".to_string(),
+            serde_json::Value::String(bin_str.into_owned()),
+        );
+        let mut custom_env = serde_json::Map::new();
+        if opts.runtime_dir != default_runtime_dir() {
+            custom_env.insert(
+                "CALLYARD_RUNTIME_DIR".to_string(),
+                serde_json::Value::String(opts.runtime_dir.to_string_lossy().into_owned()),
+            );
+        }
+        if opts.state_dir != default_state_dir() {
+            custom_env.insert(
+                "CALLYARD_STATE_DIR".to_string(),
+                serde_json::Value::String(opts.state_dir.to_string_lossy().into_owned()),
+            );
+        }
+        if !custom_env.is_empty() {
+            obj.insert("env".to_string(), serde_json::Value::Object(custom_env));
+        }
+    }
+    let rendered_sidecar =
+        serde_json::to_string_pretty(&sidecar_val).map_err(|e| e.to_string())? + "\n";
+
     for (rel, content) in [
-        ("plugin.json", AGY_PLUGIN_JSON),
-        ("hooks.json", AGY_HOOKS_JSON),
-        ("sidecars/callyard-bridge/sidecar.json", AGY_SIDECAR_JSON),
-        ("skills/callyard/SKILL.md", AGY_SKILL_MD),
+        ("plugin.json", AGY_PLUGIN_JSON.to_string()),
+        ("hooks.json", rendered_hooks),
+        ("sidecars/callyard-bridge/sidecar.json", rendered_sidecar),
+        ("skills/callyard/SKILL.md", AGY_SKILL_MD.to_string()),
     ] {
         write_hashed_file(
             &mut rec,
             "agy",
             &plugin_root.join(rel),
-            content,
+            &content,
             backup_dir,
             false,
             opts.force,
@@ -2022,7 +2091,22 @@ mod tests {
         assert_eq!(mode, 0o600, "0600 permission must be preserved (`H3`)");
 
         // `H6`: All 7 harnesses installed, including `agy`, `pi`, `omp`, `opencode`.
-        assert!(opts.agy_dir.join("plugins/callyard/hooks.json").is_file());
+        let agy_hooks_txt = fs::read_to_string(opts.agy_dir.join("plugins/callyard/hooks.json"))
+            .expect("read agy hooks.json");
+        let expected_bin = opts.bin_dir.join("callyard").to_string_lossy().into_owned();
+        assert!(
+            agy_hooks_txt.contains(&expected_bin),
+            "agy hooks.json must embed absolute installed callyard path ({expected_bin}): {agy_hooks_txt}"
+        );
+        let agy_sidecar_txt = fs::read_to_string(
+            opts.agy_dir
+                .join("plugins/callyard/sidecars/callyard-bridge/sidecar.json"),
+        )
+        .expect("read agy sidecar.json");
+        assert!(
+            agy_sidecar_txt.contains(&expected_bin),
+            "agy sidecar.json must embed absolute installed callyard path ({expected_bin}): {agy_sidecar_txt}"
+        );
         assert!(
             opts.pi_dir
                 .join("extensions/callyard/src/index.ts")

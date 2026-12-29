@@ -40,3 +40,13 @@ Across all three qualified combinations, two live sibling top-level roots sharin
 
 - `M2a` (`callyard-store` + `callyard-daemon` + `callyard-cli`): Implement `attachments` table with monotonic `attachment_epoch`, single-use `PreToolUse` call-binding tokens, outside-sandbox `PreToolUse` UDS relay for Codex, `joinas --session <id>`, and mandatory client endpoint verification.
 - `M2b` & `M5`: Extend the same verified caller↔attachment contract to `agy` (`conversationId`), `pi`, `omp`, and `opencode` adapters.
+
+## Addendum (2026-12-28): Centralized Opt-In Override for Harness `!` Bang-Shell Escapes
+
+- **Strict Default Preserved (`auth.bang-shell-session-auth = false`):** Direct `! cyrd ...` shell escapes inside harnesses like `agy` and Claude Code bypass `PreToolUse`/`PreInvocation` hooks and are rejected by default with actionable guidance directing the operator to `/callyard ...`, an outside terminal, or the explicit host-level override.
+- **Operator-Controlled Centralized Override (`callyard config set auth.bang-shell-session-auth true`):**
+  - Strictly orthogonal to `yolo` mode (never tied to `guardrails = yolo`).
+  - Operator-only and OOB-confirmed to enable (`ActionClass::HighImpactHostControl`); disabling (`false`) immediately restores strict `ADR-0008` without friction.
+  - Visibly surfaced in `callyard config list` and `callyard doctor`.
+  - When enabled, the daemon inspects the peer's kernel ancestry (`verify_harness_executable` on the ancestor PID) and kernel OS environment (`sysctl KERN_PROCARGS2` on macOS / `/proc/<pid>/environ` on Linux — never trusting CLI flags or self-reported claims), rejects obvious subagents (`ANTIGRAVITY_CONVERSATION_ID != ANTIGRAVITY_ROOT_CONVERSATION_ID`), verifies `root_pid` ancestry against any already-registered active attachment, and binds strictly as a speaking session (`UnjoinedRoot` / `JoinedRoot`) — **never** granting operator authority.
+  - Trade-off disclosed on confirmation: because the OS kernel cannot distinguish a human-typed `! cyrd` subshell from a non-hook script or Claude subagent running inside the same harness root process, operators opt in explicitly at the host daemon level only when they want `session-link`-style `! cyrd` ergonomics.

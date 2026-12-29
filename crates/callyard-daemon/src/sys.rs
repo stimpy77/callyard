@@ -125,8 +125,35 @@ const AGENT_WRAPPER_MARKERS: &[&str] = &[
     "opencode",
 ];
 
+/// Static user or terminal-host configuration environment variables that share a harness prefix
+/// (for example, `cmux` exports `CLAUDE_CODE_PLUGIN_DIRS` into every human terminal tab so future
+/// `claude` runs load its plugin, and users set `CODEX_HOME` / `CLAUDE_CONFIG_DIR` /
+/// `PI_CODING_AGENT_DIR` / `OMP_CODING_AGENT_DIR` / `OPENCODE_CONFIG` in shell profiles).
+/// These are NEVER active-session runtime markers: real agent sessions are still blocked by
+/// process ancestry (`AGENT_ANCESTOR_NAMES` / `AGENT_WRAPPER_MARKERS`), controlling-TTY FD
+/// verification, and active runtime session markers (`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`,
+/// `CLAUDE_CODE_ENTRYPOINT`, `CODEX_THREAD_ID`, `CODEX_SANDBOX`, `ANTIGRAVITY_AGENT`,
+/// `PI_SESSION_ID`, `OMP_BASH_SESSION`, `OPENCODE`, `DEVIN_PROJECT_DIR`, `CHISEL_SESSION_DB`,
+/// `AI_AGENT`).
+const NON_SESSION_CONFIG_ENV_KEYS: &[&str] = &[
+    "CLAUDE_CODE_PLUGIN_DIRS",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "PI_CODING_AGENT_DIR",
+    "OMP_CODING_AGENT_DIR",
+    "OMP_AGENT_DIR",
+    "OPENCODE_CONFIG",
+    "OPENCODE_CONFIG_DIR",
+    "OPENCODE_DB",
+    "DEVIN_CONFIG_DIR",
+    "DEVIN_DATA_DIR",
+];
+
 /// Returns `true` if `key` is a known coding-agent environment variable or prefix (`ADR-0007`, `H-E`).
 pub fn env_key_is_agent_marker(key: &str) -> bool {
+    if NON_SESSION_CONFIG_ENV_KEYS.contains(&key) {
+        return false;
+    }
     AGENT_ENV_KEYS.contains(&key) || AGENT_ENV_PREFIXES.iter().any(|p| key.starts_with(p))
 }
 
@@ -201,12 +228,35 @@ impl OperatorTerminalVerdict {
     }
 }
 
+/// Kernel-verified coding-agent identity extracted from a UDS peer's process ancestry and OS
+/// environment (used for strict `!`-escape guidance and optional operator-enabled
+/// `auth.bang-shell-session-auth` speaking-session binding — NEVER grants operator authority).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerAgentIdentity {
+    pub harness: String,
+    pub root_pid: u32,
+    pub native_session_id: Option<String>,
+    pub is_subagent: bool,
+    pub cwd: String,
+    pub agy_ls_address: Option<String>,
+    pub agy_csrf_token: Option<String>,
+}
+
 /// Pluggable operator-terminal and process-identity probe (real OS implementation in
 /// production; deterministic mock in unit/failure tests).
 pub trait OperatorProbe: Send + Sync {
     fn check_current_process(&self) -> OperatorTerminalVerdict;
     fn check_peer_pid(&self, pid: u32) -> OperatorTerminalVerdict;
     fn is_pid_descendant_of(&self, ancestor_pid: u32, descendant_pid: u32) -> bool;
+
+    /// Inspects a UDS peer's kernel ancestry and OS environment to identify whether it is running
+    /// inside a supported coding-agent harness (for actionable `!`-escape guidance and optional
+    /// host-level `auth.bang-shell-session-auth` override). Default returns `None` so unit-test
+    /// mock probes stay hermetically isolated from the host environment; `OsOperatorProbe`
+    /// overrides this to inspect the live kernel process table.
+    fn inspect_peer_agent_identity(&self, _pid: u32) -> Option<PeerAgentIdentity> {
+        None
+    }
 
     /// Verifies that `pid` is executing the expected harness binary (`claude` / `codex`) (`C2`, `C3`).
     fn verify_harness_executable(&self, pid: u32, harness: &str) -> bool {
@@ -302,6 +352,10 @@ impl OperatorProbe for OsOperatorProbe {
 
     fn is_notifier_callback(&self, pid: u32) -> bool {
         is_pid_notifier_callback(pid)
+    }
+
+    fn inspect_peer_agent_identity(&self, pid: u32) -> Option<PeerAgentIdentity> {
+        inspect_pid_agent_identity(pid)
     }
 }
 
@@ -1269,37 +1323,249 @@ pub fn classify_agent_process_path_and_args(
     None
 }
 
-/// Returns the resolved executable path of `pid` using kernel `proc_pidpath` (zero subprocesses).
+/// Returns the resolved executable path of `pid` using kernel `proc_pidpath`, preserving the OS
+/// error (e.g. `ENOENT` when a long-running process's binary on disk was replaced).
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-pub fn process_executable_path(pid: u32) -> Option<PathBuf> {
+pub fn process_executable_path_result(pid: u32) -> io::Result<PathBuf> {
     const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
     if pid == 0 {
-        return None;
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "pid 0"));
     }
-    let raw_pid = libc::c_int::try_from(pid).ok()?;
+    let raw_pid = libc::c_int::try_from(pid)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pid overflow"))?;
     let mut buf = [0u8; PROC_PIDPATHINFO_MAXSIZE];
     // SAFETY: `buf` is a valid writable stack buffer with exact capacity passed to `proc_pidpath`.
     let ret = unsafe {
         libc::proc_pidpath(
             raw_pid,
             buf.as_mut_ptr().cast::<libc::c_void>(),
-            u32::try_from(buf.len()).ok()?,
+            u32::try_from(buf.len()).unwrap_or(4096),
         )
     };
     if ret <= 0 {
-        return None;
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(0) {
+            return Err(io::Error::other("proc_pidpath returned 0"));
+        }
+        return Err(err);
     }
-    let len = usize::try_from(ret).ok()?.min(buf.len());
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len])))
+    let len = usize::try_from(ret).unwrap_or(0).min(buf.len());
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len])))
 }
 
 #[cfg(target_os = "linux")]
-pub fn process_executable_path(pid: u32) -> Option<PathBuf> {
+pub fn process_executable_path_result(pid: u32) -> io::Result<PathBuf> {
     if pid == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "pid 0"));
+    }
+    fs::read_link(format!("/proc/{pid}/exe"))
+}
+
+/// Returns the resolved executable path of `pid` using kernel `proc_pidpath` (zero subprocesses).
+pub fn process_executable_path(pid: u32) -> Option<PathBuf> {
+    process_executable_path_result(pid).ok()
+}
+
+/// Reads a peer PID's OS environment `(key, value)` pairs directly from the macOS kernel via
+/// `sysctl(CTL_KERN, KERN_PROCARGS2, pid)` (zero `/bin/ps` subprocesses, immune to argv spoofing).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn read_pid_env_map(pid: u32) -> Option<std::collections::HashMap<String, String>> {
+    let pid_i32 = i32::try_from(pid).ok()?;
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid_i32];
+    let mut size: libc::size_t = 0;
+    // SAFETY: Querying buffer size with null output pointer per macOS `sysctl(3)`.
+    let rc_size = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc_size != 0 || size < 4 {
         return None;
     }
-    fs::read_link(format!("/proc/{pid}/exe")).ok()
+    let alloc_size = size.saturating_add(4096).min(2 * 1024 * 1024);
+    let mut buf = vec![0u8; alloc_size];
+    let mut out_size = buf.len();
+    // SAFETY: `buf` has writable capacity `out_size` bytes.
+    let rc_read = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &raw mut out_size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc_read != 0 || out_size < 4 {
+        return None;
+    }
+    parse_kern_procargs2_env_map(&buf[..out_size])
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_pid_env_map(pid: u32) -> Option<std::collections::HashMap<String, String>> {
+    let raw = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let mut map = std::collections::HashMap::new();
+    for entry in raw.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(entry);
+        if let Some((k, v)) = s.split_once('=')
+            && !k.is_empty()
+        {
+            map.insert(k.to_string(), v.to_string());
+        }
+    }
+    (!map.is_empty()).then_some(map)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_kern_procargs2_env_map(
+    data: &[u8],
+) -> Option<std::collections::HashMap<String, String>> {
+    if data.len() < 4 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+    if argc <= 0 {
+        return None;
+    }
+    let mut idx = 4usize;
+    while idx < data.len() && data[idx] != 0 {
+        idx += 1;
+    }
+    if idx >= data.len() {
+        return None;
+    }
+    idx += 1;
+    let ptr_align = std::mem::size_of::<usize>();
+    let exec_len_with_nul = idx.saturating_sub(4);
+    let aligned_end = 4 + exec_len_with_nul.div_ceil(ptr_align) * ptr_align;
+    while idx < data.len() && idx < aligned_end && data[idx] == 0 {
+        idx += 1;
+    }
+    for _ in 0..argc {
+        while idx < data.len() && data[idx] != 0 {
+            idx += 1;
+        }
+        if idx < data.len() {
+            idx += 1;
+        }
+    }
+    let mut map = std::collections::HashMap::new();
+    while idx < data.len() {
+        if data[idx] == 0 {
+            idx += 1;
+            continue;
+        }
+        let start = idx;
+        while idx < data.len() && data[idx] != 0 {
+            idx += 1;
+        }
+        let entry = String::from_utf8_lossy(&data[start..idx]);
+        if idx < data.len() {
+            idx += 1;
+        }
+        if let Some((k, v)) = entry.split_once('=')
+            && !k.is_empty()
+        {
+            map.insert(k.to_string(), v.to_string());
+        }
+    }
+    (!map.is_empty()).then_some(map)
+}
+
+/// Inspects `pid`'s kernel process ancestry and OS environment to identify a genuine coding-agent
+/// harness ancestor and its session metadata (never trusting CLI flags or self-reported claims).
+pub fn inspect_pid_agent_identity(pid: u32) -> Option<PeerAgentIdentity> {
+    let nodes = collect_ancestry_nodes(pid).ok()?;
+    let env_map = read_pid_env_map(pid).unwrap_or_default();
+
+    // Walk from immediate parent upward to locate the closest verified harness root binary.
+    let mut matched_harness: Option<(String, u32)> = None;
+    for node in nodes.iter().skip(1) {
+        for candidate in ["agy", "claude", "codex", "devin", "omp", "pi", "opencode"] {
+            if verify_pid_harness_executable(node.pid, candidate) {
+                // Disambiguate `omp` vs `pi` via `OMP_BASH_SESSION` when both share node runtime.
+                let canonical = if candidate == "pi" && env_map.contains_key("OMP_BASH_SESSION") {
+                    "omp"
+                } else {
+                    candidate
+                };
+                matched_harness = Some((canonical.to_string(), node.pid));
+                break;
+            }
+        }
+        if matched_harness.is_some() {
+            break;
+        }
+    }
+
+    let (harness, root_pid) = matched_harness?;
+    let non_empty = |k: &str| {
+        env_map
+            .get(k)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let (native_session_id, is_subagent, agy_ls_address, agy_csrf_token) = match harness.as_str() {
+        "agy" => {
+            let cid = non_empty("ANTIGRAVITY_CONVERSATION_ID");
+            let root_cid_env = non_empty("ANTIGRAVITY_ROOT_CONVERSATION_ID");
+            let meta_root_cid = non_empty("ANTIGRAVITY_SOURCE_METADATA").and_then(|raw| {
+                serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("rootConversationId")
+                            .or_else(|| v.get("root_conversation_id"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    })
+            });
+            // Fail closed per `ADR-0009`: require a positive matching root conversation ID from
+            // `ANTIGRAVITY_SOURCE_METADATA` and/or `ANTIGRAVITY_ROOT_CONVERSATION_ID`, and reject
+            // if missing or if either disagrees with `ANTIGRAVITY_CONVERSATION_ID`.
+            let verified_root = match (&cid, &root_cid_env, &meta_root_cid) {
+                (Some(c), Some(r), Some(m)) => r == c && m == c,
+                (Some(c), Some(r), None) => r == c,
+                (Some(c), None, Some(m)) => m == c,
+                _ => false,
+            };
+            (
+                cid,
+                !verified_root,
+                non_empty("ANTIGRAVITY_LS_ADDRESS"),
+                non_empty("ANTIGRAVITY_CSRF_TOKEN"),
+            )
+        }
+        "claude" => (non_empty("CLAUDE_CODE_SESSION_ID"), false, None, None),
+        "codex" => (non_empty("CODEX_THREAD_ID"), false, None, None),
+        "pi" | "omp" => (non_empty("PI_SESSION_ID"), false, None, None),
+        "opencode" => (non_empty("OPENCODE_SESSION_ID"), false, None, None),
+        "devin" => (non_empty("DEVIN_SESSION_ID"), false, None, None),
+        _ => (None, false, None, None),
+    };
+    let cwd = non_empty("PWD").unwrap_or_else(|| "/".to_string());
+
+    Some(PeerAgentIdentity {
+        harness,
+        root_pid,
+        native_session_id,
+        is_subagent,
+        cwd,
+        agy_ls_address,
+        agy_csrf_token,
+    })
 }
 
 /// Returns the parent PID of `pid` via macOS `proc_pidinfo(PROC_PIDTBSDINFO)` (zero subprocesses).
@@ -1794,11 +2060,34 @@ mod tests {
 
         // Env marker prefixes & exact keys (including `AI_AGENT`)
         assert!(env_key_is_agent_marker("AI_AGENT"));
+        assert!(env_key_is_agent_marker("CLAUDECODE"));
+        assert!(env_key_is_agent_marker("CLAUDE_CODE_SESSION_ID"));
+        assert!(env_key_is_agent_marker("CLAUDE_CODE_ENTRYPOINT"));
         assert!(env_key_is_agent_marker("CLAUDE_FOO_CUSTOM"));
         assert!(env_key_is_agent_marker("CODEX_THREAD_ID"));
         assert!(env_key_is_agent_marker("OPENCODE_SERVER"));
         assert!(!env_key_is_agent_marker("TERM_PROGRAM"));
         assert!(!env_key_is_agent_marker("PATH"));
+        // Static user / terminal-host config vars (e.g. cmux's `CLAUDE_CODE_PLUGIN_DIRS`)
+        // must NOT lock plain human terminal tabs out of operator commands:
+        for cfg_var in [
+            "CLAUDE_CODE_PLUGIN_DIRS",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "PI_CODING_AGENT_DIR",
+            "OMP_CODING_AGENT_DIR",
+            "OMP_AGENT_DIR",
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_DIR",
+            "OPENCODE_DB",
+            "DEVIN_CONFIG_DIR",
+            "DEVIN_DATA_DIR",
+        ] {
+            assert!(
+                !env_key_is_agent_marker(cfg_var),
+                "static config env var `{cfg_var}` must not trip agent marker check"
+            );
+        }
 
         // `node /path/to/pi` caught by basename match (`H-E`)
         assert!(
