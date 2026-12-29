@@ -17,13 +17,16 @@ use callyard_protocol::{
 };
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{
+    Escape as InputEscape, IndentInline as InputIndentInline, Input, InputEvent, InputState,
+    MoveDown as InputMoveDown, MoveUp as InputMoveUp,
+};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::{Disableable, Sizable};
+use gpui_kit::component::{Disableable, Selectable, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, SharedString, Window, actions, div,
-    px, rgb,
+    App, Context, Entity, FocusHandle, Focusable, KeyBinding, ScrollHandle, SharedString, Window,
+    actions, div, px, rgb,
 };
 use uuid::Uuid;
 
@@ -38,9 +41,9 @@ use crate::docking::{
     SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SPLIT_DIVIDER_PX,
 };
 use crate::state::{
-    ActionNotice, ActiveTab, AttentionKind, CompanionState, ComposerMode, ConnectionState,
-    GroupDialogMode, InspectedDetail, LoadedMessageDetail, NoticeLevel, RosterTreeNode,
-    StreamFilter,
+    ActionNotice, ActiveTab, AttentionKind, CompanionState, ComposerMentionCandidate, ComposerMode,
+    ConnectionState, GroupDialogMode, InspectedDetail, LoadedMessageDetail, MentionKind,
+    NoticeLevel, RosterTreeNode, StreamFilter,
 };
 use crate::theme::{
     ThemeId, ThemePalette, apply_ui_font_to_gpui_theme, curated_installed_ui_fonts,
@@ -260,6 +263,7 @@ pub struct CompanionView {
     pub palette_focus_handle: FocusHandle,
     pub dock_focus_handle: FocusHandle,
     pub composer_input: Entity<InputState>,
+    pub mention_scroll_handle: ScrollHandle,
     pub search_input: Entity<InputState>,
     pub group_name_input: Entity<InputState>,
     pub font_filter_input: Entity<InputState>,
@@ -333,7 +337,8 @@ impl CompanionView {
             resolve_active_ui_font(state.ui_font_family.as_deref(), available_fonts.as_deref());
         state.theme.apply_gpui_theme(&initial_font, cx);
         window.set_rem_size(px(16.0 * state.ui_scale));
-        let composer_input = cx.new(|cx| InputState::new(window, cx).placeholder("Mail… (⌘⏎)"));
+        let composer_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("@member message… (↵ to send)"));
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter stream…"));
         let group_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Group name (e.g. backend)"));
@@ -355,25 +360,98 @@ impl CompanionView {
             search_input.update(cx, |inp, cx| inp.set_value(&search_seed, window, cx));
         }
 
-        cx.subscribe(&composer_input, |this, entity, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
-                let next_val = entity.read(cx).value().to_string();
-                if next_val != this.state.draft_text {
-                    this.state.draft_text = next_val;
-                    // Never clear `pending_send_op_id`, `pending_send_draft`, or `submitted_op`
-                    // while a send is in flight or awaiting uncertain-op resolution (`H3`, `M7`).
-                    if !this.state.composer_sending
-                        && this.state.uncertain_op_id.is_none()
-                        && this.state.submitted_op.is_none()
-                    {
-                        this.state.pending_send_op_id = None;
-                        this.state.pending_send_draft = None;
+        cx.subscribe_in(
+            &composer_input,
+            window,
+            |this, entity, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    let next_val = entity.read(cx).value().to_string();
+                    if next_val != this.state.draft_text {
+                        this.state.draft_text = next_val;
+                        this.state.mention_selected_idx = 0;
+                        this.mention_scroll_handle.scroll_to_item(0);
+                        let cur_tok_name =
+                            CompanionState::trim_leading_ws_and_invisibles(&this.state.draft_text)
+                                .strip_prefix('@')
+                                .map(|after| after.split_whitespace().next().unwrap_or(""));
+                        if this.state.mention_dismissed_query.as_deref() != cur_tok_name {
+                            this.state.mention_dismissed_query = None;
+                        }
+                        // Never clear `pending_send_op_id`, `pending_send_draft`, or `submitted_op`
+                        // while a send is in flight or awaiting uncertain-op resolution (`H3`, `M7`).
+                        if !this.state.composer_sending
+                            && this.state.uncertain_op_id.is_none()
+                            && this.state.submitted_op.is_none()
+                        {
+                            this.state.pending_send_op_id = None;
+                            this.state.pending_send_draft = None;
+                        }
+                        this.state.composer_error = None;
+
+                        // Instantly promote any completed leading `@member ` / `@group ` / `@all `
+                        // tokens into Composer targets so typing `@callyard-support hi` works
+                        // without clicking a node in the Roster/Switchboard!
+                        this.promote_leading_mentions_if_any(window, cx);
+                        // Pin initial highlighted candidate by token so live roster refreshes
+                        // cannot silently shift `@all` into index 0 before Tab/Return (`Astra M2`).
+                        this.state.mention_selected_token = this
+                            .state
+                            .mention_candidates()
+                            .first()
+                            .map(|c| c.token.clone());
+                        cx.notify();
                     }
-                    this.state.composer_error = None;
-                    cx.notify();
                 }
-            }
-        })
+                InputEvent::PressEnter { secondary, shift } => {
+                    if *shift || this.has_blocking_overlay() {
+                        return;
+                    }
+                    let cands = this.state.mention_candidates();
+                    if !*secondary && !cands.is_empty() {
+                        if let Some(idx) = this.state.selected_mention_index(&cands) {
+                            let picked = cands[idx].clone();
+                            this.accept_mention_candidate(&picked, String::new(), window, cx);
+                        } else {
+                            this.state.composer_error = Some(
+                                "Highlighted recipient changed — press ↑/↓ to re-select or Esc to dismiss."
+                                    .to_string(),
+                            );
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    if let Some(tok) = this
+                        .state
+                        .unresolved_leading_mention_token()
+                        .map(str::to_string)
+                    {
+                        this.state.composer_error = Some(format!(
+                            "Unknown recipient `{tok}` — pick a live @member, @group, or @all (or press Esc to send literally)."
+                        ));
+                        cx.notify();
+                        return;
+                    }
+                    if this.state.can_submit_composer() {
+                        this.submit_composer(window, cx);
+                        return;
+                    }
+                    if matches!(this.state.composer_mode, ComposerMode::NewMessage { .. })
+                        && !this.state.composer_sending
+                        && this.state.uncertain_op_id.is_none()
+                    {
+                        let trimmed = this.state.draft_text.trim();
+                        if !trimmed.is_empty() && this.state.target_tokens.is_empty() {
+                            this.state.composer_error = Some(
+                                "Pick a recipient first (type @member, @group, or @all)."
+                                    .to_string(),
+                            );
+                            cx.notify();
+                        }
+                    }
+                }
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        )
         .detach();
 
         cx.subscribe(&search_input, |this, entity, ev: &InputEvent, cx| {
@@ -455,6 +533,7 @@ impl CompanionView {
             palette_focus_handle: cx.focus_handle(),
             dock_focus_handle: cx.focus_handle(),
             composer_input,
+            mention_scroll_handle: ScrollHandle::new(),
             search_input,
             group_name_input,
             font_filter_input,
@@ -818,6 +897,7 @@ impl CompanionView {
     pub fn refresh_recipient_preview(&mut self, cx: &mut Context<Self>) {
         let targets = self.state.target_tokens.clone();
         let expected_binding = self.state.selected_member_binding.clone();
+        let expected_bindings = self.state.selected_member_bindings.clone();
         if !self.state.composer_sending
             && self.state.uncertain_op_id.is_none()
             && self.state.submitted_op.is_none()
@@ -841,6 +921,7 @@ impl CompanionView {
                 if !matches!(this.state.composer_mode, ComposerMode::NewMessage { .. })
                     || this.state.target_tokens != expected_targets
                     || this.state.selected_member_binding != expected_binding
+                    || this.state.selected_member_bindings != expected_bindings
                 {
                     return;
                 }
@@ -932,6 +1013,58 @@ impl CompanionView {
         .detach();
     }
 
+    /// Returns `true` while any modal, palette, settings, docking, or inline group overlay
+    /// should block background Composer/Roster shortcuts (`R2-Low2`, `Astra M3`).
+    const fn has_blocking_overlay(&self) -> bool {
+        self.state.active_confirmation_detail.is_some()
+            || self.state.palette_open
+            || self.state.settings_open
+            || self.state.dock_modal_open
+            || self.state.group_dialog.is_some()
+    }
+
+    /// Promotes any completed leading `@member ` / `@group ` / `@all ` tokens in `draft_text`
+    /// into Composer targets and refreshes authoritative broker preview (`Astra H1`).
+    fn promote_leading_mentions_if_any(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut promoted = false;
+        for _ in 0..16 {
+            let Some((cand, remainder)) = self.state.extract_completed_leading_mention() else {
+                break;
+            };
+            self.state.apply_mention_candidate(&cand);
+            self.state.draft_text = remainder;
+            promoted = true;
+        }
+        if promoted {
+            let updated = self.state.draft_text.clone();
+            self.composer_input.update(cx, |inp, cx| {
+                inp.set_value(&updated, window, cx);
+            });
+            self.refresh_recipient_preview(cx);
+        }
+    }
+
+    /// Promotes a selected `@` mention candidate into Composer targets, updates the input
+    /// draft cleanly, keeps keyboard focus in the Composer, and refreshes authoritative preview.
+    fn accept_mention_candidate(
+        &mut self,
+        cand: &ComposerMentionCandidate,
+        remainder: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.apply_mention_candidate(cand);
+        self.state.draft_text = remainder.clone();
+        self.mention_scroll_handle.scroll_to_item(0);
+        self.composer_input.update(cx, |inp, cx| {
+            inp.set_value(&remainder, window, cx);
+        });
+        let focus = self.composer_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.refresh_recipient_preview(cx);
+        cx.notify();
+    }
+
     /// Submits Operator Mail (New Message via `SendValidated` or Reply via `Reply`) with strict
     /// draft preservation and same-`op_id` idempotent retries after uncertain timeouts (`I7`, `M4`).
     #[allow(clippy::too_many_lines)]
@@ -990,6 +1123,7 @@ impl CompanionView {
         let mode_for_err = mode.clone();
         let expected_targets_for_err = targets.clone();
         let expected_binding_for_err = self.state.selected_member_binding.clone();
+        let expected_bindings_for_err = self.state.selected_member_bindings.clone();
         let expected_mode_for_err = mode.clone();
         cx.spawn_in(window, async move |weak, cx| {
             let send_res = cx
@@ -1036,6 +1170,14 @@ impl CompanionView {
                             return;
                         }
                         this.state.clear_composer_op_tracking();
+                        // Reset per-draft mention dismissal/selection (`Astra H3`) and mark
+                        // retained targets as carried over so a new leading `@bob` replaces
+                        // instead of silently accumulating (`Astra M1`).
+                        this.state.mention_dismissed_query = None;
+                        this.state.mention_selected_token = None;
+                        this.state.mention_selected_idx = 0;
+                        this.state.composer_targets_from_prior_send =
+                            !this.state.target_tokens.is_empty();
                         // Clear draft ONLY if the user did not edit it while the send was in flight (`M7`, `R4-Low1`).
                         if this.state.draft_text.trim() == submitted_draft.trim() {
                             this.state.draft_text.clear();
@@ -1152,6 +1294,7 @@ impl CompanionView {
                         if this.state.composer_mode != expected_mode_for_err
                             || this.state.target_tokens != expected_targets_for_err
                             || this.state.selected_member_binding != expected_binding_for_err
+                            || this.state.selected_member_bindings != expected_bindings_for_err
                         {
                             this.state.composer_error = Some(
                                 "Prior target preview changed before send completed; current selection preserved."
@@ -2585,11 +2728,14 @@ impl CompanionView {
                     .border_1()
                     .border_color(rgb(p.attention))
                     .flex()
-                    .items_center()
+                    .items_start()
                     .justify_between()
                     .gap_2()
+                    .overflow_hidden()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .text_color(rgb(p.attention_text))
                             .child(format!(
@@ -2598,13 +2744,15 @@ impl CompanionView {
                             )),
                     )
                     .child(
-                        Button::new("btn-resync-gap")
-                            .accessibility_id("btn-resync-gap")
-                            .compact()
-                            .label("Resync Now")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.request_gap_resync();
-                            })),
+                        div().flex_shrink_0().child(
+                            Button::new("btn-resync-gap")
+                                .accessibility_id("btn-resync-gap")
+                                .compact()
+                                .label("Resync Now")
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.request_gap_resync();
+                                })),
+                        ),
                     ),
             );
         }
@@ -2730,6 +2878,7 @@ impl CompanionView {
                             })
                             .child(
                                 Button::new("btn-dismiss-notice")
+                                    .accessibility_label("Dismiss notice")
                                     .ghost()
                                     .compact()
                                     .label("×")
@@ -2963,6 +3112,7 @@ impl CompanionView {
                     let short_id = rep.short_id.clone();
                     let sender = rep.sender_name.clone();
                     let msg_id = rep.msg_id.clone();
+                    let rep_inspect = rep.clone();
                     actions = actions
                         .child(
                             Button::new(SharedString::from(format!("btn-attn-reply-{idx}")))
@@ -2978,6 +3128,27 @@ impl CompanionView {
                                         window,
                                         cx,
                                     );
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("btn-attn-inspect-rep-{idx}")))
+                                .accessibility_id(SharedString::from(format!(
+                                    "btn-attn-inspect-rep-{idx}"
+                                )))
+                                .accessibility_label(SharedString::from(format!(
+                                    "Inspect reply #{} from @{}",
+                                    rep.short_id, rep.sender_name
+                                )))
+                                .outline()
+                                .xsmall()
+                                .compact()
+                                .disabled(disabled_row)
+                                .label("Inspect")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.active_tab = ActiveTab::Stream;
+                                    this.state.inspected =
+                                        Some(InspectedDetail::OperatorReply(rep_inspect.clone()));
+                                    cx.notify();
                                 })),
                         )
                         .child(
@@ -3440,18 +3611,7 @@ impl CompanionView {
                                         {
                                             return;
                                         }
-                                        this.state.selected_member_conv_id = None;
-                                        this.state.selected_member_binding = None;
-                                        this.state.selected_group_id = None;
-                                        this.state.composer_mode = ComposerMode::NewMessage {
-                                            msg_type: match this.state.composer_mode {
-                                                ComposerMode::NewMessage { msg_type } => msg_type,
-                                                ComposerMode::ReplyTo { .. } => {
-                                                    MessageType::Request
-                                                }
-                                            },
-                                        };
-                                        this.state.target_tokens = vec!["@all".to_string()];
+                                        this.state.select_all_target();
                                         this.refresh_recipient_preview(cx);
                                         cx.notify();
                                     })),
@@ -3901,6 +4061,10 @@ impl CompanionView {
                                                     "btn-focus-{}",
                                                     member.name
                                                 )))
+                                                .accessibility_label(SharedString::from(format!(
+                                                    "Focus @{}",
+                                                    member.name
+                                                )))
                                                 .outline()
                                                 .xsmall()
                                                 .compact()
@@ -3913,6 +4077,11 @@ impl CompanionView {
                                                 Button::new(SharedString::from(format!(
                                                     "btn-mem-dnd-{}",
                                                     member.conversation_id
+                                                )))
+                                                .accessibility_label(SharedString::from(format!(
+                                                    "{} DND for @{}",
+                                                    if m_dnd_on { "Disable" } else { "Enable" },
+                                                    member.name
                                                 )))
                                                 .ghost()
                                                 .xsmall()
@@ -3930,6 +4099,10 @@ impl CompanionView {
                                                 Button::new(SharedString::from(format!(
                                                     "btn-mem-move-{}",
                                                     member.conversation_id
+                                                )))
+                                                .accessibility_label(SharedString::from(format!(
+                                                    "Move @{} to group",
+                                                    member.name
                                                 )))
                                                 .ghost()
                                                 .xsmall()
@@ -3950,6 +4123,10 @@ impl CompanionView {
                                                     "btn-mem-up-{}",
                                                     member.conversation_id
                                                 )))
+                                                .accessibility_label(SharedString::from(format!(
+                                                    "Move @{} up",
+                                                    member.name
+                                                )))
                                                 .ghost()
                                                 .xsmall()
                                                 .compact()
@@ -3962,6 +4139,10 @@ impl CompanionView {
                                                 Button::new(SharedString::from(format!(
                                                     "btn-mem-dn-{}",
                                                     member.conversation_id
+                                                )))
+                                                .accessibility_label(SharedString::from(format!(
+                                                    "Move @{} down",
+                                                    member.name
                                                 )))
                                                 .ghost()
                                                 .xsmall()
@@ -3976,9 +4157,9 @@ impl CompanionView {
                             .when(!member.description.trim().is_empty(), |el| {
                                 el.child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
                                         .pl_1()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
                                         .text_xs()
                                         .text_color(rgb(p.muted))
                                         .child(sanitize_inline_text(&member.description)),
@@ -4234,8 +4415,70 @@ impl CompanionView {
         let can_send = self.state.can_submit_composer();
         let connected = matches!(self.state.connection, ConnectionState::Connected);
 
+        let mention_query_active = self.state.active_mention_query().is_some();
+        let mention_cands = self.state.mention_candidates();
+        let mention_sel = self.state.selected_mention_index(&mention_cands);
+
+        // Intercept `Input`'s own bound actions (`MoveUp`, `MoveDown`, `IndentInline` [Tab],
+        // `Escape`) in GPUI's capture phase before `Input` or `Root` handles them (`Astra M1`,
+        // matching `gpui-component`'s own `list_popup.rs` pattern).
         let mut box_el = div()
             .id("operator-composer")
+            .capture_action(cx.listener(|this, _: &InputMoveUp, _, cx| {
+                let cands = this.state.mention_candidates();
+                if !cands.is_empty() {
+                    let len = cands.len();
+                    let cur = this.state.selected_mention_index(&cands).unwrap_or(0);
+                    let next = (cur + len - 1) % len;
+                    this.state.mention_selected_idx = next;
+                    this.state.mention_selected_token = Some(cands[next].token.clone());
+                    this.mention_scroll_handle.scroll_to_item(next);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &InputMoveDown, _, cx| {
+                let cands = this.state.mention_candidates();
+                if !cands.is_empty() {
+                    let len = cands.len();
+                    let cur = this.state.selected_mention_index(&cands);
+                    let next = cur.map_or(0, |i| (i + 1) % len);
+                    this.state.mention_selected_idx = next;
+                    this.state.mention_selected_token = Some(cands[next].token.clone());
+                    this.mention_scroll_handle.scroll_to_item(next);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &InputIndentInline, window, cx| {
+                let cands = this.state.mention_candidates();
+                if !cands.is_empty() {
+                    cx.stop_propagation();
+                    if let Some(idx) = this.state.selected_mention_index(&cands) {
+                        let picked = cands[idx].clone();
+                        this.accept_mention_candidate(&picked, String::new(), window, cx);
+                    } else {
+                        this.state.composer_error = Some(
+                            "Highlighted recipient changed — press ↑/↓ to re-select or Esc to dismiss."
+                                .to_string(),
+                        );
+                        cx.notify();
+                    }
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &InputEscape, _, cx| {
+                if let Some(name) = this
+                    .state
+                    .active_or_unresolved_mention_name()
+                    .map(str::to_string)
+                {
+                    this.state.mention_dismissed_query = Some(name);
+                    this.state.mention_selected_token = None;
+                    this.state.composer_error = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .flex_shrink_0()
             .w_full()
             .px_2()
@@ -4246,6 +4489,129 @@ impl CompanionView {
             .flex()
             .flex_col()
             .gap_1();
+
+        if mention_query_active {
+            let mut popup = div()
+                .id("composer-mention-popup")
+                .track_scroll(&self.mention_scroll_handle)
+                .w_full()
+                .max_h(px(148.0))
+                .overflow_y_scroll()
+                .rounded_sm()
+                .bg(rgb(p.surface_elevated))
+                .border_1()
+                .border_color(rgb(p.accent))
+                .p_1()
+                .flex()
+                .flex_col()
+                .gap_0p5();
+            if mention_cands.is_empty() {
+                popup = popup.child(
+                    div()
+                        .px_1p5()
+                        .py_1()
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .child("No matching @member or @group (Esc to dismiss)"),
+                );
+            } else {
+                for (idx, cand) in mention_cands.iter().enumerate() {
+                    let is_sel = mention_sel == Some(idx);
+                    let cand_click = cand.clone();
+                    let dot_hex = match &cand.kind {
+                        MentionKind::Member { active: true, .. } => p.accent,
+                        MentionKind::Member { active: false, .. } => p.muted,
+                        MentionKind::Group { .. } => p.reply,
+                        MentionKind::All { .. } => p.attention,
+                    };
+                    let tok_clean = sanitize_inline_text(&cand.token);
+                    let det_clean = sanitize_inline_text(&cand.detail);
+                    let a11y_label = if is_sel {
+                        format!("{tok_clean}, {det_clean} (selected)")
+                    } else {
+                        format!("{tok_clean}, {det_clean}")
+                    };
+                    popup = popup.child(
+                        Button::new(SharedString::from(format!("mention-cand-{idx}")))
+                            .accessibility_id(SharedString::from(format!("mention-cand-{idx}")))
+                            .accessibility_label(SharedString::from(a11y_label))
+                            .tooltip(tok_clean.clone())
+                            .ghost()
+                            .xsmall()
+                            .compact()
+                            .selected(is_sel)
+                            .w_full()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.accept_mention_candidate(
+                                    &cand_click,
+                                    String::new(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_start()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(rgb(dot_hex)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .text_xs()
+                                                    .font_weight(if is_sel {
+                                                        gpui_kit::FontWeight::SEMIBOLD
+                                                    } else {
+                                                        gpui_kit::FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(rgb(if is_sel {
+                                                        p.accent_text
+                                                    } else {
+                                                        p.text
+                                                    }))
+                                                    .child(tok_clean),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(rgb(p.muted))
+                                            .child(det_clean),
+                                    ),
+                            ),
+                    );
+                }
+                popup = popup.child(
+                    div()
+                        .px_1p5()
+                        .pt_0p5()
+                        .border_t_1()
+                        .border_color(rgb(p.border))
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .child("↑↓ navigate · ⇥/↵ select · Esc dismiss"),
+                );
+            }
+            box_el = box_el.child(popup);
+        }
 
         // Explicit Mode Bar: `New Message` (Info 1 | Request 2) vs `Reply to #short_id`.
         match &self.state.composer_mode {
@@ -4270,28 +4636,36 @@ impl CompanionView {
                     .as_ref()
                     .is_some_and(|pr| pr.is_broadcast);
 
+                let op_locked = self.state.composer_sending
+                    || self.state.uncertain_op_id.is_some()
+                    || self.state.submitted_op.is_some();
+                let has_targets = !self.state.target_tokens.is_empty();
+
                 box_el = box_el.child(
                     div()
+                        .w_full()
                         .flex()
-                        .items_center()
+                        .items_start()
                         .justify_between()
                         .gap_1()
+                        .overflow_hidden()
                         .child(
                             div()
                                 .flex()
-                                .items_center()
+                                .items_start()
                                 .min_w_0()
                                 .flex_1()
-                                .overflow_hidden()
                                 .gap_1()
                                 .child(
                                     div()
+                                        .id("composer-target-summary-text")
+                                        .flex_1()
                                         .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
+                                        .max_h(px(48.0))
+                                        .overflow_y_scroll()
                                         .text_xs()
                                         .text_color(rgb(p.accent_text))
-                                        .child(target_summary),
+                                        .child(sanitize_inline_text(&target_summary)),
                                 )
                                 .when(is_bcast, |el| {
                                     el.child(
@@ -4304,12 +4678,25 @@ impl CompanionView {
                                             .text_color(rgb(p.attention_text))
                                             .child("Broadcast"),
                                     )
+                                })
+                                .when(has_targets && !op_locked, |el| {
+                                    el.child(
+                                        Button::new("btn-clear-targets")
+                                            .accessibility_id("btn-clear-targets")
+                                            .accessibility_label("Clear recipients")
+                                            .tooltip("Clear recipients")
+                                            .ghost()
+                                            .xsmall()
+                                            .compact()
+                                            .label("×")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.state.clear_composer_targets();
+                                                cx.notify();
+                                            })),
+                                    )
                                 }),
                         )
                         .child({
-                            let op_locked = self.state.composer_sending
-                                || self.state.uncertain_op_id.is_some()
-                                || self.state.submitted_op.is_some();
                             let mut info_btn = Button::new("btn-type-info")
                                 .accessibility_id("btn-type-info")
                                 .xsmall()
@@ -4389,8 +4776,12 @@ impl CompanionView {
                 } else {
                     "resolving reply recipients…".to_string()
                 };
+                let reply_banner_text = sanitize_inline_text(&format!(
+                    "Reply to #{short_id} (from {parent_sender} → {recip_label})"
+                ));
                 box_el = box_el.child(
                     div()
+                        .w_full()
                         .px_2()
                         .py_1()
                         .rounded_sm()
@@ -4398,36 +4789,49 @@ impl CompanionView {
                         .border_1()
                         .border_color(rgb(p.reply))
                         .flex()
-                        .items_center()
+                        .items_start()
                         .justify_between()
                         .gap_1()
-                        .child(div().text_xs().text_color(rgb(p.reply_text)).child(format!(
-                            "Reply to #{short_id} (from {parent_sender} → {recip_label})"
-                        )))
+                        .overflow_hidden()
                         .child(
-                            Button::new("btn-cancel-reply-mode")
-                                .ghost()
-                                .compact()
-                                .disabled(
-                                    self.state.composer_sending
-                                        || self.state.uncertain_op_id.is_some()
-                                        || self.state.submitted_op.is_some(),
-                                )
-                                .label("Cancel")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if this.state.composer_sending
-                                        || this.state.uncertain_op_id.is_some()
-                                        || this.state.submitted_op.is_some()
-                                    {
-                                        return;
-                                    }
-                                    this.state.composer_mode = ComposerMode::default();
-                                    this.state.recipient_preview = None;
-                                    this.state.preview_failed = false;
-                                    this.state.pending_send_op_id = None;
-                                    this.refresh_recipient_preview(cx);
-                                    cx.notify();
-                                })),
+                            div()
+                                .id(SharedString::from(format!(
+                                    "composer-reply-banner-{short_id}"
+                                )))
+                                .flex_1()
+                                .min_w_0()
+                                .max_h(px(64.0))
+                                .overflow_y_scroll()
+                                .text_xs()
+                                .text_color(rgb(p.reply_text))
+                                .child(reply_banner_text),
+                        )
+                        .child(
+                            div().flex_shrink_0().child(
+                                Button::new("btn-cancel-reply-mode")
+                                    .ghost()
+                                    .compact()
+                                    .disabled(
+                                        self.state.composer_sending
+                                            || self.state.uncertain_op_id.is_some()
+                                            || self.state.submitted_op.is_some(),
+                                    )
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.state.composer_sending
+                                            || this.state.uncertain_op_id.is_some()
+                                            || this.state.submitted_op.is_some()
+                                        {
+                                            return;
+                                        }
+                                        this.state.composer_mode = ComposerMode::default();
+                                        this.state.recipient_preview = None;
+                                        this.state.preview_failed = false;
+                                        this.state.pending_send_op_id = None;
+                                        this.refresh_recipient_preview(cx);
+                                        cx.notify();
+                                    })),
+                            ),
                         ),
                 );
             }
@@ -4436,9 +4840,14 @@ impl CompanionView {
         if let Some(ref stale) = self.state.preview_stale_notice {
             box_el = box_el.child(
                 div()
+                    .id("composer-stale-notice")
+                    .w_full()
+                    .min_w_0()
+                    .max_h(px(72.0))
+                    .overflow_y_scroll()
                     .text_xs()
                     .text_color(rgb(p.attention_text))
-                    .child(stale.clone()),
+                    .child(sanitize_inline_text(stale)),
             );
         }
 
@@ -4454,13 +4863,16 @@ impl CompanionView {
                 div()
                     .w_full()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .justify_between()
                     .gap_1p5()
                     .child(
                         div()
+                            .id("composer-uncertain-notice")
                             .flex_1()
                             .min_w_0()
+                            .max_h(px(72.0))
+                            .overflow_y_scroll()
                             .text_xs()
                             .text_color(rgb(p.urgent_text))
                             .child(sanitize_inline_text(&msg)),
@@ -4506,13 +4918,16 @@ impl CompanionView {
                 div()
                     .w_full()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .justify_between()
                     .gap_1()
                     .child(
                         div()
+                            .id("composer-retry-notice")
                             .flex_1()
                             .min_w_0()
+                            .max_h(px(72.0))
+                            .overflow_y_scroll()
                             .text_xs()
                             .text_color(rgb(p.attention_text))
                             .child(sanitize_inline_text(&msg)),
@@ -4525,9 +4940,10 @@ impl CompanionView {
                                 .xsmall()
                                 .compact()
                                 .label("New op")
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.state.clear_composer_op_tracking();
                                     this.state.composer_error = None;
+                                    this.promote_leading_mentions_if_any(window, cx);
                                     cx.notify();
                                 })),
                         ),
@@ -4536,6 +4952,11 @@ impl CompanionView {
         } else if let Some(ref err) = self.state.composer_error {
             box_el = box_el.child(
                 div()
+                    .id("composer-error-notice")
+                    .w_full()
+                    .min_w_0()
+                    .max_h(px(72.0))
+                    .overflow_y_scroll()
                     .text_xs()
                     .text_color(rgb(p.urgent_text))
                     .child(sanitize_inline_text(err)),
@@ -4711,79 +5132,93 @@ impl CompanionView {
             };
 
             let inspect_sid = short_id_opt.clone();
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("stream-ev-{}", ev.seq)))
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(rgb(p.surface))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(p.muted))
-                                            .child(format!("#{}", ev.seq)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(rgb(kind_color))
-                                            .child(ev.event_kind.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(p.text))
-                                            .child(sanitize_inline_text(sender)),
-                                    )
-                                    .when_some(short_id_opt, |el, sid| {
-                                        el.child(
+            list =
+                list.child(
+                    div()
+                        .id(SharedString::from(format!("stream-ev-{}", ev.seq)))
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(rgb(p.surface))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(rgb(p.reply_text))
-                                                .child(format!("#{sid}")),
+                                                .text_color(rgb(p.muted))
+                                                .child(format!("#{}", ev.seq)),
                                         )
-                                    }),
-                            )
-                            .when(!preview.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(p.muted))
-                                        .child(sanitize_inline_text(preview)),
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(rgb(kind_color))
+                                                .child(ev.event_kind.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(p.text))
+                                                .child(sanitize_inline_text(sender)),
+                                        )
+                                        .when_some(short_id_opt, |el, sid| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(p.reply_text))
+                                                    .child(format!("#{sid}")),
+                                            )
+                                        }),
                                 )
-                            }),
-                    )
-                    .when_some(inspect_sid, |el, sid| {
-                        el.child(
-                            Button::new(SharedString::from(format!("btn-inspect-ev-{}", ev.seq)))
-                                .ghost()
-                                .xsmall()
-                                .compact()
-                                .label("Show")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.inspect_message(&sid, cx);
-                                })),
+                                .when(!preview.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(rgb(p.muted))
+                                            .child(sanitize_inline_text(preview)),
+                                    )
+                                }),
                         )
-                    }),
-            );
+                        .when_some(inspect_sid, |el, sid| {
+                            el.child(
+                                div().flex_shrink_0().child(
+                                    Button::new(SharedString::from(format!(
+                                        "btn-inspect-ev-{}",
+                                        ev.seq
+                                    )))
+                                    .accessibility_label(SharedString::from(format!(
+                                        "Inspect message #{sid}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .compact()
+                                    .label("Show")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.inspect_message(&sid, cx);
+                                    })),
+                                ),
+                            )
+                        }),
+                );
         }
 
         pane = pane.child(list);
@@ -4880,6 +5315,14 @@ impl CompanionView {
                         )))
                         .child(
                             div()
+                                .id(SharedString::from(format!(
+                                    "inspector-msg-body-{}",
+                                    shown.short_id
+                                )))
+                                .w_full()
+                                .min_w_0()
+                                .max_h(px(180.0))
+                                .overflow_y_scroll()
                                 .p_2()
                                 .rounded_sm()
                                 .bg(rgb(p.bg))
@@ -4891,7 +5334,18 @@ impl CompanionView {
                                 )),
                         );
                     if !shown.deliveries.is_empty() {
-                        let mut dlv_box = div().flex().flex_col().gap_0p5();
+                        let mut dlv_box = div()
+                            .id(SharedString::from(format!(
+                                "inspector-msg-deliveries-{}",
+                                shown.short_id
+                            )))
+                            .w_full()
+                            .min_w_0()
+                            .max_h(px(96.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5();
                         for d in &shown.deliveries {
                             dlv_box = dlv_box.child(
                                 div().text_xs().text_color(rgb(p.muted)).child(format!(
@@ -4938,40 +5392,127 @@ impl CompanionView {
                 .border_1()
                 .border_color(rgb(p.urgent))
                 .flex()
-                .items_center()
+                .items_start()
                 .justify_between()
                 .gap_2()
-                .child(div().text_xs().text_color(rgb(p.text)).child(format!(
-                    "Alert {} ({}) from @{}: {}",
-                    a.alert_id,
-                    a.urgency,
-                    sanitize_inline_text(&a.sender_name),
-                    sanitize_inline_text(&a.message)
-                )))
                 .child(
-                    Button::new("btn-close-inspector-alert")
-                        .ghost()
-                        .xsmall()
-                        .compact()
-                        .label("×")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.inspected = None;
-                            cx.notify();
-                        })),
+                    div()
+                        .id(SharedString::from(format!(
+                            "inspector-alert-body-{}",
+                            a.alert_id
+                        )))
+                        .flex_1()
+                        .min_w_0()
+                        .max_h(px(140.0))
+                        .overflow_y_scroll()
+                        .text_xs()
+                        .text_color(rgb(p.text))
+                        .child(format!(
+                            "Alert {} ({}) from @{}: {}",
+                            a.alert_id,
+                            a.urgency,
+                            sanitize_inline_text(&a.sender_name),
+                            sanitize_inline_text(&a.message)
+                        )),
+                )
+                .child(
+                    div().flex_shrink_0().child(
+                        Button::new("btn-close-inspector-alert")
+                            .accessibility_label("Close alert inspector")
+                            .ghost()
+                            .xsmall()
+                            .compact()
+                            .label("×")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.inspected = None;
+                                cx.notify();
+                            })),
+                    ),
                 ),
-            InspectedDetail::OperatorReply(r) => div()
-                .id("inspector-drawer")
-                .mx_2()
-                .mb_1p5()
-                .p_2p5()
-                .rounded_md()
-                .bg(rgb(p.surface_elevated))
-                .border_1()
-                .border_color(rgb(p.reply))
-                .child(format!(
-                    "Reply #{} from @{}: {}",
-                    r.short_id, r.sender_name, r.body_preview
-                )),
+            InspectedDetail::OperatorReply(r) => {
+                let reply_sid = r.short_id.clone();
+                let reply_sender = r.sender_name.clone();
+                div()
+                    .id("inspector-drawer")
+                    .mx_2()
+                    .mb_1p5()
+                    .p_2p5()
+                    .rounded_md()
+                    .bg(rgb(p.surface_elevated))
+                    .border_1()
+                    .border_color(rgb(p.reply))
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.reply_text))
+                                    .child(format!(
+                                        "Reply #{} from @{}",
+                                        sanitize_inline_text(&r.short_id),
+                                        sanitize_inline_text(&r.sender_name)
+                                    )),
+                            )
+                            .child(
+                                div().flex_shrink_0().child(
+                                    Button::new("btn-close-inspector-reply")
+                                        .accessibility_label("Close reply inspector")
+                                        .ghost()
+                                        .xsmall()
+                                        .compact()
+                                        .label("×")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.inspected = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "inspector-reply-body-{}",
+                                r.short_id
+                            )))
+                            .w_full()
+                            .min_w_0()
+                            .max_h(px(120.0))
+                            .overflow_y_scroll()
+                            .p_2()
+                            .rounded_sm()
+                            .bg(rgb(p.bg))
+                            .text_xs()
+                            .text_color(rgb(p.text))
+                            .child(sanitize_inline_text(&r.body_preview)),
+                    )
+                    .child(
+                        div().flex().gap_1p5().child(
+                            Button::new("btn-inspector-reply-op")
+                                .accessibility_label("Reply to operator reply")
+                                .primary()
+                                .compact()
+                                .label("Reply")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.prime_reply_with_preview(
+                                        reply_sid.clone(),
+                                        reply_sender.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                    )
+            }
         }
     }
 
@@ -5092,7 +5633,10 @@ impl CompanionView {
                         )
                         .child(
                             div()
-                                .id("cfm-payload-scroll")
+                                .id(SharedString::from(format!(
+                                    "cfm-payload-scroll-{}",
+                                    detail.confirmation_id
+                                )))
                                 .max_h(px(220.0))
                                 .overflow_y_scroll()
                                 .p_2()
@@ -6875,6 +7419,17 @@ impl Render for CompanionView {
                 {
                     return;
                 }
+                if let Some(tok) = this
+                    .state
+                    .unresolved_leading_mention_token()
+                    .map(str::to_string)
+                {
+                    this.state.composer_error = Some(format!(
+                        "Unknown recipient `{tok}` — pick a live @member, @group, or @all (or press Esc to send literally)."
+                    ));
+                    cx.notify();
+                    return;
+                }
                 this.submit_composer(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ReorderMemberUp, _, cx| {
@@ -6921,6 +7476,16 @@ impl Render for CompanionView {
                     this.close_settings(window, cx);
                 } else if this.state.group_dialog.is_some() {
                     this.state.group_dialog = None;
+                    cx.notify();
+                } else if this.composer_input.read(cx).focus_handle(cx).is_focused(window)
+                    && let Some(name) = this
+                        .state
+                        .active_or_unresolved_mention_name()
+                        .map(str::to_string)
+                {
+                    this.state.mention_dismissed_query = Some(name);
+                    this.state.mention_selected_token = None;
+                    this.state.composer_error = None;
                     cx.notify();
                 } else if this.state.inspected.is_some() {
                     this.state.inspected = None;

@@ -262,6 +262,33 @@ pub struct GapNotice {
     pub last_missed_seq: i64,
 }
 
+/// Category of an inline `@` mention completion candidate in the Operator Mail Composer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MentionKind {
+    Member {
+        conversation_id: String,
+        membership_epoch: i64,
+        harness: String,
+        active: bool,
+    },
+    Group {
+        group_id: String,
+        member_count: usize,
+    },
+    All {
+        member_count: usize,
+    },
+}
+
+/// Ranked inline `@` recipient autocomplete candidate (`@member`, `@group`, or `@all`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerMentionCandidate {
+    pub token: String,
+    pub display_name: String,
+    pub detail: String,
+    pub kind: MentionKind,
+}
+
 /// Inline feedback toast / action notice (e.g. `FocusMember` outcome with copyable `resume_cmd`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionNotice {
@@ -402,13 +429,18 @@ pub struct CompanionState {
     // `H4` binds direct member selection to `(conv_id, membership_epoch)`, `L8` tracks `preview_failed`!)
     pub selected_member_conv_id: Option<String>,
     pub selected_member_binding: Option<(String, i64)>,
+    pub selected_member_bindings: Vec<(String, String, i64)>,
     pub selected_group_id: Option<String>,
     pub composer_mode: ComposerMode,
     pub target_tokens: Vec<String>,
+    pub composer_targets_from_prior_send: bool,
     pub recipient_preview: Option<RecipientPreviewView>,
     pub preview_failed: bool,
     pub preview_stale_notice: Option<String>,
     pub draft_text: String,
+    pub mention_selected_idx: usize,
+    pub mention_selected_token: Option<String>,
+    pub mention_dismissed_query: Option<String>,
     pub composer_sending: bool,
     pub submitted_op: Option<InFlightComposerOp>,
     pub pending_send_op_id: Option<String>,
@@ -490,13 +522,18 @@ impl CompanionState {
             confirmation_detail_error: None,
             selected_member_conv_id: None,
             selected_member_binding: None,
+            selected_member_bindings: Vec::new(),
             selected_group_id: None,
             composer_mode: ComposerMode::default(),
             target_tokens: Vec::new(),
+            composer_targets_from_prior_send: false,
             recipient_preview: None,
             preview_failed: false,
             preview_stale_notice: None,
             draft_text: String::new(),
+            mention_selected_idx: 0,
+            mention_selected_token: None,
+            mention_dismissed_query: None,
             composer_sending: false,
             submitted_op: None,
             pending_send_op_id: None,
@@ -1241,7 +1278,13 @@ impl CompanionState {
         self.selected_member_conv_id = Some(member.conversation_id.clone());
         self.selected_member_binding =
             Some((member.conversation_id.clone(), member.membership_epoch));
+        self.selected_member_bindings = vec![(
+            member.name.clone(),
+            member.conversation_id.clone(),
+            member.membership_epoch,
+        )];
         self.selected_group_id = None;
+        self.composer_targets_from_prior_send = false;
         self.composer_mode = ComposerMode::NewMessage {
             msg_type: match self.composer_mode {
                 ComposerMode::NewMessage { msg_type } => msg_type,
@@ -1258,6 +1301,8 @@ impl CompanionState {
         self.selected_group_id = Some(group.group_id.clone());
         self.selected_member_conv_id = None;
         self.selected_member_binding = None;
+        self.selected_member_bindings.clear();
+        self.composer_targets_from_prior_send = false;
         self.composer_mode = ComposerMode::NewMessage {
             msg_type: match self.composer_mode {
                 ComposerMode::NewMessage { msg_type } => msg_type,
@@ -1269,8 +1314,507 @@ impl CompanionState {
         self.composer_error = None;
     }
 
-    /// Validates that a `PreviewRecipients` response still matches any direct roster member
-    /// selection's `(conversation_id, membership_epoch)` in `NewMessage` mode (`H4`, `R7 Low 1`).
+    /// Selects `@all` broadcast targeting in `NewMessage` mode.
+    pub fn select_all_target(&mut self) {
+        self.selected_member_conv_id = None;
+        self.selected_member_binding = None;
+        self.selected_member_bindings.clear();
+        self.selected_group_id = None;
+        self.composer_targets_from_prior_send = false;
+        self.composer_mode = ComposerMode::NewMessage {
+            msg_type: match self.composer_mode {
+                ComposerMode::NewMessage { msg_type } => msg_type,
+                ComposerMode::ReplyTo { .. } => MessageType::Request,
+            },
+        };
+        self.target_tokens = vec!["@all".to_string()];
+        self.preview_stale_notice = None;
+        self.composer_error = None;
+    }
+
+    /// Strips leading whitespace, control characters, and invisible/bidi Unicode formatters
+    /// (`Astra H4`) so pasted zero-width prefixes like `\u{200B}@alice` cannot bypass mention
+    /// matching or the unresolved-recipient guard.
+    pub fn trim_leading_ws_and_invisibles(s: &str) -> &str {
+        s.trim_start_matches(|ch: char| {
+            ch.is_whitespace()
+                || ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{0085}'
+                        | '\u{00AD}'
+                        | '\u{034F}'
+                        | '\u{061C}'
+                        | '\u{115F}'..='\u{1160}'
+                        | '\u{180B}'..='\u{180E}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'..='\u{202E}'
+                        | '\u{2060}'..='\u{206F}'
+                        | '\u{3164}'
+                        | '\u{FE00}'..='\u{FE0F}'
+                        | '\u{FEFF}'
+                        | '\u{FFA0}'
+                        | '\u{FFF9}'..='\u{FFFB}'
+                        | '\u{E0000}'..='\u{E01EF}'
+                )
+        })
+    }
+
+    /// Returns `true` when the Composer may safely accept inline `@` recipient selection changes
+    /// (strictly `NewMessage` mode with no in-flight or retry-locked operation).
+    pub fn can_edit_composer_targets(&self) -> bool {
+        matches!(self.composer_mode, ComposerMode::NewMessage { .. })
+            && !self.composer_sending
+            && self.uncertain_op_id.is_none()
+            && self.submitted_op.is_none()
+    }
+
+    /// Returns the active leading `@<query>` prefix being typed in the Composer input when
+    /// inline `@` recipient autocomplete should be open, or `None` once a space is typed or
+    /// the user dismissed this exact query with Escape.
+    pub fn active_mention_query(&self) -> Option<&str> {
+        if !self.can_edit_composer_targets() {
+            return None;
+        }
+        let leading = Self::trim_leading_ws_and_invisibles(&self.draft_text);
+        let after_at = leading.strip_prefix('@')?;
+        if after_at.chars().any(char::is_whitespace) {
+            return None;
+        }
+        if self.mention_dismissed_query.as_deref() == Some(after_at) {
+            return None;
+        }
+        Some(after_at)
+    }
+
+    /// Returns an unresolved leading `@token` in `NewMessage` mode when the draft still begins
+    /// with `@` (after stripping whitespace/invisible formatters) and has NOT been explicitly
+    /// dismissed with `Esc` (`Astra H1`/`H4`). Prevents accidentally sending `@typo` or
+    /// `\u{200B}@alice` to previously selected targets (e.g. `@all`).
+    pub fn unresolved_leading_mention_token(&self) -> Option<&str> {
+        if !matches!(self.composer_mode, ComposerMode::NewMessage { .. }) {
+            return None;
+        }
+        let leading = Self::trim_leading_ws_and_invisibles(&self.draft_text);
+        if !leading.starts_with('@') {
+            return None;
+        }
+        let tok_end = leading.find(char::is_whitespace).unwrap_or(leading.len());
+        let tok = &leading[..tok_end];
+        let tok_name = tok.strip_prefix('@').unwrap_or("");
+        if self.mention_dismissed_query.as_deref() == Some(tok_name) {
+            return None;
+        }
+        Some(tok)
+    }
+
+    /// Returns the currently highlighted candidate index pinned by token (`Astra M2`).
+    /// If a live snapshot refresh removed the previously pinned candidate, returns `None`
+    /// so `Tab`/`Return` NEVER silently accept a shifted candidate like `@all` until the user
+    /// navigates (`Up`/`Down`) or edits the query.
+    pub fn selected_mention_index(&self, cands: &[ComposerMentionCandidate]) -> Option<usize> {
+        if cands.is_empty() {
+            return None;
+        }
+        if let Some(ref pinned) = self.mention_selected_token {
+            cands
+                .iter()
+                .position(|c| c.token.eq_ignore_ascii_case(pinned))
+        } else {
+            Some(self.mention_selected_idx.min(cands.len().saturating_sub(1)))
+        }
+    }
+
+    /// Returns the name (without `@`) of an active mention popup query OR an unresolved leading
+    /// `@token` so `Esc` can dismiss either without closing the Inspector drawer (`Astra M1`/`H1`).
+    pub fn active_or_unresolved_mention_name(&self) -> Option<&str> {
+        if let Some(q) = self.active_mention_query() {
+            return Some(q);
+        }
+        self.unresolved_leading_mention_token()
+            .and_then(|tok| tok.strip_prefix('@'))
+    }
+
+    /// Counts all members belonging to `group_id` or any nested descendant sub-group (`Astra L1`).
+    fn recursive_group_member_count(snap: &WatchSnapshot, group_id: &str) -> usize {
+        let mut children_by_parent: HashMap<&str, Vec<&str>> = HashMap::new();
+        for g in &snap.groups {
+            if let Some(ref pid) = g.parent_group_id {
+                children_by_parent
+                    .entry(pid.as_str())
+                    .or_default()
+                    .push(g.group_id.as_str());
+            }
+        }
+        let mut subtree_ids: HashSet<&str> = HashSet::new();
+        let mut stack: Vec<(&str, usize)> = vec![(group_id, 0)];
+        while let Some((gid, depth)) = stack.pop() {
+            if depth > 8 || !subtree_ids.insert(gid) {
+                continue;
+            }
+            if let Some(kids) = children_by_parent.get(gid) {
+                for &k in kids {
+                    stack.push((k, depth + 1));
+                }
+            }
+        }
+        snap.members
+            .iter()
+            .filter(|m| {
+                m.group_id
+                    .as_deref()
+                    .is_some_and(|gid| subtree_ids.contains(gid))
+            })
+            .count()
+    }
+
+    /// Returns up to 8 ranked `@member`, `@group`, and `@all` autocomplete candidates matching
+    /// the currently typed leading `@<query>` in the Composer input.
+    pub fn mention_candidates(&self) -> Vec<ComposerMentionCandidate> {
+        let Some(query) = self.active_mention_query() else {
+            return Vec::new();
+        };
+        let Some(ref snap) = self.snapshot else {
+            return Vec::new();
+        };
+        let q = query.to_ascii_lowercase();
+
+        let mut members_sorted: Vec<&MemberSummary> = snap.members.iter().collect();
+        members_sorted.sort_by(|a, b| {
+            let a_act = !a.status.eq_ignore_ascii_case("offline");
+            let b_act = !b.status.eq_ignore_ascii_case("offline");
+            b_act.cmp(&a_act).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+        });
+
+        let mut groups_sorted: Vec<&GroupSummary> = snap.groups.iter().collect();
+        groups_sorted.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        });
+
+        let total_yard_members = snap.total_members.max(snap.members.len());
+
+        let make_member = |m: &MemberSummary| -> ComposerMentionCandidate {
+            let active = !m.status.eq_ignore_ascii_case("offline");
+            let state_word = if active { "active" } else { "offline" };
+            ComposerMentionCandidate {
+                token: format!("@{}", m.name),
+                display_name: m.name.clone(),
+                detail: format!("{} · {}", m.harness, state_word),
+                kind: MentionKind::Member {
+                    conversation_id: m.conversation_id.clone(),
+                    membership_epoch: m.membership_epoch,
+                    harness: m.harness.clone(),
+                    active,
+                },
+            }
+        };
+        let make_group = |g: &GroupSummary| -> ComposerMentionCandidate {
+            let count = Self::recursive_group_member_count(snap, &g.group_id);
+            let truncated = snap.members_truncated || snap.groups_truncated;
+            let detail = if truncated {
+                format!("group · {count}+ members")
+            } else {
+                format!(
+                    "group · {count} member{}",
+                    if count == 1 { "" } else { "s" }
+                )
+            };
+            ComposerMentionCandidate {
+                token: format!("@{}", g.name),
+                display_name: g.name.clone(),
+                detail,
+                kind: MentionKind::Group {
+                    group_id: g.group_id.clone(),
+                    member_count: count,
+                },
+            }
+        };
+        let make_all = || -> ComposerMentionCandidate {
+            ComposerMentionCandidate {
+                token: "@all".to_string(),
+                display_name: "all".to_string(),
+                detail: format!(
+                    "broadcast · {total_yard_members} member{}",
+                    if total_yard_members == 1 { "" } else { "s" }
+                ),
+                kind: MentionKind::All {
+                    member_count: total_yard_members,
+                },
+            }
+        };
+
+        let mut out: Vec<ComposerMentionCandidate> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut push_unique = |cand: ComposerMentionCandidate| {
+            let key = cand.token.to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(cand);
+            }
+        };
+
+        // Tier 0 (`Astra M2`): Exact case-insensitive matches across members, groups, and `@all`
+        // strictly ahead of prefix matches so `@all` beats `@allison` and `@backend` beats `@backend-bot`.
+        if !q.is_empty() {
+            for m in &members_sorted {
+                if m.name.eq_ignore_ascii_case(&q) {
+                    push_unique(make_member(m));
+                }
+            }
+            for g in &groups_sorted {
+                if g.name.eq_ignore_ascii_case(&q) {
+                    push_unique(make_group(g));
+                }
+            }
+            if total_yard_members > 0 && q == "all" {
+                push_unique(make_all());
+            }
+        }
+
+        // Tier 1: Prefix matches (or all candidates when query is empty) on members, groups, `@all`.
+        for m in &members_sorted {
+            if q.is_empty() || m.name.to_ascii_lowercase().starts_with(&q) {
+                push_unique(make_member(m));
+            }
+        }
+        for g in &groups_sorted {
+            if q.is_empty() || g.name.to_ascii_lowercase().starts_with(&q) {
+                push_unique(make_group(g));
+            }
+        }
+        if total_yard_members > 0 && (q.is_empty() || "all".starts_with(&q)) {
+            push_unique(make_all());
+        }
+
+        // Tier 2: Substring matches on members, then groups.
+        if !q.is_empty() {
+            for m in &members_sorted {
+                if m.name.to_ascii_lowercase().contains(&q) {
+                    push_unique(make_member(m));
+                }
+            }
+            for g in &groups_sorted {
+                if g.name.to_ascii_lowercase().contains(&q) {
+                    push_unique(make_group(g));
+                }
+            }
+        }
+        out.truncate(8);
+        out
+    }
+
+    /// Resolves an exact `@member`, `@group`, or `@all` token against the live snapshot
+    /// (case-insensitive) for instant promotion when the user finishes typing `@token `.
+    pub fn find_exact_mention_candidate(
+        &self,
+        raw_token: &str,
+    ) -> Option<ComposerMentionCandidate> {
+        let name = raw_token.trim().strip_prefix('@')?;
+        if name.is_empty() {
+            return None;
+        }
+        let snap = self.snapshot.as_ref()?;
+        let total_yard_members = snap.total_members.max(snap.members.len());
+        if name.eq_ignore_ascii_case("all") && total_yard_members > 0 {
+            return Some(ComposerMentionCandidate {
+                token: "@all".to_string(),
+                display_name: "all".to_string(),
+                detail: format!(
+                    "broadcast · {total_yard_members} member{}",
+                    if total_yard_members == 1 { "" } else { "s" }
+                ),
+                kind: MentionKind::All {
+                    member_count: total_yard_members,
+                },
+            });
+        }
+        if let Some(m) = snap
+            .members
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(name))
+        {
+            let active = !m.status.eq_ignore_ascii_case("offline");
+            return Some(ComposerMentionCandidate {
+                token: format!("@{}", m.name),
+                display_name: m.name.clone(),
+                detail: format!(
+                    "{} · {}",
+                    m.harness,
+                    if active { "active" } else { "offline" }
+                ),
+                kind: MentionKind::Member {
+                    conversation_id: m.conversation_id.clone(),
+                    membership_epoch: m.membership_epoch,
+                    harness: m.harness.clone(),
+                    active,
+                },
+            });
+        }
+        if let Some(g) = snap
+            .groups
+            .iter()
+            .find(|g| g.name.eq_ignore_ascii_case(name))
+        {
+            let count = Self::recursive_group_member_count(snap, &g.group_id);
+            let truncated = snap.members_truncated || snap.groups_truncated;
+            let detail = if truncated {
+                format!("group · {count}+ members")
+            } else {
+                format!(
+                    "group · {count} member{}",
+                    if count == 1 { "" } else { "s" }
+                )
+            };
+            return Some(ComposerMentionCandidate {
+                token: format!("@{}", g.name),
+                display_name: g.name.clone(),
+                detail,
+                kind: MentionKind::Group {
+                    group_id: g.group_id.clone(),
+                    member_count: count,
+                },
+            });
+        }
+        None
+    }
+
+    /// Detects a completed leading `@token ` (followed by whitespace) in `draft_text` that
+    /// matches an exact live member, group, or `@all`, returning `(candidate, remainder_draft)`.
+    /// Respects `mention_dismissed_query` (`Astra H1`) and strips invisible leading formatters
+    /// (`Astra H4`).
+    pub fn extract_completed_leading_mention(&self) -> Option<(ComposerMentionCandidate, String)> {
+        if !self.can_edit_composer_targets() {
+            return None;
+        }
+        let leading = Self::trim_leading_ws_and_invisibles(&self.draft_text);
+        if !leading.starts_with('@') {
+            return None;
+        }
+        let ws_idx = leading.find(char::is_whitespace)?;
+        let token = &leading[..ws_idx];
+        let tok_name = token.strip_prefix('@')?;
+        if self.mention_dismissed_query.as_deref() == Some(tok_name) {
+            return None;
+        }
+        let cand = self.find_exact_mention_candidate(token)?;
+        let after = &leading[ws_idx..];
+        let remainder = after
+            .strip_prefix(' ')
+            .unwrap_or_else(|| after.trim_start())
+            .to_string();
+        Some((cand, remainder))
+    }
+
+    /// Promotes an inline `@` mention candidate into the Composer's target list while
+    /// invalidating any stale recipient preview until broker `PreviewRecipients` resolves,
+    /// preserving `(bound_name, conversation_id, membership_epoch)` bindings for ALL selected
+    /// members (`Astra H2`) and replacing carried-over targets from a prior send (`Astra M1`).
+    pub fn apply_mention_candidate(&mut self, cand: &ComposerMentionCandidate) {
+        if !self.can_edit_composer_targets() {
+            return;
+        }
+        let replacing_targets = self.target_tokens.is_empty()
+            || self.composer_targets_from_prior_send
+            || (self.target_tokens.len() == 1
+                && self.target_tokens[0].eq_ignore_ascii_case("@all"));
+        self.composer_targets_from_prior_send = false;
+        match &cand.kind {
+            MentionKind::All { .. } => {
+                self.selected_member_conv_id = None;
+                self.selected_member_binding = None;
+                self.selected_member_bindings.clear();
+                self.selected_group_id = None;
+                self.target_tokens = vec!["@all".to_string()];
+            }
+            MentionKind::Member {
+                conversation_id,
+                membership_epoch,
+                ..
+            } => {
+                let binding = (
+                    cand.display_name.clone(),
+                    conversation_id.clone(),
+                    *membership_epoch,
+                );
+                if replacing_targets {
+                    self.selected_member_conv_id = Some(conversation_id.clone());
+                    self.selected_member_binding =
+                        Some((conversation_id.clone(), *membership_epoch));
+                    self.selected_member_bindings = vec![binding];
+                    self.selected_group_id = None;
+                    self.target_tokens = vec![cand.token.clone()];
+                } else {
+                    if !self
+                        .target_tokens
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&cand.token))
+                    {
+                        self.target_tokens.push(cand.token.clone());
+                    }
+                    if !self.selected_member_bindings.contains(&binding) {
+                        self.selected_member_bindings.push(binding);
+                    }
+                    if self.target_tokens.len() > 1 {
+                        self.selected_member_conv_id = None;
+                        self.selected_member_binding = None;
+                        self.selected_group_id = None;
+                    }
+                }
+            }
+            MentionKind::Group { group_id, .. } => {
+                if replacing_targets {
+                    self.selected_group_id = Some(group_id.clone());
+                    self.selected_member_conv_id = None;
+                    self.selected_member_binding = None;
+                    self.selected_member_bindings.clear();
+                    self.target_tokens = vec![cand.token.clone()];
+                } else {
+                    if !self
+                        .target_tokens
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&cand.token))
+                    {
+                        self.target_tokens.push(cand.token.clone());
+                    }
+                    self.selected_member_conv_id = None;
+                    self.selected_member_binding = None;
+                    self.selected_group_id = None;
+                }
+            }
+        }
+        self.recipient_preview = None;
+        self.preview_failed = false;
+        self.preview_stale_notice = None;
+        self.composer_error = None;
+        self.mention_selected_idx = 0;
+        self.mention_selected_token = None;
+        self.mention_dismissed_query = None;
+    }
+
+    /// Clears all selected Composer targets when not sending or locked on a retry op.
+    pub fn clear_composer_targets(&mut self) {
+        if !self.can_edit_composer_targets() {
+            return;
+        }
+        self.selected_member_conv_id = None;
+        self.selected_member_binding = None;
+        self.selected_member_bindings.clear();
+        self.selected_group_id = None;
+        self.composer_targets_from_prior_send = false;
+        self.target_tokens.clear();
+        self.recipient_preview = None;
+        self.preview_failed = false;
+        self.preview_stale_notice = None;
+        self.composer_error = None;
+    }
+
+    /// Validates that a `PreviewRecipients` response still matches every selected roster/mention
+    /// member's `(bound_name, conversation_id, membership_epoch)` in `NewMessage` mode (`H4`, `Astra H2`).
     pub fn validate_recipient_preview(&self, preview: &RecipientPreviewView) -> Result<(), String> {
         if !matches!(self.composer_mode, ComposerMode::NewMessage { .. }) {
             return Ok(());
@@ -1282,6 +1826,19 @@ impl CompanionState {
             if !matches_bound {
                 return Err(
                     "Selected member changed identity or epoch since click — re-select target before sending."
+                        .to_string(),
+                );
+            }
+        }
+        for (bound_name, expected_cid, expected_epoch) in &self.selected_member_bindings {
+            let found = preview.resolved.iter().any(|r| {
+                r.conversation_id == *expected_cid
+                    && r.membership_epoch == *expected_epoch
+                    && r.name.eq_ignore_ascii_case(bound_name)
+            });
+            if !found {
+                return Err(
+                    "Selected member changed name, identity, or epoch since selection — re-select target before sending."
                         .to_string(),
                 );
             }
@@ -1436,7 +1993,10 @@ impl CompanionState {
                         .is_some_and(|p| p.total_count > 0)
             }
             ComposerMode::NewMessage { .. } => {
-                if self.target_tokens.is_empty() || self.preview_failed {
+                if self.target_tokens.is_empty()
+                    || self.preview_failed
+                    || self.unresolved_leading_mention_token().is_some()
+                {
                     return false;
                 }
                 // Disabled while preview is still in flight (`None`), when preview failed, or at
@@ -2410,5 +2970,221 @@ mod tests {
         assert!(StreamFilter::System.matches("member_described"));
         assert!(StreamFilter::System.matches("session_ended"));
         assert!(StreamFilter::System.matches("alerts_mute_changed"));
+    }
+
+    #[test]
+    fn composer_inline_at_mention_matching_and_promotion_preserves_invariants() {
+        let mut st = CompanionState::new(ThemeId::default(), false);
+        st.connection = ConnectionState::Connected;
+        let mut snap = base_snapshot();
+        snap.total_members = 12;
+        snap.members = vec![
+            sample_member("c1", "callyard-support", Some("g-be"), 0, "active"),
+            sample_member("c2", "claude-offline", Some("g-be-sub"), 1, "offline"),
+            sample_member("c3", "allison", None, 2, "active"),
+            sample_member("c4", "backend-bot", None, 3, "active"),
+        ];
+        snap.groups = vec![
+            GroupSummary {
+                group_id: "g-be".to_string(),
+                name: "backend".to_string(),
+                parent_group_id: None,
+                display_order: 0,
+                revision: 1,
+                description: "backend".to_string(),
+                member_conv_ids: vec!["c1".to_string()],
+            },
+            GroupSummary {
+                group_id: "g-be-sub".to_string(),
+                name: "db".to_string(),
+                parent_group_id: Some("g-be".to_string()),
+                display_order: 1,
+                revision: 1,
+                description: "db".to_string(),
+                member_conv_ids: vec!["c2".to_string()],
+            },
+        ];
+        st.apply_snapshot(
+            snap,
+            Vec::new(),
+            SnapshotSyncMode::InitialConnect,
+            1000,
+            1000,
+        );
+
+        // 1. Typing `@` lists active members before offline, then groups, then `@all`
+        //    with recursive nested group counts and `total_members` for `@all` (`Astra L1`).
+        st.draft_text = "@".to_string();
+        let all_cands = st.mention_candidates();
+        assert_eq!(all_cands[0].token, "@allison");
+        assert_eq!(all_cands[1].token, "@backend-bot");
+        assert_eq!(all_cands[2].token, "@callyard-support");
+        assert_eq!(all_cands[3].token, "@claude-offline");
+        assert_eq!(all_cands[4].token, "@backend");
+        assert_eq!(all_cands[4].detail, "group · 2 members");
+        assert_eq!(all_cands[5].token, "@db");
+        assert_eq!(all_cands[5].detail, "group · 1 member");
+        assert_eq!(all_cands[6].token, "@all");
+        assert_eq!(all_cands[6].detail, "broadcast · 12 members");
+
+        // 2. Exact match Tier 0 strictly beats prefix matches (`Astra M2`):
+        //    `@all` beats `@allison`, and exact group `@backend` beats `@backend-bot`.
+        st.draft_text = "@all".to_string();
+        let all_q = st.mention_candidates();
+        assert_eq!(all_q[0].token, "@all");
+        assert_eq!(all_q[1].token, "@allison");
+
+        st.draft_text = "@backend".to_string();
+        let be_q = st.mention_candidates();
+        assert_eq!(be_q[0].token, "@backend");
+        assert_eq!(be_q[1].token, "@backend-bot");
+
+        // 3. Completing `@callyard-support hello` extracts the exact member and preserves `"hello"`.
+        st.draft_text = "@callyard-support hello".to_string();
+        assert!(st.active_mention_query().is_none());
+        let (cand, rem) = st
+            .extract_completed_leading_mention()
+            .expect("completed leading mention");
+        assert_eq!(cand.token, "@callyard-support");
+        assert_eq!(rem, "hello");
+        st.apply_mention_candidate(&cand);
+        assert_eq!(st.target_tokens, vec!["@callyard-support"]);
+        assert_eq!(st.selected_member_binding, Some(("c1".to_string(), 1)));
+        assert_eq!(
+            st.selected_member_bindings,
+            vec![("callyard-support".to_string(), "c1".to_string(), 1)]
+        );
+        assert!(st.recipient_preview.is_none());
+
+        // 4. Multi-target selection retains per-member `(name, conv_id, epoch)` bindings (`Astra H2`),
+        //    catching BOTH epoch drift AND rename+reacquire attacks inside a group!
+        st.draft_text = "@allison ping".to_string();
+        let (cand2, rem2) = st
+            .extract_completed_leading_mention()
+            .expect("second member mention");
+        assert_eq!(cand2.token, "@allison");
+        assert_eq!(rem2, "ping");
+        st.apply_mention_candidate(&cand2);
+        assert_eq!(st.target_tokens, vec!["@callyard-support", "@allison"]);
+        assert_eq!(st.selected_member_binding, None);
+        assert_eq!(
+            st.selected_member_bindings,
+            vec![
+                ("callyard-support".to_string(), "c1".to_string(), 1),
+                ("allison".to_string(), "c3".to_string(), 1),
+            ]
+        );
+        let ok_preview = RecipientPreviewView {
+            recipients: vec!["@callyard-support".to_string(), "@allison".to_string()],
+            resolved: vec![
+                callyard_protocol::ResolvedRecipientSummary {
+                    conversation_id: "c1".to_string(),
+                    name: "callyard-support".to_string(),
+                    membership_epoch: 1,
+                    status: "active".to_string(),
+                },
+                callyard_protocol::ResolvedRecipientSummary {
+                    conversation_id: "c3".to_string(),
+                    name: "allison".to_string(),
+                    membership_epoch: 1,
+                    status: "active".to_string(),
+                },
+            ],
+            active_count: 2,
+            offline_count: 0,
+            total_count: 2,
+            is_broadcast: false,
+            recipient_digest: "d-ok".to_string(),
+        };
+        assert!(st.validate_recipient_preview(&ok_preview).is_ok());
+        let mut drifted = ok_preview.clone();
+        drifted.resolved[1].membership_epoch = 2;
+        assert!(
+            st.validate_recipient_preview(&drifted).is_err(),
+            "multi-target preview must reject epoch drift on ANY selected member (Astra H2)"
+        );
+        let mut renamed_reacquired = ok_preview.clone();
+        renamed_reacquired.resolved[1].name = "allison-renamed".to_string();
+        renamed_reacquired
+            .resolved
+            .push(callyard_protocol::ResolvedRecipientSummary {
+                conversation_id: "c-impostor".to_string(),
+                name: "allison".to_string(),
+                membership_epoch: 1,
+                status: "active".to_string(),
+            });
+        assert!(
+            st.validate_recipient_preview(&renamed_reacquired).is_err(),
+            "multi-target preview must reject rename+reacquire identity swaps (Astra H2)"
+        );
+
+        // 5. Unresolved leading `@typo` AND invisible-prefixed `\u{200B}@allison` both block
+        //    sending even when valid targets exist (`Astra H1`/`H4`), and Esc dismissal prevents
+        //    subsequent space from auto-promoting `@all` (`Astra H1`).
+        st.recipient_preview = Some(ok_preview.clone());
+        st.draft_text = "@typo".to_string();
+        assert_eq!(st.unresolved_leading_mention_token(), Some("@typo"));
+        assert!(!st.can_submit_composer());
+        st.draft_text = "\u{200B}@allison private".to_string();
+        assert_eq!(st.unresolved_leading_mention_token(), Some("@allison"));
+        assert!(!st.can_submit_composer());
+        st.draft_text = "@all hi".to_string();
+        st.mention_dismissed_query = Some("all".to_string());
+        assert!(
+            st.extract_completed_leading_mention().is_none(),
+            "Astra H1: Esc-dismissed `@all` must NOT auto-promote when space is typed"
+        );
+        assert!(st.can_submit_composer());
+
+        // 6. Carried-over targets from a prior send are REPLACED by a new leading `@` mention
+        //    instead of silently accumulating (`Astra M1`).
+        st.mention_dismissed_query = None;
+        st.composer_targets_from_prior_send = true;
+        st.draft_text = "@allison private".to_string();
+        let (cand3, _) = st
+            .extract_completed_leading_mention()
+            .expect("replace carried-over target");
+        st.apply_mention_candidate(&cand3);
+        assert_eq!(
+            st.target_tokens,
+            vec!["@allison"],
+            "Astra M1: new `@bob` after a completed send must replace prior targets"
+        );
+        assert!(!st.composer_targets_from_prior_send);
+
+        // 7. Pinned token selection (`Astra M2`): if a live roster refresh removes the pinned
+        //    member, `selected_mention_index` returns `None` instead of silently jumping to `@all`.
+        st.draft_text = "@all".to_string();
+        let cands_before = st.mention_candidates();
+        assert_eq!(cands_before[0].token, "@all");
+        assert_eq!(cands_before[1].token, "@allison");
+        st.mention_selected_token = Some("@allison".to_string());
+        assert_eq!(st.selected_mention_index(&cands_before), Some(1));
+        let only_all = vec![cands_before[0].clone()];
+        assert_eq!(
+            st.selected_mention_index(&only_all),
+            None,
+            "Astra M2: vanishing pinned member must NOT silently shift selection to `@all`"
+        );
+
+        // 8. Truncated snapshot annotates group counts with `+` (`Astra L1`).
+        if let Some(ref mut s) = st.snapshot {
+            s.members_truncated = true;
+        }
+        st.draft_text = "@backend".to_string();
+        let trunc_cands = st.mention_candidates();
+        assert_eq!(trunc_cands[0].detail, "group · 2+ members");
+
+        // 9. ReplyTo mode never triggers inline `@` matching or unresolved-mention blocking.
+        st.mention_dismissed_query = None;
+        st.prime_reply_mode(
+            "a4k".to_string(),
+            "callyard-support".to_string(),
+            Vec::new(),
+        );
+        st.draft_text = "@cal".to_string();
+        assert!(st.active_mention_query().is_none());
+        assert!(st.unresolved_leading_mention_token().is_none());
+        assert!(st.mention_candidates().is_empty());
     }
 }

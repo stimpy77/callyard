@@ -1251,7 +1251,10 @@ fn sync_dock_policy_and_icon(cx: &mut App) {
     if !cx.has_global::<CompanionAppState>() {
         let cfg = CompanionConfig::load();
         panel_macos::apply_activation_policy(cx, cfg.show_in_dock);
-        panel_macos::sync_dock_icon(panel_macos::DockIconVisualState::ActiveVisible, cfg.show_in_dock);
+        panel_macos::sync_dock_icon(
+            panel_macos::DockIconVisualState::ActiveVisible,
+            cfg.show_in_dock,
+        );
         return;
     }
     let (show_in_dock, has_sidebar, connected) = {
@@ -1867,10 +1870,9 @@ fn main() {
                 let st = cx.global_mut::<CompanionAppState>();
                 st.stream_handle.request_reconnect();
                 st.last_state.show_in_dock = reloaded.show_in_dock;
-                let vm = st.last_state.to_tray_view_model(
-                    st.sidebar_window.is_some(),
-                    st.sliver_window.is_some(),
-                );
+                let vm = st
+                    .last_state
+                    .to_tray_view_model(st.sidebar_window.is_some(), st.sliver_window.is_some());
                 st.vm = vm.clone();
                 if let Some(t) = st.tray.as_mut() {
                     t.update(&vm);
@@ -5309,5 +5311,351 @@ mod gpui_tests {
         cx.run_until_parked();
 
         let _ = std::fs::remove_file(&tmp_cfg);
+    }
+
+    #[gpui_kit::test]
+    #[allow(clippy::unused_async, clippy::too_many_lines)]
+    async fn composer_at_mention_keystrokes_return_to_send_and_ui_ux_self_audit(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            register_keybindings(cx);
+        });
+
+        let mut st = CompanionState::new(ThemeId::SwitchboardObsidian, false);
+        st.apply_snapshot(
+            populated_snapshot(),
+            vec!["groups_v1".into()],
+            SnapshotSyncMode::InitialConnect,
+            1000,
+            100,
+        );
+        // Open an OperatorReply in the Inspector Drawer to verify both `/ui-ux self-audit`
+        // controls AND that Esc dismisses an active `@` mention without closing the Inspector!
+        st.active_tab = crate::state::ActiveTab::Stream;
+        st.inspected = Some(crate::state::InspectedDetail::OperatorReply(
+            callyard_protocol::OperatorMailboxEntryView {
+                msg_id: "msg-r7x".to_string(),
+                short_id: "r7x".to_string(),
+                parent_msg_id: Some("msg-m2p".to_string()),
+                parent_short_id: Some("m2p".to_string()),
+                sender_name: "alpha".to_string(),
+                sender_conv_id: Some("conv-alpha".to_string()),
+                sender_epoch: Some(1),
+                body_preview: "Long operator reply preview that should wrap cleanly inside the scrollable inspector drawer.".to_string(),
+                received_at: 1020,
+                read_at: None,
+                dismissed_at: None,
+            },
+        ));
+
+        let mut view_holder: Option<Entity<CompanionView>> = None;
+        let handle = cx.open_window(Size::new(px(360.0), px(720.0)), |window, cx| {
+            let view = cx.new(|cx| {
+                CompanionView::new(
+                    st,
+                    CompanionClient::new("/nonexistent/broker.sock".into()),
+                    None,
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            view_holder = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = view_holder.expect("view initialized");
+
+        // 1. Verify `/ui-ux self-audit` OperatorReply inspector controls exist & are visible.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.find("btn-close-inspector-reply").visible(),
+                "OperatorReply inspector must render an explicit close button"
+            );
+            assert!(
+                window.find("btn-inspector-reply-op").visible(),
+                "OperatorReply inspector must render a direct Reply action"
+            );
+            // Focus the Composer input, then type `@` via real text input simulation.
+            view.update(cx, |v, cx| {
+                v.composer_input.update(cx, |inp, cx| {
+                    inp.focus(window, cx);
+                });
+            });
+            window.render_frame(cx);
+        })
+        .expect("render initial and focus composer");
+        cx.simulate_input(handle.into(), "@");
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).state.active_mention_query(), Some(""));
+            assert!(
+                window.find("mention-cand-0").visible(),
+                "Astra L2: typing `@` in Composer must render accessible `#mention-cand-0` Button"
+            );
+            let cands = view.read(cx).state.mention_candidates();
+            assert!(
+                cands.len() >= 2,
+                "typing `@` in Composer must populate ranked mention candidates"
+            );
+            assert_eq!(cands[0].token, "@alpha");
+            assert_eq!(view.read(cx).state.mention_selected_idx, 0);
+        })
+        .expect("render initial mention popup");
+
+        // 2. Real GPUI `down` / `up` / `tab` keystrokes (`Astra M1`):
+        //    `down` moves selection to index 1, `up` back to 0, `tab` accepts `@alpha` and
+        //    MUST keep keyboard focus inside `composer_input` (never tabbing focus away)!
+        cx.simulate_keystrokes(handle.into(), "down");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).state.mention_selected_idx,
+                1,
+                "Down key in ComposerMentionOpen context must advance mention selection"
+            );
+        })
+        .expect("down keystroke");
+
+        cx.simulate_keystrokes(handle.into(), "up");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).state.mention_selected_idx,
+                0,
+                "Up key in ComposerMentionOpen context must move mention selection back to 0"
+            );
+        })
+        .expect("up keystroke");
+
+        cx.simulate_keystrokes(handle.into(), "tab");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let v = view.read(cx);
+            assert_eq!(
+                v.state.target_tokens,
+                vec!["@alpha".to_string()],
+                "Tab in ComposerMentionOpen context must accept the highlighted candidate"
+            );
+            assert_eq!(v.state.draft_text, "");
+            assert!(
+                v.composer_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "Tab acceptance must keep keyboard focus in Composer input"
+            );
+            assert!(
+                window.find("btn-clear-targets").visible(),
+                "Clear recipients button must be visible once a target is selected"
+            );
+        })
+        .expect("tab accept keystroke");
+
+        // Let the offline `/nonexistent/broker.sock` preview attempt from Tab-accept settle
+        // before seeding a synthetic resolved preview for steps 3–5.
+        cx.run_until_parked();
+
+        // 3. Astra H1: While `@alpha` is selected with a resolved preview, typing `@typo` +
+        //    pressing `enter` MUST NOT send `@typo` to `@alpha`!
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.state.preview_failed = false;
+                v.state.composer_error = None;
+                v.state.recipient_preview = Some(callyard_protocol::RecipientPreviewView {
+                    recipients: vec!["@alpha".to_string()],
+                    resolved: vec![callyard_protocol::ResolvedRecipientSummary {
+                        conversation_id: "conv-alpha".to_string(),
+                        name: "alpha".to_string(),
+                        membership_epoch: 1,
+                        status: "active".to_string(),
+                    }],
+                    active_count: 1,
+                    offline_count: 0,
+                    total_count: 1,
+                    is_broadcast: false,
+                    recipient_digest: "dg-alpha".to_string(),
+                });
+                v.composer_input.update(cx, |inp, cx| {
+                    inp.focus(window, cx);
+                });
+            });
+            window.render_frame(cx);
+        })
+        .expect("seed preview for typo");
+        cx.simulate_input(handle.into(), "@typo");
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("render typo frame");
+
+        cx.simulate_keystrokes(handle.into(), "enter");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let v = view.read(cx);
+            assert!(
+                v.state.submitted_op.is_none(),
+                "Astra H1: Return on unresolved `@typo` must NOT submit to previous `@alpha` target!"
+            );
+            assert!(
+                v.state
+                    .composer_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("@typo")),
+                "Unresolved `@typo` must show a clear inline error"
+            );
+        })
+        .expect("enter blocked on typo");
+
+        // 4a. Astra H3: Pressing `escape` while focus is in Stream search (NOT Composer)
+        //     must NOT authorize literal delivery of `@typo` in Composer!
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.search_input.update(cx, |inp, cx| inp.focus(window, cx));
+            });
+            window.render_frame(cx);
+        })
+        .expect("focus search input");
+        cx.simulate_keystrokes(handle.into(), "escape");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).state.mention_dismissed_query,
+                None,
+                "Astra H3: Esc from Stream search must NOT dismiss Composer's unresolved `@typo`"
+            );
+            // Re-open Inspector and return focus to Composer for step 4b.
+            view.update(cx, |v, cx| {
+                v.state.inspected = Some(crate::state::InspectedDetail::OperatorReply(
+                    callyard_protocol::OperatorMailboxEntryView {
+                        msg_id: "msg-r7x".to_string(),
+                        short_id: "r7x".to_string(),
+                        parent_msg_id: Some("msg-m2p".to_string()),
+                        parent_short_id: Some("m2p".to_string()),
+                        sender_name: "alpha".to_string(),
+                        sender_conv_id: Some("conv-alpha".to_string()),
+                        sender_epoch: Some(1),
+                        body_preview: "Long operator reply preview that should wrap cleanly inside the scrollable inspector drawer.".to_string(),
+                        received_at: 1020,
+                        read_at: None,
+                        dismissed_at: None,
+                    },
+                ));
+                v.composer_input.update(cx, |inp, cx| inp.focus(window, cx));
+            });
+            window.render_frame(cx);
+        })
+        .expect("re-focus composer");
+
+        // 4b. Astra M1: Pressing `escape` while Composer is focused & `@typo` is active MUST
+        //     dismiss the mention guard WITHOUT closing the open Inspector Drawer!
+        cx.simulate_keystrokes(handle.into(), "escape");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let v = view.read(cx);
+            assert_eq!(
+                v.state.mention_dismissed_query.as_deref(),
+                Some("typo"),
+                "Escape must dismiss the active mention query"
+            );
+            assert!(
+                v.state.inspected.is_some(),
+                "Astra M1: Escape dismissing a Composer mention must NOT close the Inspector Drawer"
+            );
+        })
+        .expect("escape dismisses mention only");
+
+        // 4c. Astra M3: Return MUST NOT submit while an inline group dialog is open!
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.state.draft_text.clear();
+                v.composer_input.update(cx, |inp, cx| {
+                    inp.set_value("", window, cx);
+                    inp.focus(window, cx);
+                });
+                v.state.group_dialog = Some(crate::state::GroupDialogMode::Create {
+                    parent_group_id: None,
+                    parent_name: None,
+                });
+            });
+            window.render_frame(cx);
+        })
+        .expect("open group dialog");
+        cx.simulate_input(handle.into(), "blocked by group dialog");
+        cx.run_until_parked();
+        cx.simulate_keystrokes(handle.into(), "enter");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                view.read(cx).state.submitted_op.is_none(),
+                "Astra M3: Return must NOT submit Composer while inline group dialog is open"
+            );
+            view.update(cx, |v, _| v.state.group_dialog = None);
+            window.render_frame(cx);
+        })
+        .expect("close group dialog");
+
+        // 5. Return to send: clearing `@typo` and typing a normal message when a valid recipient
+        //    preview is resolved and pressing `enter` MUST submit the Composer (`submitted_op`)!
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.state.draft_text.clear();
+                v.composer_input.update(cx, |inp, cx| {
+                    inp.set_value("", window, cx);
+                    inp.focus(window, cx);
+                });
+            });
+            window.render_frame(cx);
+        })
+        .expect("clear draft");
+        cx.simulate_input(handle.into(), "hello via return key");
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("render message frame");
+
+        cx.simulate_keystrokes(handle.into(), "enter");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let v = view.read(cx);
+            let sub = v
+                .state
+                .submitted_op
+                .as_ref()
+                .expect("Return key with valid target + preview must submit Composer");
+            assert_eq!(sub.draft, "hello via return key");
+            assert_eq!(sub.target_tokens, vec!["@alpha".to_string()]);
+        })
+        .expect("return submits composer");
+
+        // 6. Verify `/ui-ux self-audit` OperatorReply inspector buttons actually work end-to-end:
+        //    clicking `btn-inspector-reply-op` primes ReplyTo mode, and `btn-close-inspector-reply`
+        //    closes the Inspector Drawer cleanly.
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, _| v.state.clear_composer_op_tracking());
+            window.render_frame(cx);
+            window.click("btn-inspector-reply-op", cx);
+            window.render_frame(cx);
+            assert!(
+                matches!(
+                    view.read(cx).state.composer_mode,
+                    crate::state::ComposerMode::ReplyTo { ref short_id, .. } if short_id == "r7x"
+                ),
+                "OperatorReply Reply button must switch Composer into ReplyTo #r7x"
+            );
+            window.click("btn-close-inspector-reply", cx);
+            window.render_frame(cx);
+            assert!(
+                view.read(cx).state.inspected.is_none(),
+                "OperatorReply close button must dismiss the Inspector Drawer"
+            );
+        })
+        .expect("operator reply inspector actions");
     }
 }
