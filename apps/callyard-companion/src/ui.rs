@@ -2693,17 +2693,24 @@ impl CompanionView {
                     .border_1()
                     .border_color(rgb(border_hex))
                     .flex()
-                    .items_center()
+                    .items_start()
                     .justify_between()
                     .gap_2()
+                    .overflow_hidden()
                     .child(
                         div()
+                            .id("banner-action-notice-text")
+                            .flex_1()
+                            .min_w_0()
+                            .max_h(px(96.0))
+                            .overflow_y_scroll()
                             .text_xs()
                             .text_color(rgb(text_hex))
                             .child(sanitize_inline_text(&notice.message)),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_1()
@@ -2752,8 +2759,21 @@ impl CompanionView {
         let now = now_ms();
         let frozen = self.state.attention_frozen;
         let row_count = self.state.attention_rows.len();
+        let estimated_list_h: f32 = self
+            .state
+            .attention_rows
+            .iter()
+            .map(|r| {
+                let sub_chars = r.subtitle.chars().count();
+                let wrapped_lines = sub_chars.div_ceil(42).max(1) as f32;
+                24.0 + wrapped_lines * 16.0
+            })
+            .sum();
         let has_scroll_overflow = connected
-            && (total > row_count || (row_count > 3 && max_list_h <= 130.0) || row_count > 4);
+            && (total > row_count
+                || estimated_list_h > max_list_h
+                || (row_count > 3 && max_list_h <= 130.0)
+                || row_count > 4);
 
         let mut container = div()
             .id("attention-strip")
@@ -3173,8 +3193,8 @@ impl CompanionView {
                     )
                     .child(
                         div()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
+                            .w_full()
+                            .min_w_0()
                             .text_xs()
                             .text_color(rgb(p.muted))
                             .child(sanitize_inline_text(&row.subtitle)),
