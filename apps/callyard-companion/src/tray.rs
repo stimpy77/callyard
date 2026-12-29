@@ -48,6 +48,7 @@ pub enum TrayAction {
     OpenAttentionItem { id: String, is_confirmation: bool },
     TogglePause,
     ToggleMute,
+    ToggleShowInDock,
     SetTheme(ThemeId),
     ReconnectDaemon,
     QuitCompanion,
@@ -68,6 +69,7 @@ pub struct TrayViewModel {
     pub theme: ThemeId,
     pub sidebar_visible: bool,
     pub sliver_visible: bool,
+    pub show_in_dock: bool,
     pub global_hotkey_label: Option<String>,
     pub dock_mode: DockMode,
     pub dock_host_label: Option<String>,
@@ -89,6 +91,7 @@ impl Default for TrayViewModel {
             theme: ThemeId::default(),
             sidebar_visible: true,
             sliver_visible: false,
+            show_in_dock: false,
             global_hotkey_label: Some("⌃⌥Space".to_string()),
             dock_mode: DockMode::Floating,
             dock_host_label: None,
@@ -111,6 +114,7 @@ const MENU_ID_OPEN_ACCESSIBILITY: &str = "callyard.tray.open_accessibility";
 const MENU_ID_DETACH_DOCK: &str = "callyard.tray.detach_dock";
 const MENU_ID_TOGGLE_PAUSE: &str = "callyard.tray.toggle_pause";
 const MENU_ID_TOGGLE_MUTE: &str = "callyard.tray.toggle_mute";
+const MENU_ID_SHOW_IN_DOCK: &str = "callyard.tray.show_in_dock";
 const MENU_ID_RECONNECT: &str = "callyard.tray.reconnect";
 const MENU_ID_QUIT: &str = "callyard.tray.quit";
 const MENU_PREFIX_THEME: &str = "callyard.tray.theme.";
@@ -370,6 +374,14 @@ fn build_menu(vm: &TrayViewModel) -> Menu {
         let _ = theme_sub.append(&item);
     }
     let _ = menu.append(&theme_sub);
+    let item_dock_icon = CheckMenuItem::with_id(
+        MenuId::new(MENU_ID_SHOW_IN_DOCK),
+        "Show in Dock",
+        true,
+        vm.show_in_dock,
+        None,
+    );
+    let _ = menu.append(&item_dock_icon);
     let item_prefs = MenuItem::with_id(
         MenuId::new(MENU_ID_PREFERENCES),
         "Preferences… (⌘,)",
@@ -436,6 +448,8 @@ impl NativeSystemTray {
                 Some(TrayAction::TogglePause)
             } else if id_str == MENU_ID_TOGGLE_MUTE {
                 Some(TrayAction::ToggleMute)
+            } else if id_str == MENU_ID_SHOW_IN_DOCK {
+                Some(TrayAction::ToggleShowInDock)
             } else if id_str == MENU_ID_RECONNECT {
                 Some(TrayAction::ReconnectDaemon)
             } else if id_str == MENU_ID_QUIT {

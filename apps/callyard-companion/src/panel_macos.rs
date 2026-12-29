@@ -17,11 +17,354 @@ pub fn os_reduce_motion_enabled() -> bool {
     false
 }
 
+/// Visual brightness/activity state for the optional macOS Dock icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DockIconVisualState {
+    /// Companion window is visible/active -> full-lit obsidian/amber/emerald switchboard icon.
+    ActiveVisible = 1,
+    /// Companion window is hidden/closed while the headless daemon is connected -> half-lit
+    /// dimmed slate switchboard icon with a soft emerald background-activity dot.
+    BackgroundDaemonRunning = 2,
+    /// Daemon disconnected/stopped -> faint muted outline icon.
+    Disconnected = 3,
+}
+
+/// Applies the user's configured activation policy (`Regular` with Dock icon vs `Accessory`
+/// menubar-only).
+pub fn apply_activation_policy(cx: &mut gpui_kit::App, show_in_dock: bool) {
+    if show_in_dock {
+        cx.set_activation_policy(gpui_kit::ActivationPolicy::Regular);
+    } else {
+        cx.set_activation_policy(gpui_kit::ActivationPolicy::Accessory);
+    }
+}
+
 /// Ensures the macOS application runs as an Accessory (`LSUIElement`) app without a Dock icon,
 /// even after opening/closing windows (`N3`).
+#[allow(dead_code)]
 pub fn enforce_accessory_policy(cx: &mut gpui_kit::App) {
-    cx.set_activation_policy(gpui_kit::ActivationPolicy::Accessory);
+    apply_activation_policy(cx, false);
 }
+
+/// Updates the macOS Dock icon image (`NSApp.setApplicationIconImage`) when `show_in_dock` is
+/// enabled, caching the last applied state so repeated 120Hz frames incur zero redraw cost.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn sync_dock_icon(state: DockIconVisualState, show_in_dock: bool) {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use objc2::MainThreadMarker;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{AnyThread, msg_send};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSSize;
+
+    static LAST_STATE: AtomicU8 = AtomicU8::new(0);
+    if !show_in_dock {
+        LAST_STATE.store(0, Ordering::Release);
+        return;
+    }
+    let code = state as u8;
+    if LAST_STATE.swap(code, Ordering::AcqRel) == code {
+        return;
+    }
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        LAST_STATE.store(0, Ordering::Release);
+        return;
+    };
+
+    const SIZE: usize = 128;
+    let mut pixels = vec![0u8; SIZE * SIZE * 4];
+    render_dock_icon_rgba(&mut pixels, SIZE, state);
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+        fn CGColorSpaceRelease(space: *mut c_void);
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: *mut c_void,
+            bitmap_info: u32,
+        ) -> *mut c_void;
+        fn CGBitmapContextCreateImage(context: *mut c_void) -> *mut c_void;
+        fn CGContextRelease(context: *mut c_void);
+        fn CGImageRelease(image: *mut c_void);
+    }
+
+    // kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (4 << 12)
+    const BITMAP_INFO: u32 = 1 | (4 << 12);
+    unsafe {
+        let space = CGColorSpaceCreateDeviceRGB();
+        if space.is_null() {
+            return;
+        }
+        let ctx = CGBitmapContextCreate(
+            pixels.as_mut_ptr().cast::<c_void>(),
+            SIZE,
+            SIZE,
+            8,
+            SIZE * 4,
+            space,
+            BITMAP_INFO,
+        );
+        CGColorSpaceRelease(space);
+        if ctx.is_null() {
+            return;
+        }
+        let cg_img = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        if cg_img.is_null() {
+            return;
+        }
+        let raw_alloc = NSImage::alloc();
+        let ns_img: Option<Retained<NSImage>> = msg_send![
+            raw_alloc,
+            initWithCGImage: cg_img.cast::<AnyObject>(),
+            size: NSSize::new(SIZE as f64, SIZE as f64)
+        ];
+        CGImageRelease(cg_img);
+        if let Some(img) = ns_img {
+            let app = NSApplication::sharedApplication(mtm);
+            app.setApplicationIconImage(Some(&img));
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn sync_dock_icon(_state: DockIconVisualState, _show_in_dock: bool) {}
+
+/// Renders a crisp programmatic squircle switchboard icon into premultiplied RGBA8888 pixels.
+#[cfg(any(target_os = "macos", test))]
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn render_dock_icon_rgba(pixels: &mut [u8], size: usize, state: DockIconVisualState) {
+    let fsize = size as f32;
+    let cx = fsize * 0.5;
+    let cy = fsize * 0.5;
+    let half = fsize * 0.43;
+    let radius = fsize * 0.14;
+
+    let (alpha_scale, bg_rgb, border_rgb, hub_rgb, node_rgb, dot_rgb) = match state {
+        DockIconVisualState::ActiveVisible => (
+            1.0_f32,
+            (22.0_f32, 24.0_f32, 30.0_f32),
+            (245.0_f32, 166.0_f32, 66.0_f32),
+            (245.0_f32, 166.0_f32, 66.0_f32),
+            (72.0_f32, 214.0_f32, 148.0_f32),
+            Some((72.0_f32, 224.0_f32, 152.0_f32)),
+        ),
+        DockIconVisualState::BackgroundDaemonRunning => (
+            0.52_f32,
+            (28.0_f32, 32.0_f32, 40.0_f32),
+            (130.0_f32, 145.0_f32, 165.0_f32),
+            (168.0_f32, 140.0_f32, 95.0_f32),
+            (88.0_f32, 162.0_f32, 130.0_f32),
+            Some((72.0_f32, 224.0_f32, 152.0_f32)),
+        ),
+        DockIconVisualState::Disconnected => (
+            0.38_f32,
+            (26.0_f32, 28.0_f32, 32.0_f32),
+            (110.0_f32, 114.0_f32, 122.0_f32),
+            (120.0_f32, 124.0_f32, 132.0_f32),
+            (100.0_f32, 104.0_f32, 112.0_f32),
+            None,
+        ),
+    };
+
+    let nodes = [
+        (cx - fsize * 0.19, cy - fsize * 0.14),
+        (cx + fsize * 0.19, cy - fsize * 0.14),
+        (cx - fsize * 0.17, cy + fsize * 0.18),
+        (cx + fsize * 0.17, cy + fsize * 0.18),
+    ];
+
+    for y in 0..size {
+        for x in 0..size {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let dx = (fx - cx).abs() - (half - radius);
+            let dy = (fy - cy).abs() - (half - radius);
+            let sdf = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
+            if sdf > 1.5 {
+                continue;
+            }
+            let edge_cov = (1.0 - ((sdf + 0.5).clamp(0.0, 1.5) / 1.5)).clamp(0.0, 1.0);
+            let mut r = bg_rgb.0;
+            let mut g = bg_rgb.1;
+            let mut b = bg_rgb.2;
+            let mut a = edge_cov * alpha_scale;
+
+            // Crisp border stroke around squircle.
+            if sdf > -3.5 && sdf < 0.8 {
+                r = border_rgb.0;
+                g = border_rgb.1;
+                b = border_rgb.2;
+            }
+
+            // Spokes from central operator hub to 4 peer nodes.
+            for (nx, ny) in nodes {
+                let vx = nx - cx;
+                let vy = ny - cy;
+                let len2 = vx * vx + vy * vy;
+                let t = (((fx - cx) * vx + (fy - cy) * vy) / len2).clamp(0.0, 1.0);
+                let px_l = cx + vx * t;
+                let py_l = cy + vy * t;
+                let d_line = (fx - px_l).hypot(fy - py_l);
+                if d_line < 2.2 {
+                    r = (r * 0.35 + node_rgb.0 * 0.65).min(255.0);
+                    g = (g * 0.35 + node_rgb.1 * 0.65).min(255.0);
+                    b = (b * 0.35 + node_rgb.2 * 0.65).min(255.0);
+                }
+            }
+
+            // Central operator hub ring + core.
+            let d_hub = (fx - cx).hypot(fy - cy);
+            if d_hub < 12.5 {
+                if d_hub > 8.5 || d_hub < 5.5 {
+                    r = hub_rgb.0;
+                    g = hub_rgb.1;
+                    b = hub_rgb.2;
+                    a = edge_cov * alpha_scale.max(0.75);
+                }
+            }
+
+            // 4 switchboard peer nodes.
+            for (nx, ny) in nodes {
+                if (fx - nx).hypot(fy - ny) < 6.8 {
+                    r = node_rgb.0;
+                    g = node_rgb.1;
+                    b = node_rgb.2;
+                    a = edge_cov * alpha_scale.max(0.70);
+                }
+            }
+
+            // Bottom-right bright background-daemon indicator dot (full alpha even when half-lit!).
+            if let Some((dr, dg, db)) = dot_rgb {
+                let bx = cx + half * 0.64;
+                let by = cy + half * 0.64;
+                let d_dot = (fx - bx).hypot(fy - by);
+                if d_dot < 9.5 {
+                    r = dr;
+                    g = dg;
+                    b = db;
+                    a = 1.0;
+                }
+            }
+
+            let idx = (y * size + x) * 4;
+            pixels[idx] = (r * a).clamp(0.0, 255.0) as u8;
+            pixels[idx + 1] = (g * a).clamp(0.0, 255.0) as u8;
+            pixels[idx + 2] = (b * a).clamp(0.0, 255.0) as u8;
+            pixels[idx + 3] = (a * 255.0).clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Returns `true` when the interactive Companion sidebar window is genuinely visible on screen
+/// (not hidden via macOS `Cmd+H` and not minimized into the Dock).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn is_sidebar_window_actually_visible() -> bool {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSWindowStyleMask};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    if app.isHidden() {
+        return false;
+    }
+    for win in &app.windows() {
+        let class_name = win.class().name().to_string_lossy().into_owned();
+        if !class_name.contains("GPUIPanel") && !class_name.contains("GPUIWindow") {
+            continue;
+        }
+        let mask = win.styleMask();
+        if mask.contains(NSWindowStyleMask::NonactivatingPanel) {
+            continue;
+        }
+        if win.isVisible() && !win.isMiniaturized() {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_sidebar_window_actually_visible() -> bool {
+    true
+}
+
+/// Best-effort background kickstart of an already-installed `LaunchAgent` (honoring
+/// `CALLYARD_LAUNCHD_LABEL`, defaulting to `dev.callyard.daemon`) when Companion launches or
+/// reopens while `broker.sock` is not yet reachable.
+#[cfg(target_os = "macos")]
+pub fn kickstart_daemon_if_installed(broker_sock: std::path::PathBuf) {
+    std::thread::spawn(move || {
+        if std::os::unix::net::UnixStream::connect(&broker_sock).is_ok() {
+            return;
+        }
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        let label = std::env::var("CALLYARD_LAUNCHD_LABEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            })
+            .unwrap_or_else(|| "dev.callyard.daemon".to_string());
+        let plist = std::path::PathBuf::from(home)
+            .join("Library/LaunchAgents")
+            .join(format!("{label}.plist"));
+        if !plist.is_file() {
+            return;
+        }
+        // SAFETY: `geteuid` is an always-safe POSIX syscall with no preconditions.
+        #[allow(unsafe_code)]
+        let uid = unsafe { libc::geteuid() };
+        let domain = format!("gui/{uid}");
+        let target = format!("{domain}/{label}");
+        match std::process::Command::new("/bin/launchctl")
+            .args(["bootstrap", &domain, &plist.to_string_lossy()])
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            Ok(out) if !out.status.success() => {
+                // Already bootstrapped returns non-zero; proceed to kickstart.
+                let kick = std::process::Command::new("/bin/launchctl")
+                    .args(["kickstart", &target])
+                    .stdin(std::process::Stdio::null())
+                    .output();
+                if let Ok(ko) = kick
+                    && !ko.status.success()
+                {
+                    eprintln!(
+                        "callyard-companion: daemon kickstart {target} failed: {}",
+                        String::from_utf8_lossy(&ko.stderr).trim()
+                    );
+                }
+            }
+            Err(err) => {
+                eprintln!("callyard-companion: launchctl bootstrap failed: {err}");
+            }
+            Ok(_) => {}
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn kickstart_daemon_if_installed(_broker_sock: std::path::PathBuf) {}
 
 /// Computes and caches a stable SHA-256 stamp of the currently running Companion executable ONCE
 /// at process launch so rebuilding on disk while an older app instance is running can NEVER
@@ -602,3 +945,23 @@ pub fn set_sliver_window_frame_top_left(_rect: ScreenRect, _primary_h: f64) -> b
 
 #[cfg(not(target_os = "macos"))]
 pub fn set_docked_windows_visible(_visible: bool, _include_sidebar: bool, _include_sliver: bool) {}
+
+#[cfg(test)]
+mod dock_icon_tests {
+    use super::{DockIconVisualState, render_dock_icon_rgba};
+
+    #[test]
+    fn dock_icon_active_is_brighter_than_half_lit_background_state() {
+        const SZ: usize = 64;
+        let mut active = vec![0u8; SZ * SZ * 4];
+        let mut bg = vec![0u8; SZ * SZ * 4];
+        let mut off = vec![0u8; SZ * SZ * 4];
+        render_dock_icon_rgba(&mut active, SZ, DockIconVisualState::ActiveVisible);
+        render_dock_icon_rgba(&mut bg, SZ, DockIconVisualState::BackgroundDaemonRunning);
+        render_dock_icon_rgba(&mut off, SZ, DockIconVisualState::Disconnected);
+
+        let sum_alpha = |buf: &[u8]| -> u64 { buf.chunks_exact(4).map(|px| u64::from(px[3])).sum() };
+        assert!(sum_alpha(&active) > sum_alpha(&bg));
+        assert!(sum_alpha(&bg) > sum_alpha(&off));
+    }
+}

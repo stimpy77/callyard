@@ -394,6 +394,123 @@ pub fn bootout_launch_agent_only(label: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Starts (bootstraps if unloaded, or kickstarts if loaded without a live PID) an installed
+/// `LaunchAgent` plist cleanly without modifying the plist file, verifying that a live PID comes up.
+pub fn start_launch_agent(
+    label: &str,
+    override_dir: Option<&Path>,
+) -> io::Result<LaunchAgentStatus> {
+    let valid = validate_launchd_label(label)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let plist_path = plist_path_for(valid, override_dir)?;
+    if !plist_path.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "LaunchAgent plist not found at {} (run `callyard install` or `callyard launchd install` first)",
+                plist_path.display()
+            ),
+        ));
+    }
+    let domain = format!("gui/{}", current_euid());
+    let target = format!("{domain}/{valid}");
+    let cur = launch_agent_status(valid, override_dir)?;
+    if !cur.loaded {
+        let out = Command::new("/bin/launchctl")
+            .args(["bootstrap", &domain, &plist_path.to_string_lossy()])
+            .output()?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(io::Error::other(format!(
+                "launchctl bootstrap {domain} {} failed: {stderr}",
+                plist_path.display()
+            )));
+        }
+    } else if cur.pid.is_none() {
+        let out = Command::new("/bin/launchctl")
+            .args(["kickstart", &target])
+            .output()?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(io::Error::other(format!(
+                "launchctl kickstart {target} failed: {stderr}"
+            )));
+        }
+    }
+    wait_for_loaded_pid(valid, override_dir)
+}
+
+/// Stops (boots out) a running `LaunchAgent` while keeping its plist file on disk so it can be
+/// started again via `callyard launchd start` or `callyard launch`.
+pub fn stop_launch_agent(
+    label: &str,
+    override_dir: Option<&Path>,
+) -> io::Result<LaunchAgentStatus> {
+    let valid = validate_launchd_label(label)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let target = format!("gui/{}/{valid}", current_euid());
+    let bootout_out = Command::new("/bin/launchctl")
+        .args(["bootout", &target])
+        .output()?;
+    // Fail closed if `launchctl print` itself cannot execute rather than treating unavailable as stopped.
+    let print_out = Command::new("/bin/launchctl")
+        .args(["print", &target])
+        .output()?;
+    if print_out.status.success() {
+        let stderr = String::from_utf8_lossy(&bootout_out.stderr).trim().to_string();
+        return Err(io::Error::other(format!(
+            "launchctl bootout did not stop {valid} (still loaded; bootout stderr: {stderr})"
+        )));
+    }
+    launch_agent_status(valid, override_dir)
+}
+
+/// Restarts a `LaunchAgent` cleanly (`launchctl kickstart -k` if loaded, or `start_launch_agent`
+/// if currently stopped), verifying that a live PID is running after restart.
+pub fn restart_launch_agent(
+    label: &str,
+    override_dir: Option<&Path>,
+) -> io::Result<LaunchAgentStatus> {
+    let valid = validate_launchd_label(label)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let cur = launch_agent_status(valid, override_dir)?;
+    if cur.loaded {
+        let target = format!("gui/{}/{valid}", current_euid());
+        let out = Command::new("/bin/launchctl")
+            .args(["kickstart", "-k", &target])
+            .output()?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(io::Error::other(format!(
+                "launchctl kickstart -k {target} failed: {stderr}"
+            )));
+        }
+        wait_for_loaded_pid(valid, override_dir)
+    } else {
+        start_launch_agent(valid, override_dir)
+    }
+}
+
+fn wait_for_loaded_pid(
+    valid_label: &str,
+    override_dir: Option<&Path>,
+) -> io::Result<LaunchAgentStatus> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let st = launch_agent_status(valid_label, override_dir)?;
+        if st.loaded && st.pid.is_some() {
+            return Ok(st);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::other(format!(
+                "LaunchAgent `{valid_label}` did not report a running PID within 2s (loaded={}, detail={})",
+                st.loaded, st.detail
+            )));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+}
+
 /// Unloads (`launchctl bootout`), verifies unload, and removes the `LaunchAgent` plist cleanly
 /// (reversible teardown, fail-closed intent tracking, `M13`).
 pub fn uninstall_launch_agent(

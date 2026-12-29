@@ -137,6 +137,7 @@ pub fn classify_pi_tool_call(
         s.eq_ignore_ascii_case("hook")
             || s.eq_ignore_ascii_case("daemon")
             || s.eq_ignore_ascii_case("launchd")
+            || s.eq_ignore_ascii_case("launch")
             || s.eq_ignore_ascii_case("dev-install")
             || s.eq_ignore_ascii_case("dev-uninstall")
     }) {

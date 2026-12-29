@@ -37,7 +37,8 @@ pub use event_runner::{
 pub use launchd::{
     DEFAULT_LAUNCHD_LABEL, LaunchAgentConfig, LaunchAgentStatus, bootout_launch_agent_only,
     extract_plist_env_var, install_launch_agent, launch_agent_status, plist_path_for,
-    render_launch_agent_plist, uninstall_launch_agent, validate_launchd_label,
+    render_launch_agent_plist, restart_launch_agent, start_launch_agent, stop_launch_agent,
+    uninstall_launch_agent, validate_launchd_label,
 };
 pub use plugin_http::{DEFAULT_PLUGIN_ACK_TIMEOUT, PluginHub, parse_plugin_agent_argv};
 pub use restarts::{RestartEngine, RestartProbeSummary, SLEEP_DETECT_THRESHOLD_SECS};

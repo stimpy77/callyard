@@ -1247,6 +1247,33 @@ fn sync_fonts_cache(fonts: &[String], cx: &mut App) {
     }
 }
 
+fn sync_dock_policy_and_icon(cx: &mut App) {
+    if !cx.has_global::<CompanionAppState>() {
+        let cfg = CompanionConfig::load();
+        panel_macos::apply_activation_policy(cx, cfg.show_in_dock);
+        panel_macos::sync_dock_icon(panel_macos::DockIconVisualState::ActiveVisible, cfg.show_in_dock);
+        return;
+    }
+    let (show_in_dock, has_sidebar, connected) = {
+        let st = cx.global::<CompanionAppState>();
+        (
+            st.last_state.show_in_dock,
+            st.sidebar_window.is_some(),
+            matches!(st.last_state.connection, ConnectionState::Connected),
+        )
+    };
+    let sidebar_visible = has_sidebar && panel_macos::is_sidebar_window_actually_visible();
+    panel_macos::apply_activation_policy(cx, show_in_dock);
+    let vis = if sidebar_visible {
+        panel_macos::DockIconVisualState::ActiveVisible
+    } else if connected {
+        panel_macos::DockIconVisualState::BackgroundDaemonRunning
+    } else {
+        panel_macos::DockIconVisualState::Disconnected
+    };
+    panel_macos::sync_dock_icon(vis, show_in_dock);
+}
+
 fn sync_tray_from_state(state: &CompanionState, cx: &mut App) {
     if !cx.has_global::<CompanionAppState>() {
         return;
@@ -1262,6 +1289,7 @@ fn sync_tray_from_state(state: &CompanionState, cx: &mut App) {
         t.update(&vm);
     }
     sync_sliver_view(cx);
+    sync_dock_policy_and_icon(cx);
 }
 
 /// Closes the floating sidebar window cleanly without re-triggering dock collapse (used when
@@ -1296,7 +1324,7 @@ fn close_sidebar_window_without_dock_hook(cx: &mut App) {
                 false
             }
         };
-        panel_macos::enforce_accessory_policy(cx);
+        sync_dock_policy_and_icon(cx);
         eprintln!(
             "companion_lifecycle: event=sidebar_closed via=programmatic_toggle policy={} tray_alive={tray_alive}",
             panel_macos::live_activation_policy_name().unwrap_or("unknown")
@@ -1385,7 +1413,7 @@ fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
         } else {
             false
         };
-        panel_macos::enforce_accessory_policy(cx);
+        sync_dock_policy_and_icon(cx);
         eprintln!(
             "companion_lifecycle: event=sidebar_closed via=programmatic_toggle policy={} tray_alive={tray_alive}",
             panel_macos::live_activation_policy_name().unwrap_or("unknown")
@@ -1497,7 +1525,7 @@ fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
                         );
                         docked
                     };
-                    panel_macos::enforce_accessory_policy(cx);
+                    sync_dock_policy_and_icon(cx);
                     // M1: Closing a docked sidebar via red close button cleanly collapses to sliver
                     // and restores the host window frame (deferred outside close callback!).
                     if docked_expanded {
@@ -1624,7 +1652,7 @@ fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
                     let ph = panel_macos::primary_display_height(&displays);
                     let _ = apply_sidebar_frame_and_sync_bounds(rect, ph, cx);
                 }
-                panel_macos::enforce_accessory_policy(cx);
+                sync_dock_policy_and_icon(cx);
                 // Report GPUI internal input focus handle attachment and OS key-window active state
                 // honestly as separate signals without overclaiming OS key focus or IME (`Opus M-1`).
                 let (gpui_focus_attached, os_window_active) = handle
@@ -1809,7 +1837,7 @@ fn toggle_sliver_window(cx: &mut App, target_rect: Option<ScreenRect>) {
                     false
                 };
                 let _ = apply_sliver_frame_and_sync_bounds(rect, ph, cx);
-                panel_macos::enforce_accessory_policy(cx);
+                sync_dock_policy_and_icon(cx);
                 eprintln!(
                     "companion_lifecycle: event=sliver_opened panel={} policy={} tray_alive={tray_alive}",
                     panel_cfg.as_deref().unwrap_or("unconfigured"),
@@ -1832,14 +1860,39 @@ fn main() {
             "companion_lifecycle: event=app_reopen policy={}",
             panel_macos::live_activation_policy_name().unwrap_or("unknown")
         );
+        panel_macos::kickstart_daemon_if_installed(client::broker_socket_path());
+        if cx.has_global::<CompanionAppState>() {
+            let reloaded = CompanionConfig::load();
+            let view_opt = {
+                let st = cx.global_mut::<CompanionAppState>();
+                st.stream_handle.request_reconnect();
+                st.last_state.show_in_dock = reloaded.show_in_dock;
+                let vm = st.last_state.to_tray_view_model(
+                    st.sidebar_window.is_some(),
+                    st.sliver_window.is_some(),
+                );
+                st.vm = vm.clone();
+                if let Some(t) = st.tray.as_mut() {
+                    t.update(&vm);
+                }
+                st.sidebar_view.clone()
+            };
+            if let Some(view) = view_opt {
+                view.update(cx, |this, cx| {
+                    this.state.show_in_dock = reloaded.show_in_dock;
+                    cx.notify();
+                });
+            }
+        }
         open_or_show_sidebar_window(cx, true);
+        sync_dock_policy_and_icon(cx);
     });
     app.run(|cx: &mut App| {
-        panel_macos::enforce_accessory_policy(cx);
+        let cfg = CompanionConfig::load();
+        panel_macos::apply_activation_policy(cx, cfg.show_in_dock);
+        panel_macos::kickstart_daemon_if_installed(client::broker_socket_path());
         gpui_kit::init(cx);
         register_keybindings(cx);
-
-        let cfg = CompanionConfig::load();
         let startup_fonts = cfg
             .ui_font_family
             .as_ref()
@@ -2170,6 +2223,7 @@ fn main() {
                             // H8: Keep collapsed sliver beacon & traffic ticks live even while
                             // sidebar view is closed!
                             sync_sliver_view(cx);
+                            sync_dock_policy_and_icon(cx);
                         }
                     });
                 }
@@ -2631,6 +2685,36 @@ fn main() {
                                         })
                                         .detach();
                                     }
+                                }
+                            }
+                            TrayAction::ToggleShowInDock => {
+                                if cx.has_global::<CompanionAppState>() {
+                                    let mut cfg = CompanionConfig::load();
+                                    let next = !cfg.show_in_dock;
+                                    cfg.show_in_dock = next;
+                                    let save_err = cfg.save().err();
+                                    let view_opt = {
+                                        let st = cx.global_mut::<CompanionAppState>();
+                                        st.last_state.show_in_dock = next;
+                                        st.last_state.config_save_error = save_err.clone();
+                                        let vm = st.last_state.to_tray_view_model(
+                                            st.sidebar_window.is_some(),
+                                            st.sliver_window.is_some(),
+                                        );
+                                        st.vm = vm.clone();
+                                        if let Some(t) = st.tray.as_mut() {
+                                            t.update(&vm);
+                                        }
+                                        st.sidebar_view.clone()
+                                    };
+                                    if let Some(view) = view_opt {
+                                        view.update(cx, |this, cx| {
+                                            this.state.show_in_dock = next;
+                                            this.state.config_save_error = save_err;
+                                            cx.notify();
+                                        });
+                                    }
+                                    sync_dock_policy_and_icon(cx);
                                 }
                             }
                             TrayAction::SetTheme(theme) => {

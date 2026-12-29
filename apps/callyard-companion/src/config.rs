@@ -197,6 +197,11 @@ pub struct CompanionConfig {
     pub canvas_collapsed: bool,
     #[serde(default)]
     pub attention_collapsed: bool,
+    /// Optional macOS Dock icon mode (default `false` = menubar-only `Accessory`; when `true`,
+    /// runs as `Regular` with bright Dock icon while visible and half-lit background icon while
+    /// hidden with daemon running).
+    #[serde(default)]
+    pub show_in_dock: bool,
     /// Preferred docking edge when attaching to a host window (`M4.5b-02`).
     #[serde(
         default = "default_preferred_dock_side",
@@ -289,6 +294,7 @@ impl Default for CompanionConfig {
             window_height: default_window_height(),
             canvas_collapsed: false,
             attention_collapsed: false,
+            show_in_dock: false,
             preferred_dock_side: default_preferred_dock_side(),
             global_hotkey: default_global_hotkey(),
             last_trusted_binary_stamp: None,
@@ -450,6 +456,7 @@ mod tests {
             window_height: 840.0,
             canvas_collapsed: true,
             attention_collapsed: false,
+            show_in_dock: true,
             preferred_dock_side: DockMode::DockedRight,
             global_hotkey: Some("ctrl+opt+space".to_string()),
             last_trusted_binary_stamp: Some("stamp-abc123".to_string()),

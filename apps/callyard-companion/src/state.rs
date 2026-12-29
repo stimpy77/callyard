@@ -370,6 +370,7 @@ pub struct CompanionState {
     pub active_tab: ActiveTab,
     pub canvas_collapsed: bool,
     pub attention_collapsed: bool,
+    pub show_in_dock: bool,
     pub header_overflow_open: bool,
     pub palette_open: bool,
     pub settings_open: bool,
@@ -462,6 +463,7 @@ impl CompanionState {
             active_tab: ActiveTab::Roster,
             canvas_collapsed: false,
             attention_collapsed: false,
+            show_in_dock: false,
             header_overflow_open: false,
             palette_open: false,
             settings_open: false,
@@ -546,6 +548,7 @@ impl CompanionState {
         self.reduce_motion_override = cfg.reduce_motion_override;
         self.canvas_collapsed = cfg.canvas_collapsed;
         self.attention_collapsed = cfg.attention_collapsed;
+        self.show_in_dock = cfg.show_in_dock;
         self.preferred_dock_side = if cfg.preferred_dock_side.is_docked() {
             cfg.preferred_dock_side
         } else {
@@ -1645,6 +1648,7 @@ impl CompanionState {
             theme: self.theme,
             sidebar_visible,
             sliver_visible,
+            show_in_dock: self.show_in_dock,
             global_hotkey_label: self.global_hotkey_label.clone(),
             dock_mode: self.dock_status.mode,
             dock_host_label: self.dock_status.attached_host_label.clone(),

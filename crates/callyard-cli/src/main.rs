@@ -20,7 +20,8 @@ use callyard_daemon::{
     BROKER_SOCK_NAME, DB_FILE_NAME, DEFAULT_LAUNCHD_LABEL, DaemonServer, LaunchAgentConfig,
     OperatorProbe, OsOperatorProbe, ServerConfig, default_runtime_dir, default_state_dir,
     extract_plist_env_var, install_launch_agent, launch_agent_status, now_epoch_secs,
-    plist_path_for, uninstall_launch_agent, validate_launchd_label,
+    plist_path_for, restart_launch_agent, start_launch_agent, stop_launch_agent,
+    uninstall_launch_agent, validate_launchd_label,
 };
 use callyard_notify::parse_human_duration_secs;
 use callyard_protocol::{
@@ -430,6 +431,24 @@ mutually exclusive with `callyard brb --cancel`."
     Focus {
         /// Member name (e.g. `@backend` or `backend`).
         member: String,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ensure the Callyard daemon is running and open Companion so `joinas` works immediately.
+    Launch {
+        /// Start/verify the daemon only without opening `CallyardCompanion.app`.
+        #[arg(long = "no-companion")]
+        no_companion: bool,
+        /// Opt-in: install `~/Applications/Callyard.app` launcher symlink and enable Dock icon mode.
+        #[arg(long = "with-dock-app", conflicts_with = "no_dock_app")]
+        with_dock_app: bool,
+        /// Remove `~/Applications/Callyard.app` launcher symlink and return Companion to menubar-only mode.
+        #[arg(long = "no-dock-app", conflicts_with = "with_dock_app")]
+        no_dock_app: bool,
+        /// `LaunchAgent` label (default: `dev.callyard.daemon`).
+        #[arg(long, default_value = DEFAULT_LAUNCHD_LABEL)]
+        label: String,
         /// Output structured JSON.
         #[arg(long)]
         json: bool,
@@ -887,6 +906,33 @@ pub(crate) enum LaunchdAction {
         /// Confirmed out-of-band confirmation ID (required in `standard` mode when daemon is running).
         #[arg(long = "confirmation-id")]
         confirmation_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start (bootstrap or kickstart) an installed `LaunchAgent` without editing its plist.
+    Start {
+        #[arg(long, default_value = DEFAULT_LAUNCHD_LABEL)]
+        label: String,
+        #[arg(long = "launch-agents-dir")]
+        launch_agents_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop (bootout) a running `LaunchAgent` while keeping its plist file on disk.
+    Stop {
+        #[arg(long, default_value = DEFAULT_LAUNCHD_LABEL)]
+        label: String,
+        #[arg(long = "launch-agents-dir")]
+        launch_agents_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restart the `LaunchAgent` cleanly (`kickstart -k` if loaded, or start if stopped).
+    Restart {
+        #[arg(long, default_value = DEFAULT_LAUNCHD_LABEL)]
+        label: String,
+        #[arg(long = "launch-agents-dir")]
+        launch_agents_dir: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -2242,6 +2288,20 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
                 }
             }
         }
+        Command::Launch {
+            no_companion,
+            with_dock_app,
+            no_dock_app,
+            label,
+            json,
+        } => run_launch(
+            *no_companion,
+            *with_dock_app,
+            *no_dock_app,
+            label,
+            *json,
+            stdout,
+        ),
         Command::Launchd { action } => run_launchd(action, stdout),
         Command::Alert {
             urgent,
@@ -4160,39 +4220,540 @@ fn run_launchd(action: &LaunchdAction, stdout: &mut impl Write) -> ExitCode {
                 }
             }
         }
+        LaunchdAction::Start {
+            label,
+            launch_agents_dir,
+            json,
+        } => {
+            let verdict = OsOperatorProbe.check_current_process();
+            if !verdict.is_operator_terminal {
+                let _ = writeln!(
+                    io::stderr(),
+                    "launchd start requires a verified outside operator terminal ({})",
+                    verdict.reason
+                );
+                return ExitCode::FAILURE;
+            }
+            match start_launch_agent(label, launch_agents_dir.as_deref()) {
+                Ok(status) => emit_launchd_status(&status, *json, stdout),
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "launchd start failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        LaunchdAction::Stop {
+            label,
+            launch_agents_dir,
+            json,
+        } => {
+            let verdict = OsOperatorProbe.check_current_process();
+            if !verdict.is_operator_terminal {
+                let _ = writeln!(
+                    io::stderr(),
+                    "launchd stop requires a verified outside operator terminal ({})",
+                    verdict.reason
+                );
+                return ExitCode::FAILURE;
+            }
+            match stop_launch_agent(label, launch_agents_dir.as_deref()) {
+                Ok(status) => emit_launchd_status(&status, *json, stdout),
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "launchd stop failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        LaunchdAction::Restart {
+            label,
+            launch_agents_dir,
+            json,
+        } => {
+            let verdict = OsOperatorProbe.check_current_process();
+            if !verdict.is_operator_terminal {
+                let _ = writeln!(
+                    io::stderr(),
+                    "launchd restart requires a verified outside operator terminal ({})",
+                    verdict.reason
+                );
+                return ExitCode::FAILURE;
+            }
+            match restart_launch_agent(label, launch_agents_dir.as_deref()) {
+                Ok(status) => emit_launchd_status(&status, *json, stdout),
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "launchd restart failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         LaunchdAction::Status {
             label,
             launch_agents_dir,
             json,
         } => match launch_agent_status(label, launch_agents_dir.as_deref()) {
-            Ok(status) => {
-                if *json {
-                    let _ = writeln!(
-                        stdout,
-                        "{}",
-                        serde_json::json!({
-                            "label": status.label,
-                            "plist_path": status.plist_path,
-                            "plist_exists": status.plist_exists,
-                            "loaded": status.loaded,
-                            "pid": status.pid,
-                            "detail": status.detail,
-                        })
-                    );
-                } else {
-                    let _ = writeln!(
-                        stdout,
-                        "launchd {}: plist_exists={} loaded={} pid={:?} ({})",
-                        status.label, status.plist_exists, status.loaded, status.pid, status.detail
-                    );
-                }
-                ExitCode::SUCCESS
-            }
+            Ok(status) => emit_launchd_status(&status, *json, stdout),
             Err(err) => {
                 let _ = writeln!(io::stderr(), "launchd status failed: {err}");
                 ExitCode::FAILURE
             }
         },
+    }
+}
+
+fn emit_launchd_status(
+    status: &callyard_daemon::LaunchAgentStatus,
+    json: bool,
+    stdout: &mut impl Write,
+) -> ExitCode {
+    if json {
+        let _ = writeln!(
+            stdout,
+            "{}",
+            serde_json::json!({
+                "label": status.label,
+                "plist_path": status.plist_path,
+                "plist_exists": status.plist_exists,
+                "loaded": status.loaded,
+                "pid": status.pid,
+                "detail": status.detail,
+            })
+        );
+    } else {
+        let _ = writeln!(
+            stdout,
+            "launchd {}: plist_exists={} loaded={} pid={:?} ({})",
+            status.label, status.plist_exists, status.loaded, status.pid, status.detail
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+/// Updates `show_in_dock` inside `~/.config/callyard/companion.json` (matching Companion's
+/// `CompanionConfig::config_path()` resolution) non-destructively with exclusive `O_CREAT|O_EXCL`
+/// `0600` temp file + atomic rename; refuses to overwrite malformed JSON.
+fn set_companion_show_in_dock_pref_at(
+    cfg_path: &std::path::Path,
+    enabled: bool,
+) -> io::Result<PathBuf> {
+    if let Some(parent) = cfg_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut val = if cfg_path.exists() {
+        let raw = std::fs::read_to_string(cfg_path)?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to overwrite malformed {}: {e}",
+                    cfg_path.display()
+                ),
+            )
+        })?;
+        if !parsed.is_object() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to overwrite non-object JSON in {}",
+                    cfg_path.display()
+                ),
+            ));
+        }
+        parsed
+    } else {
+        serde_json::json!({})
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("show_in_dock".to_string(), serde_json::Value::Bool(enabled));
+    }
+    let body = serde_json::to_string_pretty(&val)
+        .map_err(|e| io::Error::other(format!("serialize companion.json: {e}")))?
+        + "\n";
+    let tmp = cfg_path.with_extension(format!("json.tmp.{}", Uuid::new_v4().simple()));
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut fh = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        fh.write_all(body.as_bytes())?;
+        fh.sync_all()?;
+    }
+    if let Err(err) = std::fs::rename(&tmp, cfg_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(cfg_path.to_path_buf())
+}
+
+fn set_companion_show_in_dock_pref(enabled: bool) -> io::Result<PathBuf> {
+    let cfg_path = std::env::var("CALLYARD_COMPANION_CONFIG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|h| PathBuf::from(h).join(".config/callyard/companion.json"))
+        })
+        .ok_or_else(|| io::Error::other("cannot resolve companion config path"))?;
+    set_companion_show_in_dock_pref_at(&cfg_path, enabled)
+}
+
+/// Creates or removes the optional `~/Applications/Callyard.app -> ~/.local/share/callyard/CallyardCompanion.app`
+/// symlink (never clobbering a real app bundle or an unrelated symlink pointing elsewhere).
+fn configure_applications_launcher_at(
+    apps_dir: &std::path::Path,
+    enable: bool,
+    companion_bundle: &std::path::Path,
+) -> io::Result<Option<PathBuf>> {
+    let link_path = apps_dir.join("Callyard.app");
+    if enable {
+        if !companion_bundle.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "CallyardCompanion.app not found at {}",
+                    companion_bundle.display()
+                ),
+            ));
+        }
+        std::fs::create_dir_all(apps_dir)?;
+        if let Ok(meta) = std::fs::symlink_metadata(&link_path) {
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&link_path)?;
+                if target != companion_bundle {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!(
+                            "refusing to overwrite existing symlink {} pointing to {}",
+                            link_path.display(),
+                            target.display()
+                        ),
+                    ));
+                }
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "refusing to overwrite non-symlink at {}",
+                        link_path.display()
+                    ),
+                ));
+            }
+        } else {
+            std::os::unix::fs::symlink(companion_bundle, &link_path)?;
+        }
+        Ok(Some(link_path))
+    } else {
+        if let Ok(meta) = std::fs::symlink_metadata(&link_path) {
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&link_path)?;
+                if target == companion_bundle {
+                    std::fs::remove_file(&link_path)?;
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to remove unrelated symlink {} pointing to {}",
+                            link_path.display(),
+                            target.display()
+                        ),
+                    ));
+                }
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to remove non-symlink at {}",
+                        link_path.display()
+                    ),
+                ));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn configure_applications_launcher(
+    enable: bool,
+    companion_bundle: &std::path::Path,
+) -> io::Result<Option<PathBuf>> {
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::other("HOME is not set"))?;
+    configure_applications_launcher_at(&home.join("Applications"), enable, companion_bundle)
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_launch(
+    no_companion: bool,
+    with_dock_app: bool,
+    no_dock_app: bool,
+    label: &str,
+    json: bool,
+    stdout: &mut impl Write,
+) -> ExitCode {
+    let verdict = OsOperatorProbe.check_current_process();
+    if !verdict.is_operator_terminal {
+        let _ = writeln!(
+            io::stderr(),
+            "callyard launch requires a verified outside operator terminal ({})",
+            verdict.reason
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let valid_label = match validate_launchd_label(label) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "callyard launch: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let runtime_dir = default_runtime_dir();
+    let state_dir = default_state_dir();
+    let client = BrokerClient::new(runtime_dir.join(BROKER_SOCK_NAME));
+
+    // 1. Ensure daemon is running and responds to Ping (fail closed on non-connect RPC errors).
+    let mut daemon_action = "already_running".to_string();
+    let initial_ping = client.call_within_deadline(
+        &callyard_protocol::RpcRequest::new(None, CallerClaim::default(), RpcMethod::Ping),
+        std::time::Instant::now() + Duration::from_secs(2),
+    );
+    let mut daemon_ready = match initial_ping {
+        Ok(RpcResult::Pong { .. }) => true,
+        Ok(other) => {
+            let _ = writeln!(
+                io::stderr(),
+                "callyard launch: unexpected daemon ping response: {other:?}"
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(ClientError::ConnectBeforeSend(_)) => false,
+        Err(err) => {
+            let _ = writeln!(
+                io::stderr(),
+                "callyard launch: daemon socket check failed: {err}"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if !daemon_ready {
+        let plist_path = match plist_path_for(valid_label, None) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "callyard launch: resolve plist path failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let start_res = if plist_path.exists() {
+            daemon_action = "started_launchd".to_string();
+            start_launch_agent(valid_label, None)
+        } else {
+            daemon_action = "installed_and_started_launchd".to_string();
+            let now = now_epoch_secs();
+            let intent_guard = match begin_launchd_external_intent(
+                "launchd_install",
+                &plist_path,
+                &format!("install LaunchAgent {valid_label} via callyard launch"),
+                &state_dir,
+                &[],
+                None,
+                now,
+            ) {
+                Ok(g) => g,
+                Err(msg) => {
+                    let _ = writeln!(io::stderr(), "callyard launch: {msg}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("callyard"));
+            let cfg = LaunchAgentConfig {
+                label: valid_label.to_string(),
+                callyard_bin: exe,
+                runtime_dir: runtime_dir.clone(),
+                state_dir: state_dir.clone(),
+                notifier_app: None,
+                urgent_sound: None,
+                launch_agents_dir: None,
+            };
+            let res = install_launch_agent(&cfg, true, None, now);
+            match &res {
+                Ok(st) => {
+                    let _ = finish_launchd_external_intent(&intent_guard, "completed", &st.detail, now);
+                }
+                Err(err) => {
+                    let _ = finish_launchd_external_intent(
+                        &intent_guard,
+                        "interrupted",
+                        &err.to_string(),
+                        now,
+                    );
+                }
+            }
+            res
+        };
+        if let Err(err) = start_res {
+            let _ = writeln!(io::stderr(), "callyard launch: failed to start daemon: {err}");
+            return ExitCode::FAILURE;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            let ping_req =
+                callyard_protocol::RpcRequest::new(None, CallerClaim::default(), RpcMethod::Ping);
+            if matches!(
+                client.call_within_deadline(&ping_req, deadline),
+                Ok(RpcResult::Pong { .. })
+            ) {
+                daemon_ready = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    if !daemon_ready {
+        let _ = writeln!(
+            io::stderr(),
+            "callyard launch: daemon did not become ready on {} within 4s (check `callyard launchd status`)",
+            runtime_dir.join(BROKER_SOCK_NAME).display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let ld_status = launch_agent_status(valid_label, None).ok();
+    let daemon_pid = ld_status.as_ref().and_then(|s| s.pid);
+
+    // 2. Resolve installed `CallyardCompanion.app` from `~/.local/share/callyard/CallyardCompanion.app`
+    //    (matching `bundle-app.sh` and `callyard companion trust`).
+    let companion_bundle = callyard_daemon::default_companion_bundle_path()
+        .unwrap_or_else(|_| state_dir.join("CallyardCompanion.app"));
+    let mut launcher_app_path: Option<String> = None;
+    let mut errors: Vec<String> = Vec::new();
+    if with_dock_app {
+        if let Err(err) = set_companion_show_in_dock_pref(true) {
+            errors.push(format!("could not enable show_in_dock pref: {err}"));
+        }
+        match configure_applications_launcher(true, &companion_bundle) {
+            Ok(Some(p)) => launcher_app_path = Some(p.to_string_lossy().into_owned()),
+            Ok(None) => {}
+            Err(err) => {
+                errors.push(format!("could not create ~/Applications/Callyard.app: {err}"));
+            }
+        }
+    } else if no_dock_app {
+        if let Err(err) = set_companion_show_in_dock_pref(false) {
+            errors.push(format!("could not disable show_in_dock pref: {err}"));
+        }
+        if let Err(err) = configure_applications_launcher(false, &companion_bundle) {
+            errors.push(format!("could not remove ~/Applications/Callyard.app: {err}"));
+        }
+    }
+
+    // 3. Launch `CallyardCompanion.app` unless `--no-companion` (or absent).
+    let mut companion_state = "skipped".to_string();
+    let mut companion_needs_trust = false;
+    if !no_companion {
+        if companion_bundle.is_dir() {
+            // Check enrollment status against current bundle on disk.
+            if let Ok(RpcResult::CompanionTrust(st)) = client.call(
+                false,
+                CallerClaim::default(),
+                RpcMethod::CompanionTrustStatus,
+            ) {
+                let enrolled_ok = st.enrolled
+                    && st.cdhash.as_deref().is_some_and(|cd| {
+                        callyard_daemon::OsOperatorProbe
+                            .inspect_companion_bundle(&companion_bundle)
+                            .is_ok_and(|cur| cur.cdhash == cd)
+                    });
+                companion_needs_trust = !enrolled_ok;
+            }
+            let open_target = launcher_app_path
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|p| p.exists())
+                .unwrap_or_else(|| companion_bundle.clone());
+            match ProcessCommand::new("/usr/bin/open")
+                .arg(&open_target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+            {
+                Ok(s) if s.success() => {
+                    companion_state = if companion_needs_trust {
+                        "launched_needs_trust".to_string()
+                    } else {
+                        "launched".to_string()
+                    };
+                }
+                Ok(s) => {
+                    let msg = format!("open {} failed with exit {}", open_target.display(), s.code().unwrap_or(-1));
+                    companion_state = format!("open_failed_exit_{}", s.code().unwrap_or(-1));
+                    errors.push(msg);
+                }
+                Err(err) => {
+                    companion_state = format!("open_failed: {err}");
+                    errors.push(format!("open {} failed: {err}", open_target.display()));
+                }
+            }
+        } else {
+            companion_state = "not_installed".to_string();
+        }
+    }
+
+    let ok = errors.is_empty();
+    if json {
+        let _ = writeln!(
+            stdout,
+            "{}",
+            serde_json::json!({
+                "ok": ok,
+                "daemon_action": daemon_action,
+                "daemon_pid": daemon_pid,
+                "companion_bundle": companion_bundle,
+                "companion_state": companion_state,
+                "companion_needs_trust": companion_needs_trust,
+                "launcher_app": launcher_app_path,
+                "errors": errors,
+            })
+        );
+    } else {
+        let pid_disp = daemon_pid.map_or_else(|| "running".to_string(), |p| format!("pid {p}"));
+        let _ = writeln!(
+            stdout,
+            "{}",
+            if ok { "Callyard ready:" } else { "Callyard launched with errors:" }
+        );
+        let _ = writeln!(stdout, "  daemon:    ready ({daemon_action}, {pid_disp})");
+        let _ = writeln!(stdout, "  companion: {companion_state}");
+        if let Some(ref lp) = launcher_app_path {
+            let _ = writeln!(stdout, "  dock app:  {lp}");
+        }
+        for e in &errors {
+            let _ = writeln!(io::stderr(), "  error:     {e}");
+        }
+        if companion_needs_trust {
+            let _ = writeln!(
+                stdout,
+                "  action:    run `cyrd companion trust` once to enroll this CallyardCompanion.app build"
+            );
+        }
+        let _ = writeln!(
+            stdout,
+            "  next:      in any harness run `/callyard joinas <name> -- \"<desc>\"` (or `cyrd list` here)"
+        );
+    }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -5099,5 +5660,54 @@ mod tests {
             Some("completed"),
             "completed intent must have status='completed' in custom state dir"
         );
+    }
+
+    #[test]
+    fn dock_pref_and_applications_launcher_preserve_existing_data_and_refuse_conflicts() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_path = tmp.path().join("companion.json");
+
+        // 1. Writes new `companion.json` with 0600 permissions and preserves other keys.
+        std::fs::write(&cfg_path, r#"{"theme":"obsidian","ui_scale":0.85}"#).expect("seed");
+        set_companion_show_in_dock_pref_at(&cfg_path, true).expect("enable show_in_dock");
+        let mode = std::fs::metadata(&cfg_path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).expect("read")).expect("json");
+        assert_eq!(parsed["show_in_dock"], true);
+        assert_eq!(parsed["theme"], "obsidian");
+        assert_eq!(parsed["ui_scale"], 0.85);
+
+        // 2. Refuses to overwrite malformed JSON.
+        let bad_cfg = tmp.path().join("bad.json");
+        std::fs::write(&bad_cfg, "{not-valid-json").expect("seed bad");
+        assert!(set_companion_show_in_dock_pref_at(&bad_cfg, true).is_err());
+
+        // 3. Applications launcher symlink creation, conflict refusal, and clean removal.
+        let apps_dir = tmp.path().join("Applications");
+        let bundle = tmp.path().join("CallyardCompanion.app");
+        let other_bundle = tmp.path().join("Other.app");
+        std::fs::create_dir_all(&bundle).expect("bundle");
+        std::fs::create_dir_all(&other_bundle).expect("other");
+
+        let created = configure_applications_launcher_at(&apps_dir, true, &bundle)
+            .expect("create symlink")
+            .expect("path");
+        assert_eq!(std::fs::read_link(&created).expect("readlink"), bundle);
+
+        // Idempotent second enable succeeds.
+        assert!(configure_applications_launcher_at(&apps_dir, true, &bundle).is_ok());
+
+        // Clean disable removes matching symlink.
+        assert!(configure_applications_launcher_at(&apps_dir, false, &bundle).is_ok());
+        assert!(!created.exists() && std::fs::symlink_metadata(&created).is_err());
+
+        // Unrelated symlink is refused on BOTH enable and disable!
+        std::os::unix::fs::symlink(&other_bundle, &created).expect("unrelated symlink");
+        assert!(configure_applications_launcher_at(&apps_dir, true, &bundle).is_err());
+        assert!(configure_applications_launcher_at(&apps_dir, false, &bundle).is_err());
+        assert_eq!(std::fs::read_link(&created).expect("kept"), other_bundle);
     }
 }
