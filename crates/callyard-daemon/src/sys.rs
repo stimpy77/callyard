@@ -157,10 +157,18 @@ pub fn env_key_is_agent_marker(key: &str) -> bool {
     AGENT_ENV_KEYS.contains(&key) || AGENT_ENV_PREFIXES.iter().any(|p| key.starts_with(p))
 }
 
-/// Reads the command line (`ps -o args=`) for `pid` (used for wrapper inspection & sandbox derivation).
+/// Reads the command line for `pid` (used for wrapper inspection & sandbox derivation).
+///
+/// On macOS, queries `sysctl(CTL_KERN, KERN_PROCARGS2, pid)` directly (~0.004 ms, zero `/bin/ps`
+/// subprocesses) so hooks stay well inside the 150 ms budget, falling back to `/bin/ps -o args=`
+/// ONLY when the `sysctl` read itself fails (never on parse failure, `Astra L2`).
 pub fn process_cmdline(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(bytes) = read_kern_procargs2_bytes(pid) {
+        return parse_kern_procargs2_cmdline(&bytes);
     }
     let out = Command::new("/bin/ps")
         .args(["-o", "args=", "-p", &pid.to_string()])
@@ -1368,12 +1376,14 @@ pub fn process_executable_path(pid: u32) -> Option<PathBuf> {
     process_executable_path_result(pid).ok()
 }
 
-/// Reads a peer PID's OS environment `(key, value)` pairs directly from the macOS kernel via
-/// `sysctl(CTL_KERN, KERN_PROCARGS2, pid)` (zero `/bin/ps` subprocesses, immune to argv spoofing).
+/// Reads raw `sysctl(CTL_KERN, KERN_PROCARGS2, pid)` bytes from the macOS kernel.
+///
+/// Retries once with the exact probed `size` if adding 4 KiB headroom exceeds XNU's `ARG_MAX`
+/// (`EINVAL`, `Astra L1`).
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn read_pid_env_map(pid: u32) -> Option<std::collections::HashMap<String, String>> {
-    let pid_i32 = i32::try_from(pid).ok()?;
+fn read_kern_procargs2_bytes(pid: u32) -> Result<Vec<u8>, ()> {
+    let pid_i32 = i32::try_from(pid).map_err(|_| ())?;
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid_i32];
     let mut size: libc::size_t = 0;
     // SAFETY: Querying buffer size with null output pointer per macOS `sysctl(3)`.
@@ -1388,26 +1398,93 @@ fn read_pid_env_map(pid: u32) -> Option<std::collections::HashMap<String, String
         )
     };
     if rc_size != 0 || size < 4 {
-        return None;
+        return Err(());
     }
-    let alloc_size = size.saturating_add(4096).min(2 * 1024 * 1024);
-    let mut buf = vec![0u8; alloc_size];
-    let mut out_size = buf.len();
-    // SAFETY: `buf` has writable capacity `out_size` bytes.
-    let rc_read = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            buf.as_mut_ptr().cast::<libc::c_void>(),
-            &raw mut out_size,
-            std::ptr::null_mut(),
-            0,
-        )
+    let mut read_exact_or_padded = |cap: usize| -> Result<Vec<u8>, i32> {
+        let mut buf = vec![0u8; cap];
+        let mut out_size = buf.len();
+        // SAFETY: `buf` has writable capacity `out_size` bytes.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                &raw mut out_size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && out_size >= 4 {
+            buf.truncate(out_size);
+            Ok(buf)
+        } else {
+            Err(io::Error::last_os_error().raw_os_error().unwrap_or(0))
+        }
     };
-    if rc_read != 0 || out_size < 4 {
+    let padded = size.saturating_add(4096).min(2 * 1024 * 1024);
+    match read_exact_or_padded(padded) {
+        Ok(buf) => Ok(buf),
+        Err(libc::EINVAL) if padded > size => read_exact_or_padded(size).map_err(|_| ()),
+        Err(_) => Err(()),
+    }
+}
+
+/// Reads a peer PID's OS environment `(key, value)` pairs directly from the macOS kernel via
+/// `sysctl(CTL_KERN, KERN_PROCARGS2, pid)` (zero `/bin/ps` subprocesses, immune to argv spoofing).
+#[cfg(target_os = "macos")]
+fn read_pid_env_map(pid: u32) -> Option<std::collections::HashMap<String, String>> {
+    let buf = read_kern_procargs2_bytes(pid).ok()?;
+    parse_kern_procargs2_env_map(&buf)
+}
+
+/// Parses `argv[0..argc]` joined by spaces from a macOS `KERN_PROCARGS2` buffer.
+///
+/// Uses alignment-bounded NUL padding after `exec_path` so an empty `argv[0]` never shifts
+/// `envp[0]` into `cmdline` (`Astra M1`), and fails closed (`None`) if the buffer is truncated
+/// before all `argc` NUL-terminated arguments are read (`Astra M2`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_kern_procargs2_cmdline(data: &[u8]) -> Option<String> {
+    if data.len() < 4 {
         return None;
     }
-    parse_kern_procargs2_env_map(&buf[..out_size])
+    let argc = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+    if argc <= 0 {
+        return None;
+    }
+    let argc_usize = usize::try_from(argc).ok()?;
+    let mut idx = 4usize;
+    while idx < data.len() && data[idx] != 0 {
+        idx += 1;
+    }
+    if idx >= data.len() {
+        return None;
+    }
+    idx += 1;
+    let ptr_align = std::mem::size_of::<usize>();
+    let exec_len_with_nul = idx.saturating_sub(4);
+    let aligned_end = 4 + exec_len_with_nul.div_ceil(ptr_align) * ptr_align;
+    while idx < data.len() && idx < aligned_end && data[idx] == 0 {
+        idx += 1;
+    }
+    let mut tokens = Vec::with_capacity(argc_usize.min(64));
+    for _ in 0..argc_usize {
+        if idx >= data.len() {
+            return None;
+        }
+        let start = idx;
+        while idx < data.len() && data[idx] != 0 {
+            idx += 1;
+        }
+        // Require explicit NUL terminator for every argument so truncated buffers fail closed.
+        if idx >= data.len() {
+            return None;
+        }
+        tokens.push(String::from_utf8_lossy(&data[start..idx]).into_owned());
+        idx += 1;
+    }
+    let joined = tokens.join(" ");
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2261,5 +2338,62 @@ mod tests {
             None,
             "agy"
         ));
+    }
+
+    #[test]
+    fn parse_kern_procargs2_cmdline_extracts_argv_and_skips_env() {
+        let ptr_align = std::mem::size_of::<usize>();
+        let build_buf = |argc: i32, exec_path: &[u8], tail: &[u8]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&argc.to_ne_bytes());
+            buf.extend_from_slice(exec_path);
+            buf.push(0);
+            let exec_len_with_nul = exec_path.len() + 1;
+            let aligned = exec_len_with_nul.div_ceil(ptr_align) * ptr_align;
+            buf.resize(4 + aligned, 0);
+            buf.extend_from_slice(tail);
+            buf
+        };
+
+        let buf = build_buf(
+            3,
+            b"/Users/jon/.local/bin/agy",
+            b"agy\0--no-server\0--sandbox=false\0SECRET_TOKEN=must_not_appear\0",
+        );
+        let cmdline = parse_kern_procargs2_cmdline(&buf).expect("cmdline");
+        assert_eq!(cmdline, "agy --no-server --sandbox=false");
+        assert!(!cmdline.contains("SECRET_TOKEN"));
+
+        // Empty `argv[0]` must NOT shift `envp[0]` into `cmdline` (`Astra M1`).
+        let empty_argv0 = build_buf(
+            2,
+            b"/Users/jon/.local/bin/agy",
+            b"\0--sandbox\0SECRET_TOKEN=must_not_appear\0",
+        );
+        let cmd_empty0 = parse_kern_procargs2_cmdline(&empty_argv0).expect("empty argv0 cmdline");
+        assert_eq!(cmd_empty0, "--sandbox");
+        assert!(!cmd_empty0.contains("SECRET_TOKEN"));
+
+        // Truncated buffer missing NUL terminator or trailing args fails closed (`Astra M2`).
+        let truncated_missing_arg = build_buf(3, b"/Users/jon/.local/bin/agy", b"agy\0--sandbox");
+        assert_eq!(parse_kern_procargs2_cmdline(&truncated_missing_arg), None);
+        let truncated_unterminated_last =
+            build_buf(2, b"/Users/jon/.local/bin/agy", b"agy\0--sandbox");
+        assert_eq!(
+            parse_kern_procargs2_cmdline(&truncated_unterminated_last),
+            None
+        );
+        let zero_argc = build_buf(0, b"/Users/jon/.local/bin/agy", b"agy\0");
+        assert_eq!(parse_kern_procargs2_cmdline(&zero_argc), None);
+
+        // Live self-process check returns a non-empty command line via kernel sysctl on macOS.
+        #[cfg(target_os = "macos")]
+        {
+            let raw = read_kern_procargs2_bytes(std::process::id()).expect("sysctl self");
+            let parsed = parse_kern_procargs2_cmdline(&raw).expect("parse self");
+            assert_ne!(parsed.trim(), "");
+        }
+        let self_cmd = process_cmdline(std::process::id()).expect("self cmdline");
+        assert_ne!(self_cmd.trim(), "");
     }
 }

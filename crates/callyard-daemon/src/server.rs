@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -682,6 +683,23 @@ fn bind_restricted_listener(sock_path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
+/// Blocks until `listener` has a pending connection or `timeout_ms` elapses using `libc::poll`,
+/// delivering sub-millisecond RPC/hook accept latency (immune to macOS background timer coalescing)
+/// while reducing idle daemon wakeups vs fixed-sleep polling.
+#[allow(unsafe_code)]
+fn poll_listener_readable(listener: &UnixListener, timeout_ms: libc::c_int) {
+    let mut pfd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid stack-allocated `pollfd` array of length 1 for `listener`.
+    let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+    if rc < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_rpc_accept_loop(
     mut listener: UnixListener,
@@ -714,7 +732,7 @@ fn run_rpc_accept_loop(
                 });
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(20));
+                poll_listener_readable(&listener, 100);
             }
             Err(_) => {
                 thread::sleep(Duration::from_millis(50));
@@ -755,7 +773,7 @@ fn run_plugin_accept_loop(
                 });
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(20));
+                poll_listener_readable(&listener, 100);
             }
             Err(_) => {
                 thread::sleep(Duration::from_millis(50));
