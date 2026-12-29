@@ -133,7 +133,7 @@ enum ConfigSetting {
         secs: u64,
     },
     /// Allow or block direct `!` bang-shell escapes inside coding-agent harnesses (`agy`, `claude`,
-    /// etc.) to authenticate as speaking sessions via kernel PID + session env without PreToolUse
+    /// etc.) to authenticate as speaking sessions via kernel PID + session env without `PreToolUse`
     /// hooks (default: `false`; strictly separate from `yolo`, never grants operator authority).
     #[command(name = "auth.bang-shell-session-auth")]
     AuthBangShellSessionAuth {
@@ -4475,10 +4475,7 @@ fn configure_applications_launcher_at(
             } else {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    format!(
-                        "refusing to remove non-symlink at {}",
-                        link_path.display()
-                    ),
+                    format!("refusing to remove non-symlink at {}", link_path.display()),
                 ));
             }
         }
@@ -4498,7 +4495,7 @@ fn configure_applications_launcher(
     configure_applications_launcher_at(&home.join("Applications"), enable, companion_bundle)
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::fn_params_excessive_bools)]
 fn run_launch(
     no_companion: bool,
     with_dock_app: bool,
@@ -4558,7 +4555,10 @@ fn run_launch(
         let plist_path = match plist_path_for(valid_label, None) {
             Ok(p) => p,
             Err(err) => {
-                let _ = writeln!(io::stderr(), "callyard launch: resolve plist path failed: {err}");
+                let _ = writeln!(
+                    io::stderr(),
+                    "callyard launch: resolve plist path failed: {err}"
+                );
                 return ExitCode::FAILURE;
             }
         };
@@ -4596,7 +4596,8 @@ fn run_launch(
             let res = install_launch_agent(&cfg, true, None, now);
             match &res {
                 Ok(st) => {
-                    let _ = finish_launchd_external_intent(&intent_guard, "completed", &st.detail, now);
+                    let _ =
+                        finish_launchd_external_intent(&intent_guard, "completed", &st.detail, now);
                 }
                 Err(err) => {
                     let _ = finish_launchd_external_intent(
@@ -4610,7 +4611,10 @@ fn run_launch(
             res
         };
         if let Err(err) = start_res {
-            let _ = writeln!(io::stderr(), "callyard launch: failed to start daemon: {err}");
+            let _ = writeln!(
+                io::stderr(),
+                "callyard launch: failed to start daemon: {err}"
+            );
             return ExitCode::FAILURE;
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(4);
@@ -4653,7 +4657,9 @@ fn run_launch(
             Ok(Some(p)) => launcher_app_path = Some(p.to_string_lossy().into_owned()),
             Ok(None) => {}
             Err(err) => {
-                errors.push(format!("could not create ~/Applications/Callyard.app: {err}"));
+                errors.push(format!(
+                    "could not create ~/Applications/Callyard.app: {err}"
+                ));
             }
         }
     } else if no_dock_app {
@@ -4661,7 +4667,9 @@ fn run_launch(
             errors.push(format!("could not disable show_in_dock pref: {err}"));
         }
         if let Err(err) = configure_applications_launcher(false, &companion_bundle) {
-            errors.push(format!("could not remove ~/Applications/Callyard.app: {err}"));
+            errors.push(format!(
+                "could not remove ~/Applications/Callyard.app: {err}"
+            ));
         }
     }
 
@@ -4704,7 +4712,11 @@ fn run_launch(
                     };
                 }
                 Ok(s) => {
-                    let msg = format!("open {} failed with exit {}", open_target.display(), s.code().unwrap_or(-1));
+                    let msg = format!(
+                        "open {} failed with exit {}",
+                        open_target.display(),
+                        s.code().unwrap_or(-1)
+                    );
                     companion_state = format!("open_failed_exit_{}", s.code().unwrap_or(-1));
                     errors.push(msg);
                 }
@@ -4739,7 +4751,11 @@ fn run_launch(
         let _ = writeln!(
             stdout,
             "{}",
-            if ok { "Callyard ready:" } else { "Callyard launched with errors:" }
+            if ok {
+                "Callyard ready:"
+            } else {
+                "Callyard launched with errors:"
+            }
         );
         let _ = writeln!(stdout, "  daemon:    ready ({daemon_action}, {pid_disp})");
         let _ = writeln!(stdout, "  companion: {companion_state}");
@@ -5682,7 +5698,11 @@ mod tests {
         // 1. Writes new `companion.json` with 0600 permissions and preserves other keys.
         std::fs::write(&cfg_path, r#"{"theme":"obsidian","ui_scale":0.85}"#).expect("seed");
         set_companion_show_in_dock_pref_at(&cfg_path, true).expect("enable show_in_dock");
-        let mode = std::fs::metadata(&cfg_path).expect("meta").permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&cfg_path)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600);
         let parsed: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&cfg_path).expect("read")).expect("json");

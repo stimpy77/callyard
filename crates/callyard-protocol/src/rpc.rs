@@ -419,7 +419,7 @@ pub enum RpcMethod {
     },
     /// Operator-only opt-in toggle allowing direct `!` bang-shell escapes inside coding-agent
     /// harnesses (`agy`, `claude`, etc.) to authenticate as speaking sessions via kernel PID +
-    /// session env when no PreToolUse hook ran (default `false`; strictly separate from `yolo`,
+    /// session env when no `PreToolUse` hook ran (default `false`; strictly separate from `yolo`,
     /// never grants operator authority, OOB-confirmed to enable).
     ConfigSetBangShellAuth {
         enabled: bool,

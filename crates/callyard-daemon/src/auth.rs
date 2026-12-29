@@ -238,6 +238,7 @@ pub enum AuthDecision {
 }
 
 /// Evaluates the exact `ADR-0004` permissions table across `standard`, `relaxed`, and `yolo`.
+#[allow(clippy::too_many_lines)]
 pub fn authorize_control_action(
     mode: GuardrailMode,
     action: ActionClass,

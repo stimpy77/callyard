@@ -2003,6 +2003,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn agent_ancestry_and_env_classifiers_match_m1a_qualification() {
         // Harness executables, versioned paths, prefixed binaries, and JS wrappers all caught (`H-E`).
         assert!(

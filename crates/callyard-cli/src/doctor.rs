@@ -52,6 +52,7 @@ pub struct DoctorReport {
 }
 
 /// Runs `callyard doctor` (`M6-02`) without touching live user memberships.
+#[allow(clippy::too_many_lines)]
 pub fn run_doctor(live_disposable: bool, as_json: bool, out: &mut impl Write) -> ExitCode {
     let runtime_dir = default_runtime_dir();
     let state_dir = default_state_dir();
@@ -83,7 +84,8 @@ pub fn run_doctor(live_disposable: bool, as_json: bool, out: &mut impl Write) ->
             out,
             "  bang-shell auth:  {}",
             match report.bang_shell_session_auth {
-                Some(true) => "enabled (HOST OVERRIDE: `!` subshells may auth as speaking sessions)",
+                Some(true) =>
+                    "enabled (HOST OVERRIDE: `!` subshells may auth as speaking sessions)",
                 Some(false) => "off (strict ADR-0008 default)",
                 None => "unknown (config unavailable)",
             }
@@ -170,6 +172,7 @@ pub fn run_doctor(live_disposable: bool, as_json: bool, out: &mut impl Write) ->
 /// with [`ClientError::ConnectBeforeSend`]. Any authorization, endpoint-hygiene, timeout, or
 /// protocol error fails closed (`overall_status = "broken"`) without bypassing operator checks
 /// or opening the live database.
+#[allow(clippy::too_many_lines)]
 pub fn collect_doctor_report(
     runtime_dir: &Path,
     state_dir: &Path,

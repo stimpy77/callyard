@@ -807,6 +807,7 @@ fn m6_retention_gone_sweep_four_data_classes_tombstones_purge_and_telemetry_gati
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn bang_shell_session_auth_defaults_strict_with_guidance_and_supports_bounded_host_override() {
     use callyard_daemon::PeerAgentIdentity;
     use std::collections::HashMap;

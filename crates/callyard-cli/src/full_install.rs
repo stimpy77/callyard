@@ -153,7 +153,7 @@ impl FullInstallOptions {
             codex_home,
             devin_config_dir: xdg_cfg.join("devin"),
             devin_data_dir: xdg_data.join("devin"),
-            agy_dir: home.join(".gemini/antigravity-cli"),
+            agy_dir: home.join(".gemini/config"),
             pi_dir,
             omp_dir,
             opencode_dir: xdg_cfg.join("opencode"),
@@ -283,6 +283,30 @@ pub fn run_full_install(
     for h in &selected {
         planned.push(format!("harness:{h}"));
     }
+    if selected.iter().any(|h| h == "agy") {
+        let agy_plugin_root = opts.agy_dir.join("plugins/callyard");
+        planned.push(format!("agy_plugin_root={}", agy_plugin_root.display()));
+        let existing_manifest_path = opts.state_dir.join(MANIFEST_FILENAME);
+        if let Some(legacy_root) = legacy_agy_plugin_root_for(&opts.agy_dir)
+            && existing_manifest_path.is_file()
+            && let Ok(existing_manifest) = load_full_manifest(&existing_manifest_path)
+            && let Some(agy_rec) = existing_manifest.harnesses.get("agy")
+        {
+            let mut migrate_paths: Vec<String> = agy_rec
+                .files
+                .iter()
+                .filter(|f| {
+                    is_safe_legacy_agy_path(Path::new(&f.path), &legacy_root, &agy_plugin_root)
+                })
+                .map(|f| f.path.clone())
+                .collect();
+            migrate_paths.sort();
+            migrate_paths.dedup();
+            for mp in migrate_paths {
+                planned.push(format!("agy_migrate_legacy={mp}"));
+            }
+        }
+    }
     let summary_str = format!(
         "install callyard + cyrd symlink ({}, force={}) harnesses=[{}]",
         opts.bin_dir.display(),
@@ -389,10 +413,9 @@ pub fn run_full_install(
         && src_app.is_dir()
     {
         let already_exists = opts.notifier_app_dst.exists();
-        let owned_unmodified = manifest
-            .notifier_app_digest
-            .as_deref()
-            .is_some_and(|exp| compute_dir_digest(&opts.notifier_app_dst).ok().as_deref() == Some(exp));
+        let owned_unmodified = manifest.notifier_app_digest.as_deref().is_some_and(|exp| {
+            compute_dir_digest(&opts.notifier_app_dst).ok().as_deref() == Some(exp)
+        });
         if already_exists && !owned_unmodified && !opts.force {
             preserved_edits.push(opts.notifier_app_dst.to_string_lossy().into_owned());
         } else {
@@ -441,12 +464,9 @@ pub fn run_full_install(
         && src_app.is_dir()
     {
         let already_exists = opts.companion_app_dst.exists();
-        let owned_unmodified = manifest
-            .companion_app_digest
-            .as_deref()
-            .is_some_and(|exp| {
-                compute_dir_digest(&opts.companion_app_dst).ok().as_deref() == Some(exp)
-            });
+        let owned_unmodified = manifest.companion_app_digest.as_deref().is_some_and(|exp| {
+            compute_dir_digest(&opts.companion_app_dst).ok().as_deref() == Some(exp)
+        });
         if already_exists && !owned_unmodified && !opts.force {
             preserved_edits.push(opts.companion_app_dst.to_string_lossy().into_owned());
         } else {
@@ -1090,7 +1110,11 @@ fn resolve_install_harnesses(opts: &FullInstallOptions) -> Result<Vec<String>, S
     if opts.devin_config_dir.exists() || opts.devin_data_dir.exists() {
         detected.push("devin".to_string());
     }
-    if opts.agy_dir.exists() {
+    let agy_legacy_sibling = opts.agy_dir.file_name().is_some_and(|n| n == "config")
+        && opts.agy_dir.parent().is_some_and(|p| {
+            p.file_name().is_some_and(|n| n == ".gemini") && p.join("antigravity-cli").exists()
+        });
+    if opts.agy_dir.exists() || agy_legacy_sibling {
         detected.push("agy".to_string());
     }
     if opts.pi_dir.exists() {
@@ -1527,7 +1551,58 @@ fn rewrite_agy_hook_commands(val: &mut serde_json::Value, bin_q: &str, env_prefi
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Returns the legacy `~/.gemini/antigravity-cli/plugins/callyard` directory ONLY when installing
+/// into the canonical `~/.gemini/config` directory and the legacy path is not a symlink alias
+/// pointing at the canonical plugin root (`Astra H1`).
+fn legacy_agy_plugin_root_for(agy_dir: &Path) -> Option<PathBuf> {
+    if agy_dir.file_name().is_none_or(|n| n != "config") {
+        return None;
+    }
+    let gemini_root = agy_dir.parent()?;
+    if gemini_root.file_name().is_none_or(|n| n != ".gemini") {
+        return None;
+    }
+    let legacy_base = gemini_root.join("antigravity-cli");
+    let legacy_plugins = legacy_base.join("plugins");
+    let legacy_root = legacy_plugins.join("callyard");
+    for anc in [&legacy_base, &legacy_plugins, &legacy_root] {
+        if let Ok(meta) = fs::symlink_metadata(anc)
+            && meta.file_type().is_symlink()
+        {
+            return None;
+        }
+    }
+    let canonical_root = agy_dir.join("plugins/callyard");
+    if let (Ok(c_leg), Ok(c_new)) = (
+        fs::canonicalize(&legacy_root),
+        fs::canonicalize(&canonical_root),
+    ) && c_leg == c_new
+    {
+        return None;
+    }
+    Some(legacy_root)
+}
+
+/// Returns `true` iff `p` is strictly under `legacy_root`, is not a symlink, and does not
+/// canonicalize into `canonical_plugin_root`.
+fn is_safe_legacy_agy_path(p: &Path, legacy_root: &Path, canonical_plugin_root: &Path) -> bool {
+    if !p.starts_with(legacy_root) || p.starts_with(canonical_plugin_root) {
+        return false;
+    }
+    if let Ok(meta) = fs::symlink_metadata(p)
+        && meta.file_type().is_symlink()
+    {
+        return false;
+    }
+    if let (Ok(cp), Ok(cn)) = (fs::canonicalize(p), fs::canonicalize(canonical_plugin_root))
+        && cp.starts_with(&cn)
+    {
+        return false;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn install_agy_entry(
     opts: &FullInstallOptions,
     bin_dst: &Path,
@@ -1540,9 +1615,12 @@ fn install_agy_entry(
 ) -> Result<(), String> {
     let plugin_root = opts.agy_dir.join("plugins/callyard");
     let root_str = plugin_root.to_string_lossy().into_owned();
+    // Clone existing record instead of removing it up front so a failure before the first write
+    // never drops existing manifest tracking (`Astra M2`).
     let mut rec = manifest
         .harnesses
-        .remove("agy")
+        .get("agy")
+        .cloned()
         .unwrap_or_else(|| HarnessManifestEntry {
             installed_at: now,
             added_unix_sockets: Vec::new(),
@@ -1560,8 +1638,7 @@ fn install_agy_entry(
         if bin_dst.is_absolute() {
             bin_dst.to_path_buf()
         } else {
-            env::current_dir()
-                .map_or_else(|_| bin_dst.to_path_buf(), |cwd| cwd.join(bin_dst))
+            env::current_dir().map_or_else(|_| bin_dst.to_path_buf(), |cwd| cwd.join(bin_dst))
         }
     });
     let bin_str = abs_bin.to_string_lossy();
@@ -1617,6 +1694,84 @@ fn install_agy_entry(
         )?;
         manifest.harnesses.insert("agy".to_string(), rec.clone());
         save_full_manifest(manifest_path, manifest)?;
+    }
+
+    // Migrate away ONLY validated legacy `~/.gemini/antigravity-cli/plugins/callyard` files
+    // tracked in an older manifest, rejecting symlink aliases, restoring pre-existing backups,
+    // and backing up edited files on `--force` (`Astra H1`, `H2`, `M2`).
+    if let Some(legacy_root) = legacy_agy_plugin_root_for(&opts.agy_dir) {
+        let mut kept_files = Vec::with_capacity(rec.files.len());
+        let mut migrated_any = false;
+        for entry in rec.files.drain(..) {
+            let p = Path::new(&entry.path);
+            if !is_safe_legacy_agy_path(p, &legacy_root, &plugin_root) {
+                kept_files.push(entry);
+                continue;
+            }
+            migrated_any = true;
+            match fs::symlink_metadata(p) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    kept_files.push(entry);
+                    continue;
+                }
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    kept_files.push(entry);
+                    continue;
+                }
+                Ok(_) => {}
+            }
+            let Ok(bytes) = fs::read(p) else {
+                kept_files.push(entry);
+                continue;
+            };
+            let matches_installed = sha256_hex(&bytes) == entry.installed_sha256;
+            if !matches_installed && !opts.force {
+                preserved_edits.push(format!("{} (preserved legacy edit)", entry.path));
+                kept_files.push(entry);
+                continue;
+            }
+            if !matches_installed
+                && opts.force
+                && backup_existing_file(p, backup_dir, "agy-legacy").is_err()
+            {
+                kept_files.push(entry);
+                continue;
+            }
+            if entry.existed_before {
+                if let Some(ref bak) = entry.backup_file
+                    && Path::new(bak).is_file()
+                    && let Ok(raw) = fs::read_to_string(bak)
+                    && atomic_write_string(p, &raw, None).is_ok()
+                {
+                    continue;
+                }
+                preserved_edits.push(format!(
+                    "{} (pre-existing legacy file retained; backup unavailable)",
+                    entry.path
+                ));
+                kept_files.push(entry);
+                continue;
+            }
+            match fs::remove_file(p) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => kept_files.push(entry),
+            }
+        }
+        rec.files = kept_files;
+        if migrated_any {
+            rec.managed_dirs.retain(|d| {
+                let dp = Path::new(d);
+                if dp != legacy_root {
+                    return true;
+                }
+                remove_dir_if_empty_recursive(dp);
+                dp.exists()
+            });
+            manifest.harnesses.insert("agy".to_string(), rec);
+            save_full_manifest(manifest_path, manifest)?;
+        }
     }
     Ok(())
 }
@@ -2425,6 +2580,142 @@ mod tests {
             ExitCode::FAILURE,
             "install must fail closed on non-connect RPC error (`H4`), output: {}",
             String::from_utf8_lossy(&out)
+        );
+    }
+
+    #[test]
+    fn agy_reinstall_migrates_legacy_plugin_dir_and_preserves_user_edits() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let legacy_agy_dir = tmp.path().join(".gemini/antigravity-cli");
+        let new_agy_dir = tmp.path().join(".gemini/config");
+        fs::create_dir_all(&legacy_agy_dir).expect("mkdir legacy");
+        fs::create_dir_all(&new_agy_dir).expect("mkdir new");
+
+        let mut opts = test_opts(tmp.path());
+        opts.harnesses = vec!["agy".to_string()];
+        opts.agy_dir = legacy_agy_dir.clone();
+
+        let mut out1 = Vec::new();
+        assert_eq!(
+            run_full_install(&opts, None, true, &mut out1),
+            ExitCode::SUCCESS,
+            "legacy install: {}",
+            String::from_utf8_lossy(&out1)
+        );
+        let legacy_hooks = legacy_agy_dir.join("plugins/callyard/hooks.json");
+        let legacy_skill = legacy_agy_dir.join("plugins/callyard/skills/callyard/SKILL.md");
+        assert!(legacy_hooks.is_file());
+        assert!(legacy_skill.is_file());
+
+        // Edit one legacy file to ensure migration preserves user edits while removing unmodified files.
+        fs::write(&legacy_skill, "# user custom skill\n").expect("edit legacy skill");
+
+        // Re-install targeting the canonical `~/.gemini/config` directory.
+        opts.agy_dir = new_agy_dir.clone();
+        let mut out2 = Vec::new();
+        assert_eq!(
+            run_full_install(&opts, None, true, &mut out2),
+            ExitCode::SUCCESS,
+            "migrated install: {}",
+            String::from_utf8_lossy(&out2)
+        );
+        assert!(new_agy_dir.join("plugins/callyard/hooks.json").is_file());
+        assert!(new_agy_dir.join("plugins/callyard/plugin.json").is_file());
+        assert!(
+            !legacy_hooks.exists(),
+            "unmodified legacy hooks.json must be removed on migration"
+        );
+        assert!(
+            legacy_skill.is_file(),
+            "user-edited legacy skill must be preserved without --force"
+        );
+
+        // With `--force`, the edited legacy file is backed up and removed, and empty legacy dir is cleaned up cleanly.
+        opts.force = true;
+        let mut out3 = Vec::new();
+        assert_eq!(
+            run_full_install(&opts, None, true, &mut out3),
+            ExitCode::SUCCESS,
+            "force migrated install: {}",
+            String::from_utf8_lossy(&out3)
+        );
+        assert!(!legacy_skill.exists());
+        assert!(!legacy_agy_dir.join("plugins/callyard").exists());
+        let has_legacy_backup = fs::read_dir(opts.state_dir.join("backups"))
+            .expect("read backups dir")
+            .filter_map(Result::ok)
+            .filter(|d| d.path().is_dir())
+            .flat_map(|d| fs::read_dir(d.path()).ok().into_iter().flatten())
+            .filter_map(Result::ok)
+            .any(|e| {
+                e.file_name().to_string_lossy().contains("agy-legacy")
+                    && fs::read_to_string(e.path()).is_ok_and(|s| s.contains("# user custom skill"))
+            });
+        assert!(
+            has_legacy_backup,
+            "--force legacy migration must back up user-edited legacy file (`Astra H2`)"
+        );
+    }
+
+    #[test]
+    fn agy_migration_refuses_symlink_alias_and_restores_preexisting_legacy_file() {
+        // 1. Symlink alias: `~/.gemini/antigravity-cli` -> `~/.gemini/config` must NEVER delete active files (`Astra H1`).
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let gemini = tmp.path().join(".gemini");
+        let new_agy_dir = gemini.join("config");
+        fs::create_dir_all(&new_agy_dir).expect("mkdir config");
+        let legacy_agy_dir = gemini.join("antigravity-cli");
+        symlink(&new_agy_dir, &legacy_agy_dir).expect("symlink alias");
+
+        let mut opts = test_opts(tmp.path());
+        opts.harnesses = vec!["agy".to_string()];
+        opts.agy_dir = legacy_agy_dir.clone();
+        let mut out1 = Vec::new();
+        assert_eq!(
+            run_full_install(&opts, None, true, &mut out1),
+            ExitCode::SUCCESS
+        );
+        assert!(new_agy_dir.join("plugins/callyard/hooks.json").is_file());
+
+        opts.agy_dir = new_agy_dir.clone();
+        let mut out2 = Vec::new();
+        assert_eq!(
+            run_full_install(&opts, None, true, &mut out2),
+            ExitCode::SUCCESS
+        );
+        assert!(
+            new_agy_dir.join("plugins/callyard/hooks.json").is_file(),
+            "symlinked legacy dir must NEVER delete active canonical hooks.json (`Astra H1`)"
+        );
+
+        // 2. Pre-existing legacy file (`existed_before=true`) is restored from backup instead of deleted (`Astra H2`).
+        let tmp2 = tempfile::tempdir().expect("tempdir 2");
+        let leg2 = tmp2.path().join(".gemini/antigravity-cli");
+        let new2 = tmp2.path().join(".gemini/config");
+        fs::create_dir_all(leg2.join("plugins/callyard/skills/callyard")).expect("mkdir leg2");
+        fs::create_dir_all(&new2).expect("mkdir new2");
+        let preexisting_skill = leg2.join("plugins/callyard/skills/callyard/SKILL.md");
+        fs::write(&preexisting_skill, "# original user agy skill\n").expect("write preexisting");
+
+        let mut opts2 = test_opts(tmp2.path());
+        opts2.harnesses = vec!["agy".to_string()];
+        opts2.agy_dir = leg2.clone();
+        let mut out_a = Vec::new();
+        assert_eq!(
+            run_full_install(&opts2, None, true, &mut out_a),
+            ExitCode::SUCCESS
+        );
+
+        opts2.agy_dir = new2.clone();
+        let mut out_b = Vec::new();
+        assert_eq!(
+            run_full_install(&opts2, None, true, &mut out_b),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            fs::read_to_string(&preexisting_skill).expect("restored preexisting"),
+            "# original user agy skill\n",
+            "pre-existing legacy file must be restored from backup on migration (`Astra H2`)"
         );
     }
 }

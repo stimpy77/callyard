@@ -1757,26 +1757,54 @@ fn agy_endpoint_meta(input: &AgyHookInput) -> serde_json::Value {
     }
     serde_json::Value::Object(map)
 }
+fn default_agy_config_path() -> Option<PathBuf> {
+    env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|h| PathBuf::from(h).join(".gemini/config/config.json"))
+}
+
 fn handle_agy_hook(
     event: &str,
     raw_stdin: &str,
     deadline: Instant,
 ) -> (&'static str, serde_json::Value) {
     let source_meta = env::var("ANTIGRAVITY_SOURCE_METADATA").ok();
-    handle_agy_hook_with_client(
+    let agy_cfg = default_agy_config_path();
+    handle_agy_hook_with_client_and_config(
         event,
         raw_stdin,
         source_meta.as_deref(),
+        agy_cfg.as_deref(),
         deadline,
         &BrokerClient::for_hook_from_env(),
     )
 }
 
-#[allow(clippy::too_many_lines)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn handle_agy_hook_with_client(
     event: &str,
     raw_stdin: &str,
     source_metadata_env: Option<&str>,
+    deadline: Instant,
+    hook_client: &BrokerClient,
+) -> (&'static str, serde_json::Value) {
+    handle_agy_hook_with_client_and_config(
+        event,
+        raw_stdin,
+        source_metadata_env,
+        None,
+        deadline,
+        hook_client,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_agy_hook_with_client_and_config(
+    event: &str,
+    raw_stdin: &str,
+    source_metadata_env: Option<&str>,
+    agy_config: Option<&Path>,
     deadline: Instant,
     hook_client: &BrokerClient,
 ) -> (&'static str, serde_json::Value) {
@@ -1795,7 +1823,7 @@ fn handle_agy_hook_with_client(
             if input.is_subagent(source_metadata_env) {
                 return ("subagent_ignored", serde_json::json!({}));
             }
-            let _ = register_on_hook_client(
+            let _ = register_on_hook_client_with_agy(
                 hook_client,
                 "agy",
                 cid,
@@ -1805,6 +1833,7 @@ fn handle_agy_hook_with_client(
                 agy_endpoint_meta(&input),
                 None,
                 None,
+                agy_config,
                 deadline,
             );
             ("session_start", serde_json::json!({}))
@@ -1839,11 +1868,12 @@ fn handle_agy_hook_with_client(
                     };
                     let root_pid = find_harness_ancestor_pid(current_ppid(), "agy")
                         .unwrap_or_else(current_ppid);
-                    let (sandbox_mode, _) = derive_real_sandbox_and_permission(
+                    let (sandbox_mode, _) = derive_real_sandbox_and_permission_with_agy(
                         "agy",
                         root_pid,
                         input.effective_cwd(),
                         "default",
+                        agy_config,
                     );
 
                     // Under `agy --sandbox`, run outside-sandbox UDS relay (`ADR-0005`) so the
@@ -1874,7 +1904,7 @@ fn handle_agy_hook_with_client(
                             &res,
                             Err(ClientError::Broker(err)) if err.code == ErrorCode::StaleAttachment
                         ) {
-                            if let Err(reg_err) = register_on_hook_client(
+                            if let Err(reg_err) = register_on_hook_client_with_agy(
                                 hook_client,
                                 "agy",
                                 cid,
@@ -1884,6 +1914,7 @@ fn handle_agy_hook_with_client(
                                 agy_endpoint_meta(&input),
                                 None,
                                 None,
+                                agy_config,
                                 deadline,
                             ) {
                                 return (
@@ -1942,7 +1973,7 @@ fn handle_agy_hook_with_client(
                         &res,
                         Err(ClientError::Broker(err)) if err.code == ErrorCode::StaleAttachment
                     ) {
-                        if let Err(reg_err) = register_on_hook_client(
+                        if let Err(reg_err) = register_on_hook_client_with_agy(
                             hook_client,
                             "agy",
                             cid,
@@ -1952,6 +1983,7 @@ fn handle_agy_hook_with_client(
                             agy_endpoint_meta(&input),
                             None,
                             None,
+                            agy_config,
                             deadline,
                         ) {
                             return (
@@ -2117,7 +2149,7 @@ fn handle_agy_hook_with_client(
                                     if matches!(
                                         &res,
                                         Err(ClientError::Broker(err)) if err.code == ErrorCode::StaleAttachment
-                                    ) && register_on_hook_client(
+                                    ) && register_on_hook_client_with_agy(
                                         hook_client,
                                         "agy",
                                         cid,
@@ -2127,6 +2159,7 @@ fn handle_agy_hook_with_client(
                                         agy_endpoint_meta(&input),
                                         None,
                                         None,
+                                        agy_config,
                                         deadline,
                                     )
                                     .is_ok()
@@ -3301,11 +3334,12 @@ fn uds_http_post_json<Req: Serialize, Resp: serde::de::DeserializeOwned>(
 /// and layered harness configuration files (`Medium 2`) — NEVER trusting synthetic env overrides
 /// like `CALLYARD_SANDBOX_MODE`, and NEVER overstating isolation when CLI `-c`/`--profile` or
 /// project/local Claude settings can weaken the sandbox!
-fn derive_real_sandbox_and_permission(
+fn derive_real_sandbox_and_permission_with_agy(
     harness: &str,
     root_pid: u32,
     cwd: &str,
     hook_permission_mode: &str,
+    agy_config: Option<&Path>,
 ) -> (String, String) {
     let cmdline = process_cmdline(root_pid);
     let claude_user_settings = env::var("CLAUDE_CONFIG_DIR")
@@ -3362,7 +3396,7 @@ fn derive_real_sandbox_and_permission(
         return (sb, hook_permission_mode.to_string());
     }
 
-    derive_sandbox_and_permission_from_inputs(
+    derive_sandbox_and_permission_from_inputs_with_agy(
         harness,
         cmdline.as_deref(),
         Path::new(cwd),
@@ -3370,10 +3404,11 @@ fn derive_real_sandbox_and_permission(
         claude_user_settings.as_deref(),
         codex_config.as_deref(),
         codex_sandbox_env.as_deref(),
+        agy_config,
     )
 }
 
-#[allow(clippy::too_many_lines)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn derive_sandbox_and_permission_from_inputs(
     harness: &str,
     cmdline: Option<&str>,
@@ -3382,6 +3417,29 @@ fn derive_sandbox_and_permission_from_inputs(
     claude_user_settings: Option<&Path>,
     codex_config: Option<&Path>,
     codex_sandbox_env: Option<&str>,
+) -> (String, String) {
+    derive_sandbox_and_permission_from_inputs_with_agy(
+        harness,
+        cmdline,
+        cwd,
+        hook_permission_mode,
+        claude_user_settings,
+        codex_config,
+        codex_sandbox_env,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn derive_sandbox_and_permission_from_inputs_with_agy(
+    harness: &str,
+    cmdline: Option<&str>,
+    cwd: &Path,
+    hook_permission_mode: &str,
+    claude_user_settings: Option<&Path>,
+    codex_config: Option<&Path>,
+    codex_sandbox_env: Option<&str>,
+    agy_config: Option<&Path>,
 ) -> (String, String) {
     // If live process command line could not be read (`ps` failed), fail conservative (`unknown`)
     // rather than assuming no CLI sandbox overrides were passed!
@@ -3645,16 +3703,26 @@ fn derive_sandbox_and_permission_from_inputs(
             (sandbox, hook_permission_mode.to_string())
         }
         "agy" => {
-            let skip_perms = tokens.contains(&"--dangerously-skip-permissions");
+            // `agy` uses Go `flag` syntax: both `-flag` / `--flag` and `-flag=val` / `--flag=val`
+            // (`Astra H3`). Parse conservatively so isolation is never overstated!
+            let skip_perms =
+                parse_go_bool_flag(&tokens, "dangerously-skip-permissions", true).unwrap_or(false);
             let perm = if skip_perms {
                 "dangerously-skip-permissions".to_string()
             } else {
                 hook_permission_mode.to_string()
             };
-            let sandbox = if tokens.contains(&"--sandbox") {
-                "sandbox".to_string()
-            } else {
-                "default".to_string()
+            let cli_sandbox = parse_go_bool_flag(&tokens, "sandbox", false);
+            let sandbox = match cli_sandbox {
+                Some(true) => "sandbox".to_string(),
+                Some(false) => "default".to_string(),
+                None => match agy_config.map(read_agy_terminal_sandbox_enabled_bounded) {
+                    Some(Ok(Some(true))) => "sandbox".to_string(),
+                    Some(Ok(Some(false) | None)) | None => "default".to_string(),
+                    // Unreadable, oversized, or corrupt config fails conservative -> `unknown`
+                    // so `SessionStart` never overstates OS isolation (`Astra M4`).
+                    Some(Err(())) => "unknown".to_string(),
+                },
             };
             (sandbox, perm)
         }
@@ -3698,6 +3766,72 @@ fn parse_claude_sandbox_enabled_str(raw: &str) -> Result<Option<bool>, ()> {
     Ok(val
         .get("sandbox")
         .and_then(|s| s.get("enabled"))
+        .and_then(serde_json::Value::as_bool))
+}
+
+const MAX_AGY_CONFIG_BYTES: u64 = 256 * 1024;
+
+/// Parses Go `flag`-style boolean flags (`-name`, `--name`, `-name=val`, `--name=val`) before `--`.
+/// When `conservative_unknown_val` is `true`, an unrecognized `=val` returns `Some(true)` so
+/// dangerous relaxation flags like `--dangerously-skip-permissions=...` never under-report risk.
+fn parse_go_bool_flag(
+    tokens: &[&str],
+    flag_name: &str,
+    conservative_unknown_val: bool,
+) -> Option<bool> {
+    let mut result = None;
+    for &tok in tokens.iter().skip(1) {
+        if tok == "--" {
+            break;
+        }
+        let stripped = tok.strip_prefix("--").or_else(|| tok.strip_prefix('-'));
+        let Some(rest) = stripped else {
+            continue;
+        };
+        if rest == flag_name {
+            result = Some(true);
+        } else if let Some(val) = rest
+            .strip_prefix(flag_name)
+            .and_then(|s| s.strip_prefix('='))
+        {
+            match val.trim() {
+                "1" | "t" | "T" | "true" | "TRUE" | "True" => result = Some(true),
+                "0" | "f" | "F" | "false" | "FALSE" | "False" => result = Some(false),
+                _ => {
+                    if conservative_unknown_val {
+                        result = Some(true);
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Bounded read of `agy` `~/.gemini/config/config.json` (`<= 256 KiB`, `Astra M4`):
+/// returns `Ok(None)` when absent, `Ok(Some(bool))` when parsed cleanly, or `Err(())` on I/O,
+/// size-cap, or JSON parse failure.
+fn read_agy_terminal_sandbox_enabled_bounded(config_path: &Path) -> Result<Option<bool>, ()> {
+    let file = match fs::File::open(config_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_AGY_CONFIG_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return Err(());
+    }
+    if (buf.len() as u64) > MAX_AGY_CONFIG_BYTES {
+        return Err(());
+    }
+    let val: serde_json::Value = serde_json::from_slice(&buf).map_err(|_| ())?;
+    Ok(val
+        .get("userSettings")
+        .and_then(|u| u.get("enableTerminalSandbox"))
         .and_then(serde_json::Value::as_bool))
 }
 
@@ -3862,9 +3996,44 @@ fn register_on_hook_client(
     derived_from_session_id: Option<&str>,
     deadline: Instant,
 ) -> Result<Option<callyard_protocol::ReclaimCandidate>, String> {
+    let agy_cfg = default_agy_config_path();
+    register_on_hook_client_with_agy(
+        client,
+        harness,
+        native_session_id,
+        cwd,
+        permission_mode,
+        model,
+        endpoint_meta,
+        start_source,
+        derived_from_session_id,
+        agy_cfg.as_deref(),
+        deadline,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_on_hook_client_with_agy(
+    client: &BrokerClient,
+    harness: &str,
+    native_session_id: &str,
+    cwd: &str,
+    permission_mode: &str,
+    model: Option<&str>,
+    endpoint_meta: serde_json::Value,
+    start_source: Option<&str>,
+    derived_from_session_id: Option<&str>,
+    agy_config: Option<&Path>,
+    deadline: Instant,
+) -> Result<Option<callyard_protocol::ReclaimCandidate>, String> {
     let root_pid = find_harness_ancestor_pid(current_ppid(), harness).unwrap_or_else(current_ppid);
-    let (sandbox_mode, derived_perm) =
-        derive_real_sandbox_and_permission(harness, root_pid, cwd, permission_mode);
+    let (sandbox_mode, derived_perm) = derive_real_sandbox_and_permission_with_agy(
+        harness,
+        root_pid,
+        cwd,
+        permission_mode,
+        agy_config,
+    );
 
     let mut merged_meta = if endpoint_meta.is_object() {
         endpoint_meta
@@ -6040,6 +6209,136 @@ mod tests {
         assert!(json_r6_rec.get("injectSteps").is_none());
         let (restore_after_r6, _, _) = store.check_guidance(&conv_id).expect("chk r6");
         assert!(!restore_after_r6);
+
+        // Verify `agy` terminal sandbox enabled via `~/.gemini/config/config.json` (`userSettings.enableTerminalSandbox: true`)
+        // triggers outside-sandbox UDS relay even without `--sandbox` on the `agy` CLI command line.
+        let agy_cfg_path = tmp.path().join("agy-config.json");
+        fs::write(
+            &agy_cfg_path,
+            r#"{"userSettings":{"enableTerminalSandbox":true}}"#,
+        )
+        .expect("write agy config");
+        let (sb_cfg, perm_cfg) = derive_sandbox_and_permission_from_inputs_with_agy(
+            "agy",
+            Some("agy --conversation=abc"),
+            tmp.path(),
+            "default",
+            None,
+            None,
+            None,
+            Some(&agy_cfg_path),
+        );
+        assert_eq!(sb_cfg, "sandbox");
+        assert_eq!(perm_cfg, "default");
+        let (sb_nosb, _) = derive_sandbox_and_permission_from_inputs_with_agy(
+            "agy",
+            Some("agy --sandbox=false --conversation=abc"),
+            tmp.path(),
+            "default",
+            None,
+            None,
+            None,
+            Some(&agy_cfg_path),
+        );
+        assert_eq!(sb_nosb, "default");
+
+        // Go-flag variants (`--dangerously-skip-permissions=true`, `-dangerously-skip-permissions`, `-sandbox`)
+        // must never overstate isolation (`Astra H3`).
+        let (sb_skip_eq, perm_skip_eq) = derive_sandbox_and_permission_from_inputs_with_agy(
+            "agy",
+            Some("agy --dangerously-skip-permissions=true --conversation=abc"),
+            tmp.path(),
+            "default",
+            None,
+            None,
+            None,
+            Some(&agy_cfg_path),
+        );
+        assert_eq!(sb_skip_eq, "sandbox");
+        assert_eq!(perm_skip_eq, "dangerously-skip-permissions");
+
+        let (sb_single_dash, perm_single_dash) = derive_sandbox_and_permission_from_inputs_with_agy(
+            "agy",
+            Some("agy -sandbox -dangerously-skip-permissions"),
+            tmp.path(),
+            "default",
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(sb_single_dash, "sandbox");
+        assert_eq!(perm_single_dash, "dangerously-skip-permissions");
+
+        // Corrupt or oversized config fails conservative (`unknown`, `Astra M4`).
+        let corrupt_cfg = tmp.path().join("agy-corrupt.json");
+        fs::write(&corrupt_cfg, "{corrupt").expect("write corrupt");
+        let (sb_corrupt, _) = derive_sandbox_and_permission_from_inputs_with_agy(
+            "agy",
+            Some("agy --conversation=abc"),
+            tmp.path(),
+            "default",
+            None,
+            None,
+            None,
+            Some(&corrupt_cfg),
+        );
+        assert_eq!(sb_corrupt, "unknown");
+
+        // SessionStart with `enableTerminalSandbox: true` persists `sandbox_mode = "sandbox"` (`Astra L1`).
+        let sb_cid = "agy-sandbox-session-1";
+        let ss_sb = serde_json::json!({
+            "conversationId": sb_cid,
+            "rootConversationId": sb_cid,
+            "cwd": tmp.path().to_string_lossy(),
+            "modelName": "gemini-pro",
+        })
+        .to_string();
+        let (tag_ss_sb, _) = handle_agy_hook_with_client_and_config(
+            "session-start",
+            &ss_sb,
+            None,
+            Some(&agy_cfg_path),
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(tag_ss_sb, "session_start");
+        let att_sb = store
+            .get_active_attachment_by_native("agy", sb_cid)
+            .expect("lookup sb att")
+            .expect("sb att persisted");
+        assert_eq!(att_sb.sandbox_mode, "sandbox");
+        assert_eq!(att_sb.permission_mode, "default");
+
+        let relay_ptu = serde_json::json!({
+            "conversationId": cid,
+            "rootConversationId": cid,
+            "cwd": tmp.path().to_string_lossy(),
+            "toolCall": {
+                "id": "tc-root-sandbox-relay",
+                "name": "run_command",
+                "args": { "CommandLine": "cyrd list" }
+            }
+        })
+        .to_string();
+        let (tag_relay, json_relay) = handle_agy_hook_with_client_and_config(
+            "pre-tool-use",
+            &relay_ptu,
+            None,
+            Some(&agy_cfg_path),
+            Instant::now() + Duration::from_secs(2),
+            &hook_client,
+        );
+        assert_eq!(
+            tag_relay, "relayed",
+            "agy enableTerminalSandbox=true must relay over hook.sock: {json_relay}"
+        );
+        assert!(
+            json_relay["overwrite"]["CommandLine"]
+                .as_str()
+                .is_some_and(|c| c.starts_with("printf '%s\\n'")),
+            "relayed CommandLine must print response cleanly inside sandbox: {json_relay}"
+        );
 
         srv.shutdown();
     }

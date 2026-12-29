@@ -57,7 +57,7 @@ struct ManifestHarnessView {
     files: Vec<ManifestFileView>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 struct ManifestFileView {
     #[serde(default)]
     path: String,
@@ -119,7 +119,7 @@ impl SelfCheckPaths {
             codex_home,
             devin_config_dir: xdg_cfg.join("devin"),
             devin_data_dir: xdg_data.join("devin"),
-            agy_dir: home.join(".gemini/antigravity-cli"),
+            agy_dir: home.join(".gemini/config"),
             pi_dir,
             omp_dir,
             opencode_dir: xdg_cfg.join("opencode"),
@@ -886,7 +886,45 @@ fn check_plugin_harness(
     broken_reasons: &mut Vec<String>,
 ) -> SelfCheckHarnessEntry {
     if let Some(me) = manifest_entry {
-        if let Some(err) = verify_manifest_harness_files(harness, me, broken_reasons) {
+        let effective_entry;
+        let check_entry = if harness == "agy" {
+            let canonical_root = dir.join("plugins/callyard");
+            let canonical_files: Vec<ManifestFileView> = me
+                .files
+                .iter()
+                .filter(|f| Path::new(&f.path).starts_with(&canonical_root))
+                .cloned()
+                .collect();
+            let required_hooks = canonical_root.join("hooks.json");
+            let required_plugin = canonical_root.join("plugin.json");
+            let has_canonical_core = canonical_files
+                .iter()
+                .any(|f| Path::new(&f.path) == required_hooks)
+                && canonical_files
+                    .iter()
+                    .any(|f| Path::new(&f.path) == required_plugin);
+            if !has_canonical_core {
+                let msg = format!(
+                    "agy plugin is not installed in canonical `{}`; re-run `callyard install` to migrate",
+                    canonical_root.display()
+                );
+                broken_reasons.push(msg.clone());
+                return SelfCheckHarnessEntry {
+                    harness: harness.to_string(),
+                    status: "broken".to_string(),
+                    version,
+                    isolation_label,
+                    detail: msg,
+                };
+            }
+            effective_entry = ManifestHarnessView {
+                files: canonical_files,
+            };
+            &effective_entry
+        } else {
+            me
+        };
+        if let Some(err) = verify_manifest_harness_files(harness, check_entry, broken_reasons) {
             return SelfCheckHarnessEntry {
                 harness: harness.to_string(),
                 status: "broken".to_string(),
@@ -932,5 +970,87 @@ fn check_plugin_harness(
             isolation_label,
             detail: "harness not configured".to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agy_doctor_rejects_legacy_only_manifest_and_ignores_preserved_legacy_edits() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let legacy_root = tmp.path().join(".gemini/antigravity-cli/plugins/callyard");
+        let canonical_root = tmp.path().join(".gemini/config/plugins/callyard");
+        fs::create_dir_all(&legacy_root).expect("mkdir legacy");
+        fs::create_dir_all(&canonical_root).expect("mkdir canonical");
+        fs::write(legacy_root.join("plugin.json"), r#"{"name":"callyard"}"#).expect("w");
+        fs::write(legacy_root.join("hooks.json"), "{invalid json").expect("w corrupt legacy");
+        fs::write(canonical_root.join("plugin.json"), r#"{"name":"callyard"}"#).expect("w");
+        fs::write(canonical_root.join("hooks.json"), r#"{"callyard":{}}"#).expect("w");
+
+        let agy_dir = tmp.path().join(".gemini/config");
+        // 1. Legacy-only manifest MUST fail as broken (`Astra M3`).
+        let legacy_only = ManifestHarnessView {
+            files: vec![ManifestFileView {
+                path: legacy_root
+                    .join("plugin.json")
+                    .to_string_lossy()
+                    .into_owned(),
+                shared_json_config: false,
+            }],
+        };
+        let mut broken = Vec::new();
+        let entry1 = check_plugin_harness(
+            "agy",
+            &agy_dir,
+            Some("1.6.5".to_string()),
+            "default".to_string(),
+            Some(&legacy_only),
+            &mut broken,
+        );
+        assert_eq!(entry1.status, "broken");
+        assert!(entry1.detail.contains("re-run `callyard install`"));
+
+        // 2. Canonical install + preserved corrupt legacy JSON edit MUST stay ok (`Astra M3`).
+        let migrated = ManifestHarnessView {
+            files: vec![
+                ManifestFileView {
+                    path: canonical_root
+                        .join("plugin.json")
+                        .to_string_lossy()
+                        .into_owned(),
+                    shared_json_config: false,
+                },
+                ManifestFileView {
+                    path: canonical_root
+                        .join("hooks.json")
+                        .to_string_lossy()
+                        .into_owned(),
+                    shared_json_config: false,
+                },
+                ManifestFileView {
+                    path: legacy_root
+                        .join("hooks.json")
+                        .to_string_lossy()
+                        .into_owned(),
+                    shared_json_config: false,
+                },
+            ],
+        };
+        let mut broken2 = Vec::new();
+        let entry2 = check_plugin_harness(
+            "agy",
+            &agy_dir,
+            Some("1.6.5".to_string()),
+            "default".to_string(),
+            Some(&migrated),
+            &mut broken2,
+        );
+        assert_eq!(
+            entry2.status, "ok",
+            "canonical agy must stay ok: {entry2:?}"
+        );
+        assert_eq!(broken2, Vec::<String>::new());
     }
 }
