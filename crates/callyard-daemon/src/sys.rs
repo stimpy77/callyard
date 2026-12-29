@@ -1295,9 +1295,10 @@ pub fn classify_agent_process_path_and_args(
             || binary_basename(comm),
             |s| s.trim_start_matches('-').to_ascii_lowercase(),
         );
+    let stem = base.strip_suffix(".exe").unwrap_or(&base);
 
     for &h in AGENT_ANCESTOR_NAMES {
-        if base == h || base.starts_with(&format!("{h}-")) {
+        if stem == h || stem.starts_with(&format!("{h}-")) {
             return Some(h.to_string());
         }
     }
@@ -1632,7 +1633,8 @@ pub fn verify_harness_executable_path(path: &Path, harness: &str) -> bool {
         return false;
     };
     let lower_base = base.to_ascii_lowercase();
-    if lower_base == lower_harness || lower_base.starts_with(&format!("{lower_harness}-")) {
+    let lower_stem = lower_base.strip_suffix(".exe").unwrap_or(&lower_base);
+    if lower_stem == lower_harness || lower_stem.starts_with(&format!("{lower_harness}-")) {
         return true;
     }
     if lower_harness == "claude"
@@ -2088,6 +2090,26 @@ mod tests {
                 "static config env var `{cfg_var}` must not trip agent marker check"
             );
         }
+
+        // Homebrew/npm Claude Code 2.1.358+ ships Mach-O `claude.exe` under node_modules.
+        assert!(verify_harness_executable_path(
+            Path::new("/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"),
+            "claude"
+        ));
+        assert!(!verify_harness_executable_path(
+            Path::new("/tmp/claude.exe"),
+            "claude"
+        ));
+        assert_eq!(
+            classify_agent_process_path_and_args(
+                Some(Path::new(
+                    "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+                )),
+                "claude.exe",
+                None
+            ),
+            Some("claude".to_string())
+        );
 
         // `node /path/to/pi` caught by basename match (`H-E`)
         assert!(

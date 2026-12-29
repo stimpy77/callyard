@@ -583,6 +583,12 @@ mutually exclusive with `callyard brb --cancel`."
         /// Skip installing `CallyardNotifier.app`.
         #[arg(long = "skip-notifier")]
         skip_notifier: bool,
+        /// Optional path to a built `CallyardCompanion.app` bundle to install.
+        #[arg(long = "companion-app")]
+        companion_app: Option<PathBuf>,
+        /// Skip installing `CallyardCompanion.app`.
+        #[arg(long = "skip-companion")]
+        skip_companion: bool,
         #[arg(long = "claude-dir")]
         claude_dir: Option<PathBuf>,
         #[arg(long = "codex-home")]
@@ -2462,6 +2468,8 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
             skip_launchd,
             notifier_app,
             skip_notifier,
+            companion_app,
+            skip_companion,
             claude_dir,
             codex_home,
             devin_config_dir,
@@ -2495,6 +2503,8 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
             opts.skip_launchd = *skip_launchd;
             opts.notifier_app_src.clone_from(notifier_app);
             opts.skip_notifier = *skip_notifier;
+            opts.companion_app_src.clone_from(companion_app);
+            opts.skip_companion = *skip_companion;
             if let Some(p) = claude_dir {
                 opts.claude_dir.clone_from(p);
             }

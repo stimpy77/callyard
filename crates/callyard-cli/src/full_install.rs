@@ -83,6 +83,9 @@ pub struct FullInstallOptions {
     pub notifier_app_src: Option<PathBuf>,
     pub notifier_app_dst: PathBuf,
     pub skip_notifier: bool,
+    pub companion_app_src: Option<PathBuf>,
+    pub companion_app_dst: PathBuf,
+    pub skip_companion: bool,
     pub claude_dir: PathBuf,
     pub codex_home: PathBuf,
     pub devin_config_dir: PathBuf,
@@ -143,6 +146,9 @@ impl FullInstallOptions {
             notifier_app_src: None,
             notifier_app_dst: xdg_data.join("callyard/CallyardNotifier.app"),
             skip_notifier: false,
+            companion_app_src: None,
+            companion_app_dst: xdg_data.join("callyard/CallyardCompanion.app"),
+            skip_companion: false,
             claude_dir,
             codex_home,
             devin_config_dir: xdg_cfg.join("devin"),
@@ -180,6 +186,10 @@ pub struct InstallManifest {
     pub notifier_app_path: Option<String>,
     #[serde(default)]
     pub notifier_app_digest: Option<String>,
+    #[serde(default)]
+    pub companion_app_path: Option<String>,
+    #[serde(default)]
+    pub companion_app_digest: Option<String>,
     #[serde(default)]
     pub harnesses: BTreeMap<String, HarnessManifestEntry>,
 }
@@ -353,22 +363,114 @@ pub fn run_full_install(
         errors.push(err);
     }
 
-    // 2. Optionally install `CallyardNotifier.app` preserving symlinks & directory digest (`L7`).
+    // 2. Optionally install `CallyardNotifier.app` & `CallyardCompanion.app` (explicit flag or
+    //    sibling bundle beside `source_bin`), preserving symlinks & directory digests (`L7`),
+    //    replacing cleanly via fresh copy (no stale signature-breaking files), and never
+    //    clobbering existing unowned/modified bundles unless `--force`!
     if errors.is_empty()
         && !opts.skip_notifier
-        && let Some(ref src_app) = opts.notifier_app_src
+        && let Some(ref explicit_notifier) = opts.notifier_app_src
+        && !explicit_notifier.is_dir()
+    {
+        errors.push(format!(
+            "explicit --notifier-app path is not a directory: {}",
+            explicit_notifier.display()
+        ));
+    }
+    let effective_notifier_src = opts.notifier_app_src.clone().or_else(|| {
+        opts.source_bin
+            .parent()
+            .map(|p| p.join("CallyardNotifier.app"))
+            .filter(|p| p.is_dir())
+    });
+    if errors.is_empty()
+        && !opts.skip_notifier
+        && let Some(ref src_app) = effective_notifier_src
         && src_app.is_dir()
     {
-        if let Err(err) = copy_dir_preserving_symlinks(src_app, &opts.notifier_app_dst) {
-            errors.push(format!(
-                "copy notifier app {} -> {}: {err}",
-                src_app.display(),
-                opts.notifier_app_dst.display()
-            ));
+        let already_exists = opts.notifier_app_dst.exists();
+        let owned_unmodified = manifest
+            .notifier_app_digest
+            .as_deref()
+            .is_some_and(|exp| compute_dir_digest(&opts.notifier_app_dst).ok().as_deref() == Some(exp));
+        if already_exists && !owned_unmodified && !opts.force {
+            preserved_edits.push(opts.notifier_app_dst.to_string_lossy().into_owned());
         } else {
-            manifest.notifier_app_path = Some(opts.notifier_app_dst.to_string_lossy().into_owned());
-            manifest.notifier_app_digest = compute_dir_digest(&opts.notifier_app_dst).ok();
-            let _ = save_full_manifest(&manifest_path, &manifest);
+            if already_exists && let Err(err) = fs::remove_dir_all(&opts.notifier_app_dst) {
+                errors.push(format!(
+                    "replace notifier app {}: {err}",
+                    opts.notifier_app_dst.display()
+                ));
+            }
+            if errors.is_empty() {
+                if let Err(err) = copy_dir_preserving_symlinks(src_app, &opts.notifier_app_dst) {
+                    errors.push(format!(
+                        "copy notifier app {} -> {}: {err}",
+                        src_app.display(),
+                        opts.notifier_app_dst.display()
+                    ));
+                } else {
+                    manifest.notifier_app_path =
+                        Some(opts.notifier_app_dst.to_string_lossy().into_owned());
+                    manifest.notifier_app_digest = compute_dir_digest(&opts.notifier_app_dst).ok();
+                    let _ = save_full_manifest(&manifest_path, &manifest);
+                }
+            }
+        }
+    }
+
+    if errors.is_empty()
+        && !opts.skip_companion
+        && let Some(ref explicit_companion) = opts.companion_app_src
+        && !explicit_companion.is_dir()
+    {
+        errors.push(format!(
+            "explicit --companion-app path is not a directory: {}",
+            explicit_companion.display()
+        ));
+    }
+    let effective_companion_src = opts.companion_app_src.clone().or_else(|| {
+        opts.source_bin
+            .parent()
+            .map(|p| p.join("CallyardCompanion.app"))
+            .filter(|p| p.is_dir())
+    });
+    if errors.is_empty()
+        && !opts.skip_companion
+        && let Some(ref src_app) = effective_companion_src
+        && src_app.is_dir()
+    {
+        let already_exists = opts.companion_app_dst.exists();
+        let owned_unmodified = manifest
+            .companion_app_digest
+            .as_deref()
+            .is_some_and(|exp| {
+                compute_dir_digest(&opts.companion_app_dst).ok().as_deref() == Some(exp)
+            });
+        if already_exists && !owned_unmodified && !opts.force {
+            preserved_edits.push(opts.companion_app_dst.to_string_lossy().into_owned());
+        } else {
+            if already_exists && let Err(err) = fs::remove_dir_all(&opts.companion_app_dst) {
+                errors.push(format!(
+                    "replace companion app {}: {err}",
+                    opts.companion_app_dst.display()
+                ));
+            }
+            if errors.is_empty() {
+                if let Err(err) = copy_dir_preserving_symlinks(src_app, &opts.companion_app_dst) {
+                    errors.push(format!(
+                        "copy companion app {} -> {}: {err}",
+                        src_app.display(),
+                        opts.companion_app_dst.display()
+                    ));
+                } else {
+                    manifest.companion_app_path =
+                        Some(opts.companion_app_dst.to_string_lossy().into_owned());
+                    manifest.companion_app_digest =
+                        compute_dir_digest(&opts.companion_app_dst).ok();
+                    let _ = save_full_manifest(&manifest_path, &manifest);
+                }
+            }
         }
     }
 
@@ -751,7 +853,7 @@ pub fn run_full_uninstall(
         }
     }
 
-    // 3. Remove `CallyardNotifier.app` only if digest matches (or `--force`, `L7`).
+    // 3. Remove `CallyardNotifier.app` and `CallyardCompanion.app` only if digest matches (or `--force`, `L7`).
     if let Some(ref app_str) = manifest.notifier_app_path {
         let app_p = Path::new(app_str);
         if app_p.is_dir() && !app_p.is_symlink() {
@@ -767,6 +869,24 @@ pub fn run_full_uninstall(
                     .clone_from(&manifest.notifier_app_digest);
             } else if let Err(err) = fs::remove_dir_all(app_p) {
                 errors.push(format!("remove notifier app {}: {err}", app_p.display()));
+            }
+        }
+    }
+    if let Some(ref app_str) = manifest.companion_app_path {
+        let app_p = Path::new(app_str);
+        if app_p.is_dir() && !app_p.is_symlink() {
+            let edited = manifest
+                .companion_app_digest
+                .as_deref()
+                .is_some_and(|exp| compute_dir_digest(app_p).ok().as_deref() != Some(exp));
+            if edited && !opts.force {
+                preserved_edits.push(app_str.clone());
+                remaining_manifest.companion_app_path = Some(app_str.clone());
+                remaining_manifest
+                    .companion_app_digest
+                    .clone_from(&manifest.companion_app_digest);
+            } else if let Err(err) = fs::remove_dir_all(app_p) {
+                errors.push(format!("remove companion app {}: {err}", app_p.display()));
             }
         }
     }
@@ -811,6 +931,7 @@ pub fn run_full_uninstall(
     let has_remaining = !remaining_manifest.harnesses.is_empty()
         || remaining_manifest.launchd_plist_path.is_some()
         || remaining_manifest.notifier_app_path.is_some()
+        || remaining_manifest.companion_app_path.is_some()
         || remaining_manifest.cyrd_symlink_path.is_some()
         || remaining_manifest.installed_bin_path.is_some();
     if errors.is_empty() {
@@ -902,7 +1023,37 @@ fn emit_summary(out: &mut impl Write, summary: &InstallOutcomeSummary, as_json: 
             let _ = writeln!(out, "    - {d}");
         }
     }
-    let _ = writeln!(out, "  note: {}", summary.purge_hint);
+    if summary.action == "install" {
+        if summary.ok {
+            if let Some(ref bin_path) = summary.installed_bin
+                && let Some(bin_dir) = Path::new(bin_path).parent()
+            {
+                let on_path = env::var_os("PATH").is_some_and(|raw| {
+                    env::split_paths(&raw).any(|p| {
+                        p == bin_dir
+                            || fs::canonicalize(&p)
+                                .ok()
+                                .zip(fs::canonicalize(bin_dir).ok())
+                                .is_some_and(|(a, b)| a == b)
+                    })
+                });
+                if !on_path {
+                    let _ = writeln!(
+                        out,
+                        "  PATH hint: `{}` is not on PATH — add `export PATH=\"{}:$PATH\"` to ~/.zshrc",
+                        bin_dir.display(),
+                        bin_dir.display()
+                    );
+                }
+            }
+            let _ = writeln!(
+                out,
+                "  next:     run `cyrd launch` to verify the daemon & open Companion (or `cyrd launch --with-dock-app` for an optional Dock icon)"
+            );
+        }
+    } else {
+        let _ = writeln!(out, "  note: {}", summary.purge_hint);
+    }
     for e in &summary.errors {
         let _ = writeln!(out, "  ERROR: {e}");
     }
@@ -2001,6 +2152,9 @@ mod tests {
             notifier_app_src: None,
             notifier_app_dst: tmp.join("share/CallyardNotifier.app"),
             skip_notifier: true,
+            companion_app_src: None,
+            companion_app_dst: tmp.join("share/CallyardCompanion.app"),
+            skip_companion: true,
             claude_dir: tmp.join("claude"),
             codex_home: tmp.join("codex"),
             devin_config_dir: tmp.join("devin-cfg"),

@@ -4446,9 +4446,9 @@ impl Broker {
                 }
             };
             let summary = if enabled {
-                "enable host-level bang-shell session auth (`auth.bang-shell-session-auth=true`; allows `! cyrd` inside agy/claude/etc. via kernel PID + session env without PreToolUse hooks; separate from yolo, never grants operator authority)"
+                "enable bang-shell session auth (`auth.bang-shell-session-auth=true`; `! cyrd` via kernel PID+env, separate from yolo, non-operator)"
             } else {
-                "disable host-level bang-shell session auth (`auth.bang-shell-session-auth=false`; restore strict ADR-0008 hook auth)"
+                "disable bang-shell session auth (`auth.bang-shell-session-auth=false`; restore strict ADR-0008)"
             };
             let pending = self.prepare_control_with_confirmation_locked(
                 &g,

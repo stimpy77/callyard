@@ -462,7 +462,21 @@ pub fn stop_launch_agent(
             "launchctl bootout did not stop {valid} (still loaded; bootout stderr: {stderr})"
         )));
     }
-    launch_agent_status(valid, override_dir)
+    let mut st = launch_agent_status(valid, override_dir)?;
+    if st.loaded {
+        return Err(io::Error::other(format!(
+            "LaunchAgent {valid} reloaded immediately after bootout (pid={:?})",
+            st.pid
+        )));
+    }
+    if !st.detail.starts_with("launchctl unavailable:") {
+        st.detail = if st.plist_exists {
+            "stopped cleanly (plist preserved on disk)".to_string()
+        } else {
+            "stopped cleanly (no plist on disk)".to_string()
+        };
+    }
+    Ok(st)
 }
 
 /// Restarts a `LaunchAgent` cleanly (`launchctl kickstart -k` if loaded, or `start_launch_agent`
