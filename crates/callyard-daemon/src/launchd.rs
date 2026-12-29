@@ -457,7 +457,9 @@ pub fn stop_launch_agent(
         .args(["print", &target])
         .output()?;
     if print_out.status.success() {
-        let stderr = String::from_utf8_lossy(&bootout_out.stderr).trim().to_string();
+        let stderr = String::from_utf8_lossy(&bootout_out.stderr)
+            .trim()
+            .to_string();
         return Err(io::Error::other(format!(
             "launchctl bootout did not stop {valid} (still loaded; bootout stderr: {stderr})"
         )));
