@@ -1888,6 +1888,7 @@ impl Broker {
                 peer,
                 harness,
                 native_session_id,
+                &req.caller,
             ) {
                 Ok((result, permit)) => (RpcResponse::success(op_id, result), permit),
                 Err(err) => (RpcResponse::failure(op_id, err), None),
@@ -2024,6 +2025,7 @@ impl Broker {
         peer: PeerCreds,
         harness: &str,
         native_session_id: &str,
+        claim: &callyard_protocol::CallerClaim,
     ) -> Result<(RpcResult, Option<crate::worker::PeerDispatchPermit>), RpcError> {
         self.ensure_sleep_reconciled().map_err(store_to_rpc_err)?;
         require_hook_channel(channel, "CheckPendingFallbackMail")?;
@@ -2033,8 +2035,9 @@ impl Broker {
                 "CheckPendingFallbackMail is restricted to `agy` hooks",
             ));
         }
-        let att = self.authenticate_hook_attachment(peer, harness, native_session_id, None)?;
         let now = self.now_secs();
+        let att =
+            self.authenticate_hook_attachment(peer, harness, native_session_id, None, claim, now)?;
         // Acquire BOTH the shared global-pause permit AND per-conversation exclusive permit
         // (`ADR-0004`, `Astra H1`) before revalidating attachment_id/attachment_gen and committing
         // `status = 'attempting'`, holding the permit until `server.rs` completes the bounded write!
@@ -2258,6 +2261,17 @@ impl Broker {
                     },
                     allow_takeover,
                 )?;
+                if harness.eq_ignore_ascii_case("agy")
+                    && (is_outside_op || self.probe.verify_agy_hook_parent(*root_pid, peer.pid))
+                {
+                    self.capture_agy_creds_and_nudge(
+                        &reg.conversation_id,
+                        *root_pid,
+                        req.caller.agy_ls_address.as_deref(),
+                        req.caller.agy_csrf_token.as_deref(),
+                        now,
+                    );
+                }
                 self.spawn_async_host_enrichment(
                     &reg.attachment_id,
                     reg.location_rev,
@@ -2396,6 +2410,7 @@ impl Broker {
                     tool_use_id,
                     command_sha256,
                     ttl_secs.unwrap_or(u64::try_from(DEFAULT_CALL_TICKET_TTL_SECS).unwrap_or(60)),
+                    &req.caller,
                     now,
                 )
             }
@@ -2820,6 +2835,8 @@ impl Broker {
                     harness,
                     native_session_id,
                     attachment_id.as_deref(),
+                    &req.caller,
+                    now,
                 )?;
                 let (epoch, mem_epoch) = self
                     .store
@@ -2838,8 +2855,14 @@ impl Broker {
             } => {
                 require_hook_channel(channel, "CheckGuidance")?;
                 let aid = (!attachment_id.is_empty()).then_some(attachment_id.as_str());
-                let att =
-                    self.authenticate_hook_attachment(peer, harness, native_session_id, aid)?;
+                let att = self.authenticate_hook_attachment(
+                    peer,
+                    harness,
+                    native_session_id,
+                    aid,
+                    &req.caller,
+                    now,
+                )?;
                 let (restore, comp, delivered, mem_epoch, is_joined) = self
                     .store
                     .check_guidance_with_membership(&att.conversation_id)
@@ -2868,8 +2891,14 @@ impl Broker {
                     ));
                 }
                 let aid = (!attachment_id.is_empty()).then_some(attachment_id.as_str());
-                let att =
-                    self.authenticate_hook_attachment(peer, harness, native_session_id, aid)?;
+                let att = self.authenticate_hook_attachment(
+                    peer,
+                    harness,
+                    native_session_id,
+                    aid,
+                    &req.caller,
+                    now,
+                )?;
                 let delivered = self
                     .store
                     .ack_guidance(&att.conversation_id, *membership_epoch, *epoch)
@@ -2891,8 +2920,14 @@ impl Broker {
             } => {
                 require_hook_channel(channel, "ObserveDelivery")?;
                 let aid = (!attachment_id.is_empty()).then_some(attachment_id.as_str());
-                let att =
-                    self.authenticate_hook_attachment(peer, harness, native_session_id, aid)?;
+                let att = self.authenticate_hook_attachment(
+                    peer,
+                    harness,
+                    native_session_id,
+                    aid,
+                    &req.caller,
+                    now,
+                )?;
                 let (status, preserved_uncertain) = self
                     .store
                     .observe_delivery_attempt(
@@ -2919,8 +2954,14 @@ impl Broker {
                 native_corr_id,
             } => {
                 require_hook_channel(channel, "ObservePrompt")?;
-                let att =
-                    self.authenticate_hook_attachment(peer, harness, native_session_id, None)?;
+                let att = self.authenticate_hook_attachment(
+                    peer,
+                    harness,
+                    native_session_id,
+                    None,
+                    &req.caller,
+                    now,
+                )?;
                 let normalized_short = parse_short_id(short_id)
                     .map_err(|e| RpcError::new(ErrorCode::BadRequest, e.to_string()))?;
                 if let Some(dlv) = self
@@ -3322,6 +3363,8 @@ impl Broker {
                     harness,
                     native_session_id,
                     attachment_id.as_deref(),
+                    &req.caller,
+                    now,
                 )?;
                 let state_update = self
                     .store
@@ -3367,6 +3410,8 @@ impl Broker {
                     harness,
                     native_session_id,
                     attachment_id.as_deref(),
+                    &req.caller,
+                    now,
                 )?;
                 let armed = self.report_state_with_tool_correlation_for_plugin(
                     &att,
@@ -3636,6 +3681,7 @@ impl Broker {
                     peer,
                     harness,
                     native_session_id,
+                    &req.caller,
                 )?;
                 Ok(res)
             }
@@ -3652,8 +3698,14 @@ impl Broker {
                         "ConfirmAgyFallback is restricted to `agy` hooks",
                     ));
                 }
-                let att =
-                    self.authenticate_hook_attachment(peer, harness, native_session_id, None)?;
+                let att = self.authenticate_hook_attachment(
+                    peer,
+                    harness,
+                    native_session_id,
+                    None,
+                    &req.caller,
+                    now,
+                )?;
                 let _permit = self.barrier.acquire(&att.conversation_id);
                 let status = self
                     .store
@@ -4515,10 +4567,17 @@ impl Broker {
         tool_use_id: &str,
         command_sha256: &str,
         ttl_secs: u64,
+        claim: &callyard_protocol::CallerClaim,
         now: i64,
     ) -> Result<RpcResult, RpcError> {
-        let att =
-            self.authenticate_hook_attachment(peer, harness, native_session_id, attachment_id)?;
+        let att = self.authenticate_hook_attachment(
+            peer,
+            harness,
+            native_session_id,
+            attachment_id,
+            claim,
+            now,
+        )?;
         let (ticket, expires_at) = self
             .store
             .mint_call_ticket(
@@ -10062,17 +10121,13 @@ impl Broker {
                         TicketConsumeResult::Fresh(att) => {
                             // Capture transient RAM-only Antigravity LS credentials strictly from a
                             // cryptographically verified `agy` root ticket call (NEVER persisted to SQLite, `O-M5`, `Opus M2`).
-                            if att.harness == "agy"
-                                && let (Some(addr), Some(csrf)) = (
+                            if att.harness == "agy" {
+                                self.capture_agy_creds_and_nudge(
+                                    &att.conversation_id,
+                                    att.root_pid,
                                     claim.agy_ls_address.as_deref(),
                                     claim.agy_csrf_token.as_deref(),
-                                )
-                            {
-                                self.agy_creds.insert_with_pid(
-                                    att.conversation_id.clone(),
-                                    addr.to_string(),
-                                    csrf.to_string(),
-                                    att.root_pid,
+                                    now,
                                 );
                             }
                             Ok(AuthOutcome::Ready(self.principal_for_attachment(&att)?))
@@ -10366,17 +10421,13 @@ impl Broker {
                             }
                         }
                     };
-                    if att.harness == "agy"
-                        && let (Some(addr), Some(csrf)) = (
+                    if att.harness == "agy" {
+                        self.capture_agy_creds_and_nudge(
+                            &att.conversation_id,
+                            att.root_pid,
                             agent_id.agy_ls_address.as_deref(),
                             agent_id.agy_csrf_token.as_deref(),
-                        )
-                    {
-                        self.agy_creds.insert_with_pid(
-                            att.conversation_id.clone(),
-                            addr.to_string(),
-                            csrf.to_string(),
-                            att.root_pid,
+                            now,
                         );
                     }
                     return Ok(AuthOutcome::Ready(self.principal_for_attachment(&att)?));
@@ -10435,6 +10486,8 @@ impl Broker {
                     &harness_lc,
                     sid,
                     claim.attachment_id.as_deref(),
+                    claim,
+                    now,
                 )?;
                 let tool_use_id = claim.tool_use_id.as_deref().ok_or_else(|| {
                     RpcError::new(
@@ -10445,22 +10498,79 @@ impl Broker {
                 self.store
                     .record_relayed_tool_call(&att.attachment_id, tool_use_id, now)
                     .map_err(store_to_rpc_err)?;
-                // Also capture transient RAM-only `agy` LS credentials from verified outside-sandbox
-                // `--sandbox` `PreToolUse` relay (`Opus M2`, NEVER persisted to SQLite!).
-                if att.harness == "agy"
-                    && let (Some(addr), Some(csrf)) = (
-                        claim.agy_ls_address.as_deref(),
-                        claim.agy_csrf_token.as_deref(),
-                    )
-                {
-                    self.agy_creds.insert_with_pid(
-                        att.conversation_id.clone(),
-                        addr.to_string(),
-                        csrf.to_string(),
-                        att.root_pid,
-                    );
-                }
                 Ok(AuthOutcome::Ready(self.principal_for_attachment(&att)?))
+            }
+        }
+    }
+
+    /// Validates that a reported Antigravity LS address targets strictly loopback
+    /// (`127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>`, optional `http://`/`https://`
+    /// scheme, no userinfo/path/query/whitespace) so live push can never be redirected off-host (`M2`).
+    fn is_loopback_agy_ls_address(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20) {
+            return false;
+        }
+        let host_port = trimmed
+            .strip_prefix("http://")
+            .or_else(|| trimmed.strip_prefix("https://"))
+            .unwrap_or(trimmed);
+        if host_port.contains(['/', '?', '#', '@']) {
+            return false;
+        }
+        let (host, port_str) = if let Some(rest) = host_port.strip_prefix('[') {
+            let Some((h, tail)) = rest.split_once("]:") else {
+                return false;
+            };
+            (h, tail)
+        } else {
+            let Some((h, p)) = host_port.rsplit_once(':') else {
+                return false;
+            };
+            (h, p)
+        };
+        let Ok(port) = port_str.parse::<u16>() else {
+            return false;
+        };
+        if port == 0 {
+            return false;
+        }
+        host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
+    }
+
+    /// Captures transient RAM-only `(ANTIGRAVITY_LS_ADDRESS, ANTIGRAVITY_CSRF_TOKEN)` credentials
+    /// from any verified `agy` hook/call into `self.agy_creds` (loopback-only, NEVER persisted to
+    /// SQLite) and immediately wakes any `failed_retryable` deliveries for `conversation_id` when
+    /// credentials were missing or changed (`M2`, `L1`).
+    fn capture_agy_creds_and_nudge(
+        &self,
+        conversation_id: &str,
+        root_pid: u32,
+        ls_addr: Option<&str>,
+        csrf: Option<&str>,
+        now: i64,
+    ) {
+        if let (Some(addr), Some(token)) = (
+            ls_addr.map(str::trim).filter(|s| !s.is_empty()),
+            csrf.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            if !Self::is_loopback_agy_ls_address(addr) {
+                return;
+            }
+            let changed_or_missing = self
+                .agy_creds
+                .get(conversation_id)
+                .is_none_or(|(old_a, old_t)| old_a != addr || old_t != token);
+            self.agy_creds.insert_with_pid(
+                conversation_id.to_string(),
+                addr.to_string(),
+                token.to_string(),
+                root_pid,
+            );
+            if changed_or_missing {
+                let _ = self
+                    .store
+                    .nudge_retryable_deliveries_for_conversation(conversation_id, now);
             }
         }
     }
@@ -10474,6 +10584,8 @@ impl Broker {
         harness: &str,
         native_session_id: &str,
         attachment_id: Option<&str>,
+        claim: &callyard_protocol::CallerClaim,
+        now: i64,
     ) -> Result<AttachmentRecord, RpcError> {
         // Check cheap kernel `proc_pidpath` self-binary check FIRST before falling back to
         // subprocess-based operator-terminal check (`Low 2` — keeps hook auth sub-millisecond!).
@@ -10517,8 +10629,11 @@ impl Broker {
             ));
         }
         if !self.probe.verify_harness_executable(att.root_pid, harness) {
+            // Return `StaleAttachment` (not `Forbidden`) so hooks transparently re-register when
+            // the old root PID exited or was reused, without conflating stale attachments with
+            // real command-level `Forbidden` denials (`M1`).
             return Err(RpcError::new(
-                ErrorCode::Forbidden,
+                ErrorCode::StaleAttachment,
                 format!(
                     "registered root_pid {} is not a verified `{harness}` executable",
                     att.root_pid
@@ -10539,6 +10654,17 @@ impl Broker {
                 ErrorCode::Forbidden,
                 "devin hook.sock caller must be a direct devin hook process, not an exec shell script",
             ));
+        }
+        if att.harness == "agy"
+            && (is_outside_op || self.probe.verify_agy_hook_parent(att.root_pid, peer.pid))
+        {
+            self.capture_agy_creds_and_nudge(
+                &att.conversation_id,
+                att.root_pid,
+                claim.agy_ls_address.as_deref(),
+                claim.agy_csrf_token.as_deref(),
+                now,
+            );
         }
         Ok(att)
     }

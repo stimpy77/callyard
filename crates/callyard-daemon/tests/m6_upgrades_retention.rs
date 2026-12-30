@@ -1821,3 +1821,402 @@ fn bang_shell_root_pid_fallback_resolves_unique_session_and_rejects_ambiguous_re
         Some(ErrorCode::NotOperatorTerminal)
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn agy_hook_creds_capture_loopback_nudge_refused_takeover_and_stale_vs_forbidden() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct AgyCredsProbe {
+        op_pid: u32,
+        direct_hook_pid: u32,
+        nested_script_pid: u32,
+        root_pid: u32,
+        rival_pid: u32,
+        root_verified: AtomicBool,
+    }
+
+    impl OperatorProbe for AgyCredsProbe {
+        fn check_current_process(&self) -> OperatorTerminalVerdict {
+            OperatorTerminalVerdict::allowed(100, "/dev/ttys001")
+        }
+        fn check_peer_pid(&self, pid: u32) -> OperatorTerminalVerdict {
+            if pid == self.op_pid {
+                OperatorTerminalVerdict::allowed(100, "/dev/ttys001")
+            } else {
+                OperatorTerminalVerdict::denied(100, "agent process ancestor")
+            }
+        }
+        fn is_pid_descendant_of(&self, ancestor_pid: u32, descendant_pid: u32) -> bool {
+            ancestor_pid == descendant_pid
+                || (ancestor_pid == self.root_pid
+                    && (descendant_pid == self.direct_hook_pid
+                        || descendant_pid == self.nested_script_pid))
+        }
+        fn verify_harness_executable(&self, pid: u32, harness: &str) -> bool {
+            if harness != "agy" {
+                return false;
+            }
+            if pid == self.root_pid {
+                return self.root_verified.load(Ordering::Acquire);
+            }
+            pid == self.rival_pid
+        }
+        fn is_self_callyard_binary(&self, pid: u32) -> bool {
+            pid == self.direct_hook_pid || pid == self.nested_script_pid || pid == self.rival_pid
+        }
+        fn verify_agy_hook_parent(&self, root_pid: u32, peer_pid: u32) -> bool {
+            root_pid == self.root_pid && peer_pid == self.direct_hook_pid
+        }
+        fn is_pid_alive(&self, _pid: u32) -> bool {
+            true
+        }
+    }
+
+    let store = Arc::new(Store::open_in_memory().expect("store"));
+    let now = 1_800_000_000;
+    let probe = Arc::new(AgyCredsProbe {
+        op_pid: 1001,
+        direct_hook_pid: 2001,
+        nested_script_pid: 2002,
+        root_pid: 2000,
+        rival_pid: 3000,
+        root_verified: AtomicBool::new(true),
+    });
+    let broker = Broker::new(
+        Arc::clone(&store),
+        BrokerConfig {
+            clock: Arc::new(FixedClock::new(now)),
+            operator_probe: Arc::clone(&probe) as Arc<dyn OperatorProbe>,
+            ..BrokerConfig::default()
+        },
+    )
+    .expect("broker");
+
+    let uid = callyard_daemon::current_euid();
+    let hook_peer = PeerCreds::new(uid, 2001);
+    let nested_peer = PeerCreds::new(uid, 2002);
+    let rival_peer = PeerCreds::new(uid, 3000);
+    let op_peer = PeerCreds::new(uid, 1001);
+    let cid = "agy-creds-test-cid";
+
+    // 1. RegisterSession on hook.sock with non-loopback LS address MUST NOT store credentials (M2).
+    let reg_res = broker
+        .handle_request_on(
+            SocketChannel::Hook,
+            hook_peer,
+            &RpcRequest::new(
+                None,
+                CallerClaim {
+                    harness: Some("agy".to_string()),
+                    native_session_id: Some(cid.to_string()),
+                    agy_ls_address: Some("192.168.1.99:4444".to_string()),
+                    agy_csrf_token: Some("bad-csrf".to_string()),
+                    ..CallerClaim::default()
+                },
+                RpcMethod::RegisterSession {
+                    harness: "agy".to_string(),
+                    profile_ns: "default".to_string(),
+                    native_session_id: cid.to_string(),
+                    root_pid: 2000,
+                    harness_version: "1.6.5".to_string(),
+                    sandbox_mode: "default".to_string(),
+                    permission_mode: "default".to_string(),
+                    cwd: "/tmp/work".to_string(),
+                    git_branch: None,
+                    model: None,
+                    endpoint_meta: serde_json::json!({}),
+                    agent_id: None,
+                    start_source: None,
+                    derived_from_session_id: None,
+                },
+            ),
+        )
+        .into_result()
+        .expect("register agy");
+    let conv_id = match reg_res {
+        RpcResult::RegisteredSession {
+            conversation_id, ..
+        } => conversation_id,
+        other => panic!("unexpected register result: {other:?}"),
+    };
+    assert!(
+        broker.agy_creds().get(&conv_id).is_none(),
+        "M2: non-loopback LS address MUST be rejected from agy_creds"
+    );
+
+    // 2. Unjoined `Inbox` returns `NotJoined`, and unallowlisted urgent alert returns `Forbidden`
+    //    (NEITHER returns `StaleAttachment`, so hooks NEVER re-register and replay tool_use_id, M1!).
+    let unjoined_inbox = broker.handle_request_on(
+        SocketChannel::Hook,
+        hook_peer,
+        &RpcRequest::new(
+            None,
+            CallerClaim {
+                harness: Some("agy".to_string()),
+                native_session_id: Some(cid.to_string()),
+                tool_use_id: Some("tu-unjoined-1".to_string()),
+                ..CallerClaim::default()
+            },
+            RpcMethod::Inbox { cursor: None },
+        ),
+    );
+    assert_eq!(
+        unjoined_inbox.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::NotJoined),
+        "unjoined Inbox must return NotJoined"
+    );
+
+    // Join session & create one `failed_retryable` delivery with future `next_retry_at` (+60s)
+    // plus verify non-allowlisted urgent alert returns `Forbidden` (not retried as StaleAttachment!).
+    store
+        .join_conversation(&conv_id, "agy-live", "live agy", false, now)
+        .expect("join");
+    let denied_urgent = broker.handle_request_on(
+        SocketChannel::Hook,
+        hook_peer,
+        &RpcRequest::new(
+            None,
+            CallerClaim {
+                harness: Some("agy".to_string()),
+                native_session_id: Some(cid.to_string()),
+                tool_use_id: Some("tu-forbidden-urgent-1".to_string()),
+                ..CallerClaim::default()
+            },
+            RpcMethod::SendAlert {
+                urgent: true,
+                message: "not allowlisted".to_string(),
+            },
+        ),
+    );
+    assert_eq!(
+        denied_urgent.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::Forbidden),
+        "M1: denied urgent alert must stay Forbidden (never retried as StaleAttachment)"
+    );
+    let sent = broker
+        .handle_request_on(
+            SocketChannel::Broker,
+            op_peer,
+            &RpcRequest::new(
+                Some("op-nudge-1".to_string()),
+                CallerClaim::default(),
+                RpcMethod::Send {
+                    msg_type: callyard_protocol::MessageType::Request,
+                    recipients: vec!["@agy-live".to_string()],
+                    body: "marco?".to_string(),
+                },
+            ),
+        )
+        .into_result()
+        .expect("send marco");
+    let dlv_id = match sent {
+        RpcResult::MessageSent { delivery_ids, .. } => delivery_ids[0].clone(),
+        other => panic!("unexpected send result: {other:?}"),
+    };
+    let claimed = store
+        .claim_next_delivery("w1", 1, now, None)
+        .expect("claim")
+        .expect("claimed");
+    assert!(
+        store
+            .commit_attempting(
+                &dlv_id,
+                "w1",
+                1,
+                claimed.expected_attachment_gen,
+                "att-1",
+                "sha",
+                now
+            )
+            .expect("attempting")
+    );
+    store
+        .record_attempt_retryable(&dlv_id, "att-1", "no creds yet", now + 60, now)
+        .expect("retryable");
+    assert!(
+        store
+            .claim_next_delivery("w1", 1, now, None)
+            .expect("claim blocked")
+            .is_none(),
+        "delivery must be backed off until now + 60 before creds arrive"
+    );
+
+    // 3. Nested script peer (failing `verify_agy_hook_parent`) MUST NOT capture/overwrite creds (M2).
+    let _ = broker
+        .handle_request_on(
+            SocketChannel::Hook,
+            nested_peer,
+            &RpcRequest::new(
+                None,
+                CallerClaim {
+                    harness: Some("agy".to_string()),
+                    native_session_id: Some(cid.to_string()),
+                    agy_ls_address: Some("127.0.0.1:9999".to_string()),
+                    agy_csrf_token: Some("evil-csrf".to_string()),
+                    ..CallerClaim::default()
+                },
+                RpcMethod::CheckGuidance {
+                    harness: "agy".to_string(),
+                    native_session_id: cid.to_string(),
+                    attachment_id: String::new(),
+                },
+            ),
+        )
+        .into_result()
+        .expect("CheckGuidance");
+    assert!(
+        broker.agy_creds().get(&conv_id).is_none(),
+        "M2: nested script peer must NOT populate agy_creds"
+    );
+
+    // 4. Direct hook `CheckGuidance` with valid loopback LS creds captures AND immediately nudges!
+    let _ = broker
+        .handle_request_on(
+            SocketChannel::Hook,
+            hook_peer,
+            &RpcRequest::new(
+                None,
+                CallerClaim {
+                    harness: Some("agy".to_string()),
+                    native_session_id: Some(cid.to_string()),
+                    agy_ls_address: Some("127.0.0.1:51234".to_string()),
+                    agy_csrf_token: Some("good-csrf-1".to_string()),
+                    ..CallerClaim::default()
+                },
+                RpcMethod::CheckGuidance {
+                    harness: "agy".to_string(),
+                    native_session_id: cid.to_string(),
+                    attachment_id: String::new(),
+                },
+            ),
+        )
+        .into_result()
+        .expect("CheckGuidance direct hook");
+    assert_eq!(
+        broker.agy_creds().get(&conv_id),
+        Some(("127.0.0.1:51234".to_string(), "good-csrf-1".to_string()))
+    );
+    let nudged = store
+        .claim_next_delivery("w1", 1, now, None)
+        .expect("claim after nudge");
+    assert!(
+        nudged.is_some(),
+        "capturing missing agy_creds must immediately nudge failed_retryable delivery"
+    );
+
+    // 5. L1: Changed creds ALSO nudge a newly backed-off delivery!
+    let c2 = nudged.unwrap();
+    assert!(
+        store
+            .commit_attempting(
+                &dlv_id,
+                "w1",
+                1,
+                c2.expected_attachment_gen,
+                "att-2",
+                "sha",
+                now
+            )
+            .expect("attempting 2")
+    );
+    store
+        .record_attempt_retryable(&dlv_id, "att-2", "port changed", now + 60, now)
+        .expect("retryable 2");
+    let _ = broker
+        .handle_request_on(
+            SocketChannel::Hook,
+            hook_peer,
+            &RpcRequest::new(
+                None,
+                CallerClaim {
+                    harness: Some("agy".to_string()),
+                    native_session_id: Some(cid.to_string()),
+                    agy_ls_address: Some("127.0.0.1:51235".to_string()),
+                    agy_csrf_token: Some("good-csrf-2".to_string()),
+                    ..CallerClaim::default()
+                },
+                RpcMethod::CheckGuidance {
+                    harness: "agy".to_string(),
+                    native_session_id: cid.to_string(),
+                    attachment_id: String::new(),
+                },
+            ),
+        )
+        .into_result()
+        .expect("CheckGuidance changed creds");
+    assert_eq!(
+        broker.agy_creds().get(&conv_id),
+        Some(("127.0.0.1:51235".to_string(), "good-csrf-2".to_string()))
+    );
+    assert!(
+        store
+            .claim_next_delivery("w1", 1, now, None)
+            .expect("claim after changed creds")
+            .is_some(),
+        "L1: changed agy_creds must also immediately nudge failed_retryable delivery"
+    );
+
+    // 6. Refused takeover from rival live PID MUST NOT overwrite agy_creds!
+    let takeover = broker.handle_request_on(
+        SocketChannel::Hook,
+        rival_peer,
+        &RpcRequest::new(
+            None,
+            CallerClaim {
+                harness: Some("agy".to_string()),
+                native_session_id: Some(cid.to_string()),
+                agy_ls_address: Some("127.0.0.1:60000".to_string()),
+                agy_csrf_token: Some("rival-csrf".to_string()),
+                ..CallerClaim::default()
+            },
+            RpcMethod::RegisterSession {
+                harness: "agy".to_string(),
+                profile_ns: "default".to_string(),
+                native_session_id: cid.to_string(),
+                root_pid: 3000,
+                harness_version: "1.6.5".to_string(),
+                sandbox_mode: "default".to_string(),
+                permission_mode: "default".to_string(),
+                cwd: "/tmp/work".to_string(),
+                git_branch: None,
+                model: None,
+                endpoint_meta: serde_json::json!({}),
+                agent_id: None,
+                start_source: None,
+                derived_from_session_id: None,
+            },
+        ),
+    );
+    assert!(takeover.error.is_some(), "live takeover must be refused");
+    assert_eq!(
+        broker.agy_creds().get(&conv_id),
+        Some(("127.0.0.1:51235".to_string(), "good-csrf-2".to_string())),
+        "refused takeover MUST NOT overwrite agy_creds"
+    );
+
+    // 7. M1: When registered root_pid is no longer verified, hook auth returns `StaleAttachment`!
+    probe.root_verified.store(false, Ordering::Release);
+    let stale_res = broker.handle_request_on(
+        SocketChannel::Hook,
+        hook_peer,
+        &RpcRequest::new(
+            None,
+            CallerClaim {
+                harness: Some("agy".to_string()),
+                native_session_id: Some(cid.to_string()),
+                ..CallerClaim::default()
+            },
+            RpcMethod::CheckGuidance {
+                harness: "agy".to_string(),
+                native_session_id: cid.to_string(),
+                attachment_id: String::new(),
+            },
+        ),
+    );
+    assert_eq!(
+        stale_res.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::StaleAttachment),
+        "M1: unverified registered root_pid must return StaleAttachment (not Forbidden)"
+    );
+}

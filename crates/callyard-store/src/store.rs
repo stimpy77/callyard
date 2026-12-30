@@ -6149,6 +6149,25 @@ impl Store {
         Ok(DeliveryStatus::Accepted)
     }
 
+    /// Immediately makes any `failed_retryable` deliveries for `conv_id` eligible for retry
+    /// (called when previously missing transient credentials such as `agy` LS creds arrive).
+    pub fn nudge_retryable_deliveries_for_conversation(
+        &self,
+        conv_id: &str,
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        let conn = self.lock()?;
+        let n = conn.execute(
+            "UPDATE deliveries
+             SET next_retry_at = ?1, updated_at = ?1
+             WHERE recipient_conv_id = ?2
+               AND status = 'failed_retryable'
+               AND (next_retry_at IS NULL OR next_retry_at > ?1)",
+            params![now, conv_id],
+        )?;
+        Ok(n)
+    }
+
     /// Records a retryable pre-submission error (`Attempting -> FailedRetryable`), never overwriting `Replied`.
     #[allow(clippy::too_many_lines)]
     pub fn record_attempt_retryable(

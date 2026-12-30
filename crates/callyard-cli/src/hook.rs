@@ -1757,6 +1757,33 @@ fn agy_endpoint_meta(input: &AgyHookInput) -> serde_json::Value {
     }
     serde_json::Value::Object(map)
 }
+fn agy_hook_caller_claim(cid: &str, tool_use_id: Option<String>) -> CallerClaim {
+    let agy_ls_address = env::var("ANTIGRAVITY_LS_ADDRESS")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let agy_csrf_token = env::var("ANTIGRAVITY_CSRF_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    CallerClaim {
+        harness: Some("agy".to_string()),
+        native_session_id: Some(cid.to_string()),
+        tool_use_id,
+        agy_ls_address,
+        agy_csrf_token,
+        ..CallerClaim::default()
+    }
+}
+
+fn is_reregisterable_agy_err(res: &Result<RpcResult, ClientError>) -> bool {
+    matches!(
+        res,
+        Err(ClientError::Broker(err))
+            if err.code == ErrorCode::StaleAttachment || err.code == ErrorCode::PeerPidMismatch
+    )
+}
+
 fn default_agy_config_path() -> Option<PathBuf> {
     env::var("HOME")
         .ok()
@@ -1881,29 +1908,13 @@ fn handle_agy_hook_with_client_and_config(
                     // transient RAM-only LS credentials when present (`Opus M2`)!
                     if sandbox_mode == "sandbox" {
                         let op_id = mutating.then(|| format!("op-{}", Uuid::now_v7().simple()));
-                        let agy_ls_address = env::var("ANTIGRAVITY_LS_ADDRESS")
-                            .ok()
-                            .filter(|s| !s.trim().is_empty());
-                        let agy_csrf_token = env::var("ANTIGRAVITY_CSRF_TOKEN")
-                            .ok()
-                            .filter(|s| !s.trim().is_empty());
                         let req = RpcRequest::new(
                             op_id,
-                            CallerClaim {
-                                harness: Some("agy".to_string()),
-                                native_session_id: Some(cid.to_string()),
-                                tool_use_id: Some(tool_use_id),
-                                agy_ls_address,
-                                agy_csrf_token,
-                                ..CallerClaim::default()
-                            },
+                            agy_hook_caller_claim(cid, Some(tool_use_id)),
                             parsed_method,
                         );
                         let mut res = hook_client.call_within_deadline(&req, deadline);
-                        if matches!(
-                            &res,
-                            Err(ClientError::Broker(err)) if err.code == ErrorCode::StaleAttachment
-                        ) {
+                        if is_reregisterable_agy_err(&res) {
                             if let Err(reg_err) = register_on_hook_client_with_agy(
                                 hook_client,
                                 "agy",
@@ -1952,11 +1963,7 @@ fn handle_agy_hook_with_client_and_config(
                     let make_auth_req = || {
                         RpcRequest::new(
                             None,
-                            CallerClaim {
-                                harness: Some("agy".to_string()),
-                                native_session_id: Some(cid.to_string()),
-                                ..CallerClaim::default()
-                            },
+                            agy_hook_caller_claim(cid, None),
                             RpcMethod::AuthorizeCall {
                                 harness: "agy".to_string(),
                                 native_session_id: cid.to_string(),
@@ -1969,10 +1976,7 @@ fn handle_agy_hook_with_client_and_config(
                         )
                     };
                     let mut res = hook_client.call_within_deadline(&make_auth_req(), deadline);
-                    if matches!(
-                        &res,
-                        Err(ClientError::Broker(err)) if err.code == ErrorCode::StaleAttachment
-                    ) {
+                    if is_reregisterable_agy_err(&res) {
                         if let Err(reg_err) = register_on_hook_client_with_agy(
                             hook_client,
                             "agy",
@@ -2050,15 +2054,7 @@ fn handle_agy_hook_with_client_and_config(
                     agent_id: None,
                 }
             };
-            let req = RpcRequest::new(
-                None,
-                CallerClaim {
-                    harness: Some("agy".to_string()),
-                    native_session_id: Some(cid.to_string()),
-                    ..CallerClaim::default()
-                },
-                method,
-            );
+            let req = RpcRequest::new(None, agy_hook_caller_claim(cid, None), method);
             let _ = hook_client.call_within_deadline(&req, deadline);
             ("post_tool_working", serde_json::json!({}))
         }
@@ -2135,34 +2131,28 @@ fn handle_agy_hook_with_client_and_config(
                                         mutating.then(|| format!("op-{}", Uuid::now_v7().simple()));
                                     let req = RpcRequest::new(
                                         op_id,
-                                        CallerClaim {
-                                            harness: Some("agy".to_string()),
-                                            native_session_id: Some(cid.to_string()),
-                                            tool_use_id: Some(format!(
-                                                "preinv-{cid}-step-{cur_step_idx}"
-                                            )),
-                                            ..CallerClaim::default()
-                                        },
+                                        agy_hook_caller_claim(
+                                            cid,
+                                            Some(format!("preinv-{cid}-step-{cur_step_idx}")),
+                                        ),
                                         method,
                                     );
                                     let mut res = hook_client.call_within_deadline(&req, deadline);
-                                    if matches!(
-                                        &res,
-                                        Err(ClientError::Broker(err)) if err.code == ErrorCode::StaleAttachment
-                                    ) && register_on_hook_client_with_agy(
-                                        hook_client,
-                                        "agy",
-                                        cid,
-                                        input.effective_cwd(),
-                                        "default",
-                                        input.model_name.as_deref(),
-                                        agy_endpoint_meta(&input),
-                                        None,
-                                        None,
-                                        agy_config,
-                                        deadline,
-                                    )
-                                    .is_ok()
+                                    if is_reregisterable_agy_err(&res)
+                                        && register_on_hook_client_with_agy(
+                                            hook_client,
+                                            "agy",
+                                            cid,
+                                            input.effective_cwd(),
+                                            "default",
+                                            input.model_name.as_deref(),
+                                            agy_endpoint_meta(&input),
+                                            None,
+                                            None,
+                                            agy_config,
+                                            deadline,
+                                        )
+                                        .is_ok()
                                     {
                                         res = hook_client.call_within_deadline(&req, deadline);
                                     }
@@ -2193,29 +2183,24 @@ fn handle_agy_hook_with_client_and_config(
             let mut injected_fallback = false;
             let mut injected_guidance = false;
 
-            // Helper: call broker with one transparent `StaleAttachment` / `Forbidden` / `PeerPidMismatch`
-            // re-registration attempt (`O-M10`, two-window `obs-*` observer recording on `agy --resume`).
+            // Helper: call broker with one transparent `StaleAttachment` / `PeerPidMismatch`
+            // re-registration attempt (`O-M10`, `M1`: NEVER swallow real `Forbidden` denials!).
             let call_with_rereg = |req: &RpcRequest| -> Result<RpcResult, ClientError> {
                 let res = hook_client.call_within_deadline(req, deadline);
-                if matches!(
-                    &res,
-                    Err(ClientError::Broker(err))
-                        if err.code == ErrorCode::StaleAttachment
-                            || err.code == ErrorCode::Forbidden
-                            || err.code == ErrorCode::PeerPidMismatch
-                ) && register_on_hook_client(
-                    hook_client,
-                    "agy",
-                    cid,
-                    input.effective_cwd(),
-                    "default",
-                    input.model_name.as_deref(),
-                    agy_endpoint_meta(&input),
-                    None,
-                    None,
-                    deadline,
-                )
-                .is_ok()
+                if is_reregisterable_agy_err(&res)
+                    && register_on_hook_client(
+                        hook_client,
+                        "agy",
+                        cid,
+                        input.effective_cwd(),
+                        "default",
+                        input.model_name.as_deref(),
+                        agy_endpoint_meta(&input),
+                        None,
+                        None,
+                        deadline,
+                    )
+                    .is_ok()
                 {
                     return hook_client.call_within_deadline(req, deadline);
                 }
@@ -2298,11 +2283,7 @@ fn handle_agy_hook_with_client_and_config(
                 {
                     let cmp_req = RpcRequest::new(
                         None,
-                        CallerClaim {
-                            harness: Some("agy".to_string()),
-                            native_session_id: Some(cid.to_string()),
-                            ..CallerClaim::default()
-                        },
+                        agy_hook_caller_claim(cid, None),
                         RpcMethod::RecordCompaction {
                             harness: "agy".to_string(),
                             native_session_id: cid.to_string(),
@@ -2338,11 +2319,7 @@ fn handle_agy_hook_with_client_and_config(
             //    so `PreInvocation` NEVER acknowledges before `Stop`!
             let check_req = RpcRequest::new(
                 None,
-                CallerClaim {
-                    harness: Some("agy".to_string()),
-                    native_session_id: Some(cid.to_string()),
-                    ..CallerClaim::default()
-                },
+                agy_hook_caller_claim(cid, None),
                 RpcMethod::CheckGuidance {
                     harness: "agy".to_string(),
                     native_session_id: cid.to_string(),
@@ -2375,11 +2352,7 @@ fn handle_agy_hook_with_client_and_config(
                         // `Opus R6-L5`): reconcile ack WITHOUT duplicating banner!
                         let ack_req = RpcRequest::new(
                             None,
-                            CallerClaim {
-                                harness: Some("agy".to_string()),
-                                native_session_id: Some(cid.to_string()),
-                                ..CallerClaim::default()
-                            },
+                            agy_hook_caller_claim(cid, None),
                             RpcMethod::AckGuidance {
                                 harness: "agy".to_string(),
                                 native_session_id: cid.to_string(),
@@ -2532,11 +2505,7 @@ fn handle_agy_hook_with_client_and_config(
                         local_state.pending_fallback_scan_offset = next_offset;
                         let conf_req = RpcRequest::new(
                             None,
-                            CallerClaim {
-                                harness: Some("agy".to_string()),
-                                native_session_id: Some(cid.to_string()),
-                                ..CallerClaim::default()
-                            },
+                            agy_hook_caller_claim(cid, None),
                             RpcMethod::ConfirmAgyFallback {
                                 harness: "agy".to_string(),
                                 native_session_id: cid.to_string(),
@@ -2552,11 +2521,7 @@ fn handle_agy_hook_with_client_and_config(
                             Err(ClientError::Broker(e)) if e.code == ErrorCode::BadRequest => {
                                 let obs_req = RpcRequest::new(
                                     None,
-                                    CallerClaim {
-                                        harness: Some("agy".to_string()),
-                                        native_session_id: Some(cid.to_string()),
-                                        ..CallerClaim::default()
-                                    },
+                                    agy_hook_caller_claim(cid, None),
                                     RpcMethod::ObservePrompt {
                                         harness: "agy".to_string(),
                                         native_session_id: cid.to_string(),
@@ -2615,11 +2580,7 @@ fn handle_agy_hook_with_client_and_config(
             {
                 let fb_req = RpcRequest::new(
                     None,
-                    CallerClaim {
-                        harness: Some("agy".to_string()),
-                        native_session_id: Some(cid.to_string()),
-                        ..CallerClaim::default()
-                    },
+                    agy_hook_caller_claim(cid, None),
                     RpcMethod::CheckPendingFallbackMail {
                         harness: "agy".to_string(),
                         native_session_id: cid.to_string(),
@@ -2680,22 +2641,20 @@ fn handle_agy_hook_with_client_and_config(
             }
             let call_with_rereg = |req: &RpcRequest| -> Result<RpcResult, ClientError> {
                 let res = hook_client.call_within_deadline(req, deadline);
-                if matches!(
-                    &res,
-                    Err(ClientError::Broker(err)) if err.code == ErrorCode::StaleAttachment
-                ) && register_on_hook_client(
-                    hook_client,
-                    "agy",
-                    cid,
-                    input.effective_cwd(),
-                    "default",
-                    input.model_name.as_deref(),
-                    agy_endpoint_meta(&input),
-                    None,
-                    None,
-                    deadline,
-                )
-                .is_ok()
+                if is_reregisterable_agy_err(&res)
+                    && register_on_hook_client(
+                        hook_client,
+                        "agy",
+                        cid,
+                        input.effective_cwd(),
+                        "default",
+                        input.model_name.as_deref(),
+                        agy_endpoint_meta(&input),
+                        None,
+                        None,
+                        deadline,
+                    )
+                    .is_ok()
                 {
                     return hook_client.call_within_deadline(req, deadline);
                 }
@@ -2714,11 +2673,7 @@ fn handle_agy_hook_with_client_and_config(
             {
                 let ack_req = RpcRequest::new(
                     None,
-                    CallerClaim {
-                        harness: Some("agy".to_string()),
-                        native_session_id: Some(cid.to_string()),
-                        ..CallerClaim::default()
-                    },
+                    agy_hook_caller_claim(cid, None),
                     RpcMethod::AckGuidance {
                         harness: "agy".to_string(),
                         native_session_id: cid.to_string(),
@@ -2751,11 +2706,7 @@ fn handle_agy_hook_with_client_and_config(
                 {
                     let cmp_req = RpcRequest::new(
                         None,
-                        CallerClaim {
-                            harness: Some("agy".to_string()),
-                            native_session_id: Some(cid.to_string()),
-                            ..CallerClaim::default()
-                        },
+                        agy_hook_caller_claim(cid, None),
                         RpcMethod::RecordCompaction {
                             harness: "agy".to_string(),
                             native_session_id: cid.to_string(),
@@ -2779,11 +2730,7 @@ fn handle_agy_hook_with_client_and_config(
                 if resolved_ep <= 0 || resolved_mem <= 0 {
                     let check_req = RpcRequest::new(
                         None,
-                        CallerClaim {
-                            harness: Some("agy".to_string()),
-                            native_session_id: Some(cid.to_string()),
-                            ..CallerClaim::default()
-                        },
+                        agy_hook_caller_claim(cid, None),
                         RpcMethod::CheckGuidance {
                             harness: "agy".to_string(),
                             native_session_id: cid.to_string(),
@@ -2804,11 +2751,7 @@ fn handle_agy_hook_with_client_and_config(
                 if resolved_ep > 0 && resolved_mem > 0 {
                     let ack_req = RpcRequest::new(
                         None,
-                        CallerClaim {
-                            harness: Some("agy".to_string()),
-                            native_session_id: Some(cid.to_string()),
-                            ..CallerClaim::default()
-                        },
+                        agy_hook_caller_claim(cid, None),
                         RpcMethod::AckGuidance {
                             harness: "agy".to_string(),
                             native_session_id: cid.to_string(),
@@ -2894,11 +2837,7 @@ fn handle_agy_hook_with_client_and_config(
                         local_state.pending_fallback_scan_offset = next_offset;
                         let conf_req = RpcRequest::new(
                             None,
-                            CallerClaim {
-                                harness: Some("agy".to_string()),
-                                native_session_id: Some(cid.to_string()),
-                                ..CallerClaim::default()
-                            },
+                            agy_hook_caller_claim(cid, None),
                             RpcMethod::ConfirmAgyFallback {
                                 harness: "agy".to_string(),
                                 native_session_id: cid.to_string(),
@@ -2914,11 +2853,7 @@ fn handle_agy_hook_with_client_and_config(
                             Err(ClientError::Broker(e)) if e.code == ErrorCode::BadRequest => {
                                 let obs_req = RpcRequest::new(
                                     None,
-                                    CallerClaim {
-                                        harness: Some("agy".to_string()),
-                                        native_session_id: Some(cid.to_string()),
-                                        ..CallerClaim::default()
-                                    },
+                                    agy_hook_caller_claim(cid, None),
                                     RpcMethod::ObservePrompt {
                                         harness: "agy".to_string(),
                                         native_session_id: cid.to_string(),
@@ -2979,11 +2914,7 @@ fn handle_agy_hook_with_client_and_config(
                     }
                     let obs_req = RpcRequest::new(
                         None,
-                        CallerClaim {
-                            harness: Some("agy".to_string()),
-                            native_session_id: Some(cid.to_string()),
-                            ..CallerClaim::default()
-                        },
+                        agy_hook_caller_claim(cid, None),
                         RpcMethod::ObservePrompt {
                             harness: "agy".to_string(),
                             native_session_id: cid.to_string(),
@@ -3013,11 +2944,7 @@ fn handle_agy_hook_with_client_and_config(
             // 3. Report `idle` state.
             let state_req = RpcRequest::new(
                 None,
-                CallerClaim {
-                    harness: Some("agy".to_string()),
-                    native_session_id: Some(cid.to_string()),
-                    ..CallerClaim::default()
-                },
+                agy_hook_caller_claim(cid, None),
                 RpcMethod::ReportAttachmentState {
                     harness: "agy".to_string(),
                     native_session_id: cid.to_string(),
@@ -4048,9 +3975,14 @@ fn register_on_hook_client_with_agy(
         cwd,
     );
 
+    let reg_claim = if harness.eq_ignore_ascii_case("agy") {
+        agy_hook_caller_claim(native_session_id, None)
+    } else {
+        CallerClaim::default()
+    };
     let req = RpcRequest::new(
         None,
-        CallerClaim::default(),
+        reg_claim,
         RpcMethod::RegisterSession {
             harness: harness.to_string(),
             profile_ns: "default".to_string(),

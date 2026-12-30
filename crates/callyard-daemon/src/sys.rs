@@ -287,6 +287,13 @@ pub trait OperatorProbe: Send + Sync {
         true
     }
 
+    /// Verifies that an `agy` `hook.sock` peer was spawned directly by `root_pid` (or via a clean
+    /// single `sh -c "<callyard> hook agy <event>"` wrapper directly under `root_pid`), preventing
+    /// arbitrary nested scripts from overwriting another conversation's `agy` LS credentials (`M2`).
+    fn verify_agy_hook_parent(&self, _root_pid: u32, _peer_pid: u32) -> bool {
+        true
+    }
+
     /// Checks whether `pid` is currently alive in the OS process table (`C2`, `H3`).
     fn is_pid_alive(&self, pid: u32) -> bool {
         is_pid_alive(pid)
@@ -352,6 +359,10 @@ impl OperatorProbe for OsOperatorProbe {
 
     fn verify_devin_hook_parent(&self, root_pid: u32, peer_pid: u32) -> bool {
         verify_pid_devin_hook_parent(root_pid, peer_pid)
+    }
+
+    fn verify_agy_hook_parent(&self, root_pid: u32, peer_pid: u32) -> bool {
+        verify_pid_direct_hook_parent(root_pid, peer_pid, "agy")
     }
 
     fn is_pid_alive(&self, pid: u32) -> bool {
@@ -1310,7 +1321,10 @@ pub fn classify_agent_process_path_and_args(
     let stem = base.strip_suffix(".exe").unwrap_or(&base);
 
     for &h in AGENT_ANCESTOR_NAMES {
-        if stem == h || stem.starts_with(&format!("{h}-")) {
+        if stem == h
+            || stem.starts_with(&format!("{h}-"))
+            || is_harness_backup_or_versioned_stem(stem, h)
+        {
             return Some(h.to_string());
         }
     }
@@ -1757,14 +1771,40 @@ pub fn is_pid_alive(pid: u32) -> bool {
 
 /// Checks whether an executable path corresponds to a genuine installed harness binary
 /// (rejecting `/tmp`-staged impersonators and non-harness interpreters like `sh`/`python3`/`curl`).
+/// Recognizes in-place self-updater backup/versioned binary filenames such as
+/// `agy.1798626404853268000.old`, `agy.old`, `claude.2.1.358.bak`, or `codex.0.180.0` so
+/// long-running harness sessions stay verified (and remain blocked from spoofing operator
+/// terminals) after a background auto-update renames the running executable on disk.
+///
+/// Strictly rejects script extensions (`.sh`, `.py`, `.js`), arbitrary suffixes, and empty/double-dot
+/// segments (`agy..old`).
+fn is_harness_backup_or_versioned_stem(lower_stem: &str, lower_harness: &str) -> bool {
+    let Some(rest) = lower_stem.strip_prefix(&format!("{lower_harness}.")) else {
+        return false;
+    };
+    if rest == "old" || rest == "bak" {
+        return true;
+    }
+    let valid_numeric_dotted = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('.')
+            && !s.ends_with('.')
+            && !s.contains("..")
+            && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    };
+    if let Some(mid) = rest
+        .strip_suffix(".old")
+        .or_else(|| rest.strip_suffix(".bak"))
+    {
+        return valid_numeric_dotted(mid);
+    }
+    valid_numeric_dotted(rest)
+}
+
 pub fn verify_harness_executable_path(path: &Path, harness: &str) -> bool {
     let lower_harness = harness.to_ascii_lowercase();
     let path_str = path.to_string_lossy();
-    if path_str.starts_with("/tmp/")
-        || path_str.starts_with("/private/tmp/")
-        || path_str.starts_with("/var/tmp/")
-        || path_str.starts_with("/private/var/tmp/")
-    {
+    if is_temp_dir_path(&path_str) {
         return false;
     }
     let Some(base) = path.file_name().and_then(|s| s.to_str()) else {
@@ -1772,7 +1812,10 @@ pub fn verify_harness_executable_path(path: &Path, harness: &str) -> bool {
     };
     let lower_base = base.to_ascii_lowercase();
     let lower_stem = lower_base.strip_suffix(".exe").unwrap_or(&lower_base);
-    if lower_stem == lower_harness || lower_stem.starts_with(&format!("{lower_harness}-")) {
+    if lower_stem == lower_harness
+        || lower_stem.starts_with(&format!("{lower_harness}-"))
+        || is_harness_backup_or_versioned_stem(lower_stem, &lower_harness)
+    {
         return true;
     }
     if lower_harness == "claude"
@@ -2011,6 +2054,13 @@ pub fn is_pid_ancestor_of(ancestor_pid: u32, descendant_pid: u32) -> bool {
 /// (or via a single `sh -c "<callyard> hook devin <event>"` wrapper whose parent is `root_pid`),
 /// rejecting deeper script-file or piped-shell smuggling from an unsandboxed `exec` tool (`M5.5 H1`).
 pub fn verify_pid_devin_hook_parent(root_pid: u32, peer_pid: u32) -> bool {
+    verify_pid_direct_hook_parent(root_pid, peer_pid, "devin")
+}
+
+/// Verifies that `peer_pid` was spawned directly by `root_pid` (or via a clean single
+/// `sh/bash/zsh -c "<callyard> hook <harness> <event>"` wrapper directly under `root_pid`),
+/// rejecting script-file or shell-metacharacter smuggling (`M5.5 H1`, `M2`).
+pub fn verify_pid_direct_hook_parent(root_pid: u32, peer_pid: u32, harness: &str) -> bool {
     if root_pid == 0 || peer_pid == 0 {
         return false;
     }
@@ -2029,10 +2079,10 @@ pub fn verify_pid_devin_hook_parent(root_pid: u32, peer_pid: u32) -> bool {
     let Some(cmd) = process_cmdline(ppid) else {
         return false;
     };
-    is_clean_devin_hook_shell_wrapper(&cmd)
+    is_clean_hook_shell_wrapper(&cmd, harness)
 }
 
-fn is_clean_devin_hook_shell_wrapper(cmdline: &str) -> bool {
+fn is_clean_hook_shell_wrapper(cmdline: &str, harness: &str) -> bool {
     let trimmed = cmdline.trim();
     if trimmed.contains(['|', ';', '&', '`', '>', '<', '\n', '\r']) || trimmed.contains("$(") {
         return false;
@@ -2053,21 +2103,25 @@ fn is_clean_devin_hook_shell_wrapper(cmdline: &str) -> bool {
     }
     let bin = rest[0].trim_matches(|c| c == '\'' || c == '"');
     let base = binary_basename(bin);
+    let expected_events: &[&str] = match harness {
+        "devin" => &[
+            "session-start",
+            "session-end",
+            "user-prompt-submit",
+            "pre-tool-use",
+            "post-tool-use",
+            "subagent-stop",
+            "stop",
+            "pre-compact",
+            "post-compact",
+        ],
+        "agy" => &["pre-invocation", "pre-tool-use", "post-tool-use", "stop"],
+        _ => return false,
+    };
     matches!(base.as_str(), "callyard" | "cyrd")
         && rest[1] == "hook"
-        && rest[2] == "devin"
-        && matches!(
-            rest[3],
-            "session-start"
-                | "session-end"
-                | "user-prompt-submit"
-                | "pre-tool-use"
-                | "post-tool-use"
-                | "subagent-stop"
-                | "stop"
-                | "pre-compact"
-                | "post-compact"
-        )
+        && rest[2] == harness
+        && expected_events.contains(&rest[3])
 }
 
 fn binary_basename(comm: &str) -> String {
@@ -2504,5 +2558,43 @@ mod tests {
             )
             .1
         );
+    }
+
+    #[test]
+    fn verify_harness_executable_accepts_self_updated_backup_binaries_and_rejects_scripts() {
+        let agy_old = Path::new("/Users/jon/.local/bin/agy.1798626404853268000.old");
+        assert!(verify_harness_executable_path(agy_old, "agy"));
+        assert_eq!(
+            classify_agent_process_path_and_args(Some(agy_old), "agy", None).as_deref(),
+            Some("agy")
+        );
+        assert!(verify_harness_executable_path(
+            Path::new("/Users/jon/.local/bin/agy.old"),
+            "agy"
+        ));
+        assert!(verify_harness_executable_path(
+            Path::new("/Users/jon/.local/bin/claude.2.1.358.bak"),
+            "claude"
+        ));
+        assert!(verify_harness_executable_path(
+            Path::new("/Users/jon/.local/bin/codex.0.180.0"),
+            "codex"
+        ));
+
+        // Reject scripts, arbitrary suffixes, malformed dots, and temp directories.
+        for bad in [
+            "/Users/jon/.local/bin/agy.sh",
+            "/Users/jon/.local/bin/agy.py",
+            "/Users/jon/.local/bin/agy.js",
+            "/Users/jon/.local/bin/agy..old",
+            "/Users/jon/.local/bin/agy.evil.old",
+            "/tmp/agy.1798626404853268000.old",
+            "/var/folders/xx/agy.1798626404853268000.old",
+        ] {
+            assert!(
+                !verify_harness_executable_path(Path::new(bad), "agy"),
+                "must reject {bad}"
+            );
+        }
     }
 }

@@ -303,12 +303,12 @@ pub struct CallerClaim {
     /// Advisory agent-supplied `--from` flag, always ignored by broker auth (tested for rejection).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spoofed_from: Option<String>,
-    /// Transient, RAM-only Antigravity LS address relayed strictly from a ticket-verified `agy`
-    /// root CLI call (NEVER logged, NEVER persisted to SQLite, `O-M5`).
+    /// Transient, RAM-only Antigravity LS address relayed from a verified `agy` root hook or
+    /// ticketed/bang-shell root call (loopback-only, NEVER logged, NEVER persisted to SQLite, `O-M5`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_ls_address: Option<String>,
-    /// Transient, RAM-only Antigravity CSRF token relayed strictly from a ticket-verified `agy`
-    /// root CLI call (NEVER logged, NEVER persisted to SQLite, `O-M5`).
+    /// Transient, RAM-only Antigravity CSRF token relayed from a verified `agy` root hook or
+    /// ticketed/bang-shell root call (NEVER logged, NEVER persisted to SQLite, `O-M5`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_csrf_token: Option<String>,
 }
