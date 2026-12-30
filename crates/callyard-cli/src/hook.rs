@@ -4671,6 +4671,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn cli_and_plugin_agent_argv_parsers_match_digests_across_all_commands() {
         let valid_cases: &[&[&str]] = &[
             &["list"],
@@ -4684,7 +4685,23 @@ mod tests {
             &["send", "@codex", "hello", "world"],
             &["send", "@codex", "--type", "2", "please", "review"],
             &["send", "--type=2", "@codex", "@pi", "multi", "req"],
+            &[
+                "send", "@codex", "wassup", "do", "stuff", "--kind", "request",
+            ],
+            &["send", "--kind=Reply", "@codex", "done"],
             &["send", "@codex", "--preview"],
+            &["broadcast", "blah", "blah"],
+            &[
+                "broadcast",
+                "--kind",
+                "request",
+                "@alpha",
+                "please",
+                "check",
+            ],
+            &["broadcast", "--type", "2", "- bullet item"],
+            &["broadcast", "--preview"],
+            &["broadcast", "--", "--preview=true"],
             &["reply", "k7q", "ready"],
             &["reply", "k7q", "@extra", "done", "--note", "resume"],
             &["joinas", "alpha", "--", "frontend", "lead"],
@@ -4735,7 +4752,7 @@ mod tests {
             );
         }
 
-        // Operator-only / forbidden commands MUST be rejected by BOTH parsers!
+        // Operator-only / forbidden / malformed commands MUST be rejected by BOTH parsers!
         let forbidden: &[&[&str]] = &[
             &["leave", "--for", "@other"],
             &["joinas", "x", "--reclaim"],
@@ -4744,6 +4761,10 @@ mod tests {
             &["alert", "allow-urgent", "@bot"],
             &["hook", "claude", "stop"],
             &["daemon", "start"],
+            &["send", "@codex", "--type", "2", "--kind", "fyi", "conflict"],
+            &["broadcast", "--type", "1", "--kind", "request", "conflict"],
+            &["broadcast", "--preview=true"],
+            &["send", "@codex", "--preview=true"],
         ];
         for raw in forbidden {
             let argv: Vec<String> = raw.iter().map(|s| (*s).to_string()).collect();

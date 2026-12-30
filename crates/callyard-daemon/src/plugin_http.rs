@@ -573,6 +573,14 @@ fn handle_hello(stream: &mut UnixStream, peer: PeerCreds, broker: &Arc<Broker>, 
     meta_obj.remove("ls_address");
     meta_obj.remove("agentapi_bin");
     meta_obj.insert("plugin_att".to_string(), serde_json::json!(hello.att));
+    if root_pid > 1
+        && let Some(start_ts) = broker.probe().pid_start_time(root_pid)
+    {
+        meta_obj.insert(
+            "root_pid_start_time".to_string(),
+            serde_json::json!(start_ts),
+        );
+    }
     if let Some(tp) = hello.transcript_path.as_ref() {
         meta_obj.insert("transcript_path".to_string(), serde_json::json!(tp));
     }
@@ -1980,13 +1988,23 @@ pub fn parse_plugin_agent_argv(argv: &[String]) -> Result<RpcMethod, String> {
                 op_id: rest[0].clone(),
             })
         }
-        "send" => {
-            let mut msg_type_u8: u8 = 1;
+        "send" | "broadcast" => {
+            let is_broadcast = sub == "broadcast";
+            let mut explicit_type: Option<u8> = None;
+            let mut explicit_kind: Option<u8> = None;
             let mut preview = false;
             let mut expected_digest: Option<String> = None;
             let mut positionals = Vec::new();
             let mut i = 0;
             let mut after_sep = false;
+            let parse_kind = |raw: &str| -> Result<u8, String> {
+                match raw.to_ascii_lowercase().as_str() {
+                    "fyi" => Ok(1),
+                    "request" => Ok(2),
+                    "reply" => Ok(3),
+                    other => Err(format!("invalid --kind value `{other}`")),
+                }
+            };
             while i < rest.len() {
                 let tok = rest[i].as_str();
                 if !after_sep && tok == "--" {
@@ -2000,12 +2018,26 @@ pub fn parse_plugin_agent_argv(argv: &[String]) -> Result<RpcMethod, String> {
                         if v == "--" {
                             return Err("missing --type value".to_string());
                         }
-                        msg_type_u8 = v.parse::<u8>().map_err(|_| "invalid --type value")?;
+                        explicit_type = Some(v.parse::<u8>().map_err(|_| "invalid --type value")?);
                         i += 2;
                         continue;
                     }
                     if let Some(v) = tok.strip_prefix("--type=") {
-                        msg_type_u8 = v.parse::<u8>().map_err(|_| "invalid --type value")?;
+                        explicit_type = Some(v.parse::<u8>().map_err(|_| "invalid --type value")?);
+                        i += 1;
+                        continue;
+                    }
+                    if tok == "--kind" {
+                        let v = rest.get(i + 1).ok_or("missing --kind value")?;
+                        if v == "--" {
+                            return Err("missing --kind value".to_string());
+                        }
+                        explicit_kind = Some(parse_kind(v)?);
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(v) = tok.strip_prefix("--kind=") {
+                        explicit_kind = Some(parse_kind(v)?);
                         i += 1;
                         continue;
                     }
@@ -2013,6 +2045,9 @@ pub fn parse_plugin_agent_argv(argv: &[String]) -> Result<RpcMethod, String> {
                         preview = true;
                         i += 1;
                         continue;
+                    }
+                    if tok.starts_with("--preview=") {
+                        return Err(format!("malformed boolean flag `{tok}`"));
                     }
                     if tok == "--expected-digest" {
                         let v = rest.get(i + 1).ok_or("missing --expected-digest value")?;
@@ -2034,32 +2069,55 @@ pub fn parse_plugin_agent_argv(argv: &[String]) -> Result<RpcMethod, String> {
                 positionals.push(rest[i].clone());
                 i += 1;
             }
+            if explicit_type.is_some() && explicit_kind.is_some() {
+                return Err("cannot specify both `--type` and `--kind`".to_string());
+            }
+            let msg_type_u8 = explicit_type.or(explicit_kind).unwrap_or(1);
             if preview {
-                let recipients: Vec<String> = positionals
-                    .iter()
-                    .take_while(|a| a.starts_with('@'))
-                    .cloned()
-                    .collect();
+                let recipients = if is_broadcast {
+                    vec!["@all".to_string()]
+                } else {
+                    let rs: Vec<String> = positionals
+                        .iter()
+                        .take_while(|a| a.starts_with('@'))
+                        .cloned()
+                        .collect();
+                    if rs.is_empty() {
+                        return Err(
+                            "--preview requires at least one `@recipient` or `@group`".to_string()
+                        );
+                    }
+                    rs
+                };
                 return Ok(RpcMethod::PreviewRecipients { recipients });
             }
             let ty = MessageType::try_sendable(msg_type_u8).map_err(|e| e.to_string())?;
-            let mut recipients = Vec::new();
-            let mut body_start = 0usize;
-            for (idx, tok) in positionals.iter().enumerate() {
-                if tok.starts_with('@') && body_start == idx {
-                    recipients.push(tok.clone());
-                    body_start = idx + 1;
-                } else {
-                    break;
+            let (recipients, body) = if is_broadcast {
+                let body = positionals.join(" ");
+                if body.trim().is_empty() {
+                    return Err("broadcast requires a non-empty message body".to_string());
                 }
-            }
-            if recipients.is_empty() {
-                return Err("send requires at least one @recipient".to_string());
-            }
-            let body = positionals[body_start..].join(" ");
-            if body.trim().is_empty() {
-                return Err("send requires a non-empty message body".to_string());
-            }
+                (vec!["@all".to_string()], body)
+            } else {
+                let mut recipients = Vec::new();
+                let mut body_start = 0usize;
+                for (idx, tok) in positionals.iter().enumerate() {
+                    if tok.starts_with('@') && body_start == idx {
+                        recipients.push(tok.clone());
+                        body_start = idx + 1;
+                    } else {
+                        break;
+                    }
+                }
+                if recipients.is_empty() {
+                    return Err("send requires at least one @recipient".to_string());
+                }
+                let body = positionals[body_start..].join(" ");
+                if body.trim().is_empty() {
+                    return Err("send requires a non-empty message body".to_string());
+                }
+                (recipients, body)
+            };
             if let Some(dig) = expected_digest {
                 Ok(RpcMethod::SendValidated {
                     msg_type: ty,

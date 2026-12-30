@@ -10157,6 +10157,15 @@ impl Broker {
                             ),
                         ));
                     }
+                    if !agent_id.env_readable {
+                        return Err(RpcError::new(
+                            ErrorCode::Forbidden,
+                            format!(
+                                "bang-shell session auth refused: unable to read kernel environment for `{}` peer pid {}",
+                                agent_id.harness, peer.pid
+                            ),
+                        ));
+                    }
                     if agent_id.is_subagent {
                         return Err(RpcError::new(
                             ErrorCode::Forbidden,
@@ -10166,41 +10175,122 @@ impl Broker {
                             ),
                         ));
                     }
-                    let Some(native_sid) = agent_id.native_session_id.as_deref() else {
-                        return Err(RpcError::new(
-                            ErrorCode::NotOperatorTerminal,
-                            format!(
-                                "bang-shell session auth is enabled, but `{}` did not expose a session ID environment variable to this subshell; use `/callyard ...` or run from an outside terminal",
-                                agent_id.harness
-                            ),
-                        ));
-                    };
-                    let att = if let Some(existing) = self
-                        .store
-                        .get_active_attachment_by_native(&agent_id.harness, native_sid)
-                        .map_err(store_to_rpc_err)?
-                    {
-                        if existing.root_pid > 1
-                            && !self.probe.is_pid_descendant_of(existing.root_pid, peer.pid)
+                    let att = if let Some(native_sid) = agent_id.native_session_id.as_deref() {
+                        if let Some(existing) = self
+                            .store
+                            .get_active_attachment_by_native(&agent_id.harness, native_sid)
+                            .map_err(store_to_rpc_err)?
                         {
-                            return Err(RpcError::new(
-                                ErrorCode::PeerPidMismatch,
-                                format!(
-                                    "bang-shell peer pid {} is not a descendant of active `{}` session root_pid {}",
-                                    peer.pid, agent_id.harness, existing.root_pid
-                                ),
-                            ));
+                            if existing.root_pid > 1
+                                && !self.probe.is_pid_descendant_of(existing.root_pid, peer.pid)
+                            {
+                                return Err(RpcError::new(
+                                    ErrorCode::PeerPidMismatch,
+                                    format!(
+                                        "bang-shell peer pid {} is not a descendant of active `{}` session root_pid {}",
+                                        peer.pid, agent_id.harness, existing.root_pid
+                                    ),
+                                ));
+                            }
+                            existing
+                        } else {
+                            // Restrict unhooked auto-registration strictly to `JoinAs` (which still
+                            // enforces `join_proposal` OOB confirmation in `standard`/`relaxed`), so
+                            // arbitrary non-join subshells cannot create unverified attachments.
+                            if !matches!(&req.method, RpcMethod::JoinAs { .. }) {
+                                return Err(RpcError::new(
+                                    ErrorCode::NotFound,
+                                    format!(
+                                        "no active registered `{}` session `{native_sid}` for bang-shell auth; run `cyrd joinas <name> -- <desc>` first or restart the session to load hooks",
+                                        agent_id.harness
+                                    ),
+                                ));
+                            }
+                            // H3: Never auto-register over an existing `offline` membership before
+                            // `JoinAs` OOB authorization completes (otherwise `register_session`
+                            // would reactivate the offline membership prior to approval!).
+                            if self
+                                .store
+                                .has_offline_membership_by_native(&agent_id.harness, native_sid)
+                                .map_err(store_to_rpc_err)?
+                            {
+                                return Err(RpcError::new(
+                                    ErrorCode::Forbidden,
+                                    format!(
+                                        "offline membership for `{}` session `{native_sid}` cannot be reactivated via unhooked bang-shell auto-registration; resume the session with hooks loaded or join via `/callyard joinas`",
+                                        agent_id.harness
+                                    ),
+                                ));
+                            }
+                            if agent_id.root_pid <= 1
+                                || !self
+                                    .probe
+                                    .verify_harness_executable(agent_id.root_pid, &agent_id.harness)
+                            {
+                                return Err(RpcError::new(
+                                    ErrorCode::Forbidden,
+                                    format!(
+                                        "bang-shell auto-registration refused: unverified `{}` ancestor pid {}",
+                                        agent_id.harness, agent_id.root_pid
+                                    ),
+                                ));
+                            }
+                            let mut meta = serde_json::Map::new();
+                            meta.insert(
+                                "auth_origin".to_string(),
+                                serde_json::json!("bang_shell_session_auth"),
+                            );
+                            if let Some(start_ts) = self.probe.pid_start_time(agent_id.root_pid) {
+                                meta.insert(
+                                    "root_pid_start_time".to_string(),
+                                    serde_json::json!(start_ts),
+                                );
+                            }
+                            let reg = self
+                                .store
+                                .register_session(
+                                    &RegisterSessionParams {
+                                        harness: agent_id.harness.clone(),
+                                        profile_ns: "default".to_string(),
+                                        native_session_id: native_sid.to_string(),
+                                        root_pid: agent_id.root_pid,
+                                        harness_version: "unknown".to_string(),
+                                        sandbox_mode: "bang-shell-opt-in".to_string(),
+                                        permission_mode: "bang-shell-opt-in".to_string(),
+                                        cwd: agent_id.cwd.clone(),
+                                        git_branch: None,
+                                        model: None,
+                                        endpoint_meta: serde_json::Value::Object(meta),
+                                        start_source: Some("bang_shell_opt_in".to_string()),
+                                        derived_from_session_id: None,
+                                        now,
+                                    },
+                                    false,
+                                )
+                                .map_err(store_to_rpc_err)?;
+                            self.store
+                                .get_attachment(&reg.attachment_id)
+                                .map_err(store_to_rpc_err)?
+                                .ok_or_else(|| {
+                                    RpcError::new(
+                                        ErrorCode::StaleAttachment,
+                                        "bang-shell registered attachment missing",
+                                    )
+                                })?
                         }
-                        existing
                     } else {
-                        // Restrict unhooked auto-registration strictly to `JoinAs` (which still
-                        // enforces `join_proposal` OOB confirmation in `standard`/`relaxed`), so
-                        // arbitrary non-join subshells cannot create unverified attachments.
-                        if !matches!(&req.method, RpcMethod::JoinAs { .. }) {
+                        // Unique active-`root_pid` ancestry fallback ONLY for single-session-per-PID
+                        // CLI harnesses (`claude`, `codex`, `pi`, `omp`, `devin`) whose `!` subshell
+                        // omits a session-ID env var. Multi-session shared-process hosts (`agy`,
+                        // `opencode`) MUST always present a verified session ID (`H2`).
+                        if !matches!(
+                            agent_id.harness.as_str(),
+                            "claude" | "codex" | "pi" | "omp" | "devin"
+                        ) {
                             return Err(RpcError::new(
-                                ErrorCode::NotFound,
+                                ErrorCode::NotOperatorTerminal,
                                 format!(
-                                    "no active registered `{}` session `{native_sid}` for bang-shell auth; run `cyrd joinas <name> -- <desc>` first or restart the session to load hooks",
+                                    "bang-shell session auth requires a session ID environment variable inside multi-session harness `{}` (PID-only fallback is disabled)",
                                     agent_id.harness
                                 ),
                             ));
@@ -10209,48 +10299,72 @@ impl Broker {
                             || !self
                                 .probe
                                 .verify_harness_executable(agent_id.root_pid, &agent_id.harness)
+                            || !self.probe.is_pid_descendant_of(agent_id.root_pid, peer.pid)
                         {
                             return Err(RpcError::new(
-                                ErrorCode::Forbidden,
+                                ErrorCode::PeerPidMismatch,
                                 format!(
-                                    "bang-shell auto-registration refused: unverified `{}` ancestor pid {}",
-                                    agent_id.harness, agent_id.root_pid
+                                    "bang-shell peer pid {} lacks verified `{}` ancestor pid {}",
+                                    peer.pid, agent_id.harness, agent_id.root_pid
                                 ),
                             ));
                         }
-                        let reg = self
+                        match self
                             .store
-                            .register_session(
-                                &RegisterSessionParams {
-                                    harness: agent_id.harness.clone(),
-                                    profile_ns: "default".to_string(),
-                                    native_session_id: native_sid.to_string(),
-                                    root_pid: agent_id.root_pid,
-                                    harness_version: "unknown".to_string(),
-                                    sandbox_mode: "bang-shell-opt-in".to_string(),
-                                    permission_mode: "bang-shell-opt-in".to_string(),
-                                    cwd: agent_id.cwd.clone(),
-                                    git_branch: None,
-                                    model: None,
-                                    endpoint_meta: serde_json::json!({
-                                        "auth_origin": "bang_shell_session_auth",
-                                    }),
-                                    start_source: Some("bang_shell_opt_in".to_string()),
-                                    derived_from_session_id: None,
-                                    now,
-                                },
-                                false,
+                            .get_unique_active_attachment_by_root_pid(
+                                &agent_id.harness,
+                                agent_id.root_pid,
                             )
-                            .map_err(store_to_rpc_err)?;
-                        self.store
-                            .get_attachment(&reg.attachment_id)
                             .map_err(store_to_rpc_err)?
-                            .ok_or_else(|| {
-                                RpcError::new(
-                                    ErrorCode::StaleAttachment,
-                                    "bang-shell registered attachment missing",
-                                )
-                            })?
+                        {
+                            callyard_store::UniqueRootPidAttachment::Found {
+                                attachment,
+                                root_pid_start_time,
+                            } => {
+                                // H1: Fail closed unless BOTH recorded and live start times exist
+                                // and agree within ±2s (never skip PID-reuse protection on NULL).
+                                let Some(recorded_start) = root_pid_start_time else {
+                                    return Err(RpcError::new(
+                                        ErrorCode::PeerPidMismatch,
+                                        format!(
+                                            "bang-shell ancestor pid {} lacks recorded start time on active `{}` attachment (fail-closed against PID reuse)",
+                                            agent_id.root_pid, agent_id.harness
+                                        ),
+                                    ));
+                                };
+                                let live_start = self.probe.pid_start_time(agent_id.root_pid);
+                                if live_start
+                                    .is_none_or(|actual| (actual - recorded_start).abs() > 2)
+                                {
+                                    return Err(RpcError::new(
+                                        ErrorCode::PeerPidMismatch,
+                                        format!(
+                                            "bang-shell ancestor pid {} start time does not match active `{}` attachment (possible PID reuse)",
+                                            agent_id.root_pid, agent_id.harness
+                                        ),
+                                    ));
+                                }
+                                *attachment
+                            }
+                            callyard_store::UniqueRootPidAttachment::Ambiguous(count) => {
+                                return Err(RpcError::new(
+                                    ErrorCode::NotOperatorTerminal,
+                                    format!(
+                                        "bang-shell session auth is ambiguous: {count} active `{}` sessions share root_pid {} and no session ID environment variable was exposed; use `/callyard ...` or run from an outside terminal",
+                                        agent_id.harness, agent_id.root_pid
+                                    ),
+                                ));
+                            }
+                            callyard_store::UniqueRootPidAttachment::None => {
+                                return Err(RpcError::new(
+                                    ErrorCode::NotFound,
+                                    format!(
+                                        "no active registered `{}` session matches ancestor pid {} (and no session ID environment variable was exposed); join via `/callyard joinas ...` or restart the session to load hooks",
+                                        agent_id.harness, agent_id.root_pid
+                                    ),
+                                ));
+                            }
+                        }
                     };
                     if att.harness == "agy"
                         && let (Some(addr), Some(csrf)) = (

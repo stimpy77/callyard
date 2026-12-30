@@ -75,6 +75,39 @@ pub(crate) struct Cli {
     command: Option<Command>,
 }
 
+/// Friendly `--kind` alias for `--type` on `send` and `broadcast`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum SendKind {
+    Fyi,
+    Request,
+    Reply,
+}
+
+impl SendKind {
+    const fn to_type_u8(self) -> u8 {
+        match self {
+            Self::Fyi => 1,
+            Self::Request => 2,
+            Self::Reply => 3,
+        }
+    }
+}
+
+fn resolve_send_msg_type(
+    msg_type: Option<u8>,
+    kind: Option<SendKind>,
+) -> Result<MessageType, String> {
+    let code = match (msg_type, kind) {
+        (Some(n), None) => n,
+        (None, Some(k)) => k.to_type_u8(),
+        (None, None) => 1,
+        (Some(_), Some(_)) => {
+            return Err("cannot specify both `--type` and `--kind`".to_string());
+        }
+    };
+    MessageType::try_sendable(code).map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Subcommand)]
 enum ConfigCommand {
     /// List current broker configuration values.
@@ -224,10 +257,17 @@ pub(crate) enum Command {
         /// Message type: 1 (FYI), 2 (request), or 3 (reply). Types 4-6 are broker-only.
         #[arg(
             long = "type",
-            default_value_t = 1,
             value_parser = clap::value_parser!(u8).range(1..=3)
         )]
-        msg_type: u8,
+        msg_type: Option<u8>,
+        /// Friendly alias for `--type`: `fyi` (1), `request` (2), or `reply` (3).
+        #[arg(
+            long = "kind",
+            value_enum,
+            ignore_case = true,
+            conflicts_with = "msg_type"
+        )]
+        kind: Option<SendKind>,
         /// Preview resolved recipients, active/offline counts, broadcast status, and digest without sending.
         #[arg(long)]
         preview: bool,
@@ -235,6 +275,31 @@ pub(crate) enum Command {
         #[arg(long = "expected-digest")]
         expected_digest: Option<String>,
         #[arg(required = true)]
+        args: Vec<String>,
+    },
+    /// Broadcast a message to `@all` members (active and offline; alias for `send @all ...`).
+    Broadcast {
+        /// Message type: 1 (FYI), 2 (request), or 3 (reply). Types 4-6 are broker-only.
+        #[arg(
+            long = "type",
+            value_parser = clap::value_parser!(u8).range(1..=3)
+        )]
+        msg_type: Option<u8>,
+        /// Friendly alias for `--type`: `fyi` (1), `request` (2), or `reply` (3).
+        #[arg(
+            long = "kind",
+            value_enum,
+            ignore_case = true,
+            conflicts_with = "msg_type"
+        )]
+        kind: Option<SendKind>,
+        /// Preview resolved `@all` recipients, active/offline counts, and digest without sending.
+        #[arg(long)]
+        preview: bool,
+        /// Optional recipient digest from `--preview` to reject sends if membership changed.
+        #[arg(long = "expected-digest")]
+        expected_digest: Option<String>,
+        #[arg(required_unless_present = "preview")]
         args: Vec<String>,
     },
     /// Reply to a message, event, or `brb` notice by bare ID (e.g. `k7q`; quoted `"#k7q"` also accepted) (Milestone M2a).
@@ -2077,6 +2142,7 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
         },
         Command::Send {
             msg_type,
+            kind,
             preview,
             expected_digest,
             args,
@@ -2096,7 +2162,7 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
                 }
                 return execute_rpc(false, RpcMethod::PreviewRecipients { recipients }, stdout);
             }
-            let ty = match MessageType::try_sendable(*msg_type) {
+            let ty = match resolve_send_msg_type(*msg_type, *kind) {
                 Ok(t) => t,
                 Err(err) => {
                     let _ = writeln!(io::stderr(), "callyard: {err}");
@@ -2110,6 +2176,55 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            if let Some(dig) = expected_digest {
+                execute_rpc(
+                    true,
+                    RpcMethod::SendValidated {
+                        msg_type: ty,
+                        recipients,
+                        body,
+                        expected_recipient_digest: Some(dig.clone()),
+                    },
+                    stdout,
+                )
+            } else {
+                execute_rpc(
+                    true,
+                    RpcMethod::Send {
+                        msg_type: ty,
+                        recipients,
+                        body,
+                    },
+                    stdout,
+                )
+            }
+        }
+        Command::Broadcast {
+            msg_type,
+            kind,
+            preview,
+            expected_digest,
+            args,
+        } => {
+            let recipients = vec!["@all".to_string()];
+            if *preview {
+                return execute_rpc(false, RpcMethod::PreviewRecipients { recipients }, stdout);
+            }
+            let ty = match resolve_send_msg_type(*msg_type, *kind) {
+                Ok(t) => t,
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "callyard: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let body = args.join(" ");
+            if body.trim().is_empty() {
+                let _ = writeln!(
+                    io::stderr(),
+                    "callyard: broadcast requires a non-empty message body"
+                );
+                return ExitCode::from(2);
+            }
             if let Some(dig) = expected_digest {
                 execute_rpc(
                     true,
@@ -4840,7 +4955,7 @@ fn preprocess_freeform_args(raw: Vec<OsString>) -> Vec<OsString> {
     };
 
     let (value_flags, bool_flags): (&[&str], &[&str]) = match subcmd {
-        "send" => (&["--type", "--expected-digest"], &["--preview"]),
+        "send" | "broadcast" => (&["--type", "--kind", "--expected-digest"], &["--preview"]),
         "reply" => (&["--note"], &[]),
         "describe" => (&["--for", "--confirmation-id"], &[]),
         "pause" => (&["--confirmation-id"], &[]),
@@ -4876,6 +4991,14 @@ fn preprocess_freeform_args(raw: Vec<OsString>) -> Vec<OsString> {
                 flags.push(token.clone());
                 i += 1;
                 continue;
+            }
+            if bool_flags
+                .iter()
+                .any(|f| s.strip_prefix(f).is_some_and(|rest| rest.starts_with('=')))
+            {
+                // Preserve raw args so clap rejects malformed boolean flags like `--preview=true`
+                // instead of shifting them after `--` as a literal message body (`M2`).
+                return raw;
             }
             if value_flags.contains(&s) {
                 let Some(next) = raw.get(i + 1) else {
@@ -4988,6 +5111,7 @@ pub(crate) fn parse_agent_cli_to_rpc(argv: &[String]) -> Result<(bool, RpcMethod
         Command::Op { op_id } => Ok((false, RpcMethod::OpLookup { op_id })),
         Command::Send {
             msg_type,
+            kind,
             preview,
             expected_digest,
             args,
@@ -5000,8 +5124,45 @@ pub(crate) fn parse_agent_cli_to_rpc(argv: &[String]) -> Result<(bool, RpcMethod
                     .collect();
                 return Ok((false, RpcMethod::PreviewRecipients { recipients }));
             }
-            let ty = MessageType::try_sendable(msg_type).map_err(|e| e.to_string())?;
+            let ty = resolve_send_msg_type(msg_type, kind)?;
             let (recipients, body) = split_send_recipients_and_body(&args)?;
+            if let Some(dig) = expected_digest {
+                Ok((
+                    true,
+                    RpcMethod::SendValidated {
+                        msg_type: ty,
+                        recipients,
+                        body,
+                        expected_recipient_digest: Some(dig),
+                    },
+                ))
+            } else {
+                Ok((
+                    true,
+                    RpcMethod::Send {
+                        msg_type: ty,
+                        recipients,
+                        body,
+                    },
+                ))
+            }
+        }
+        Command::Broadcast {
+            msg_type,
+            kind,
+            preview,
+            expected_digest,
+            args,
+        } => {
+            let recipients = vec!["@all".to_string()];
+            if preview {
+                return Ok((false, RpcMethod::PreviewRecipients { recipients }));
+            }
+            let ty = resolve_send_msg_type(msg_type, kind)?;
+            let body = args.join(" ");
+            if body.trim().is_empty() {
+                return Err("broadcast requires a non-empty message body".to_string());
+            }
             if let Some(dig) = expected_digest {
                 Ok((
                     true,
@@ -5423,8 +5584,16 @@ mod tests {
         let send_plain =
             parse_cli(["callyard", "send", "@a", "- fixed the bug"]).expect("send leading hyphen");
         match send_plain.command {
-            Some(Command::Send { msg_type, args, .. }) => {
-                assert_eq!(msg_type, 1);
+            Some(Command::Send {
+                msg_type,
+                kind,
+                args,
+                ..
+            }) => {
+                assert_eq!(
+                    resolve_send_msg_type(msg_type, kind).expect("msg type"),
+                    MessageType::Fyi
+                );
                 assert_eq!(args, vec!["@a", "- fixed the bug"]);
             }
             other => panic!("unexpected command: {other:?}"),
@@ -5434,8 +5603,16 @@ mod tests {
         let send_typed = parse_cli(["callyard", "send", "@a", "--type", "2", "- check auth"])
             .expect("send recipient before --type with leading hyphen");
         match send_typed.command {
-            Some(Command::Send { msg_type, args, .. }) => {
-                assert_eq!(msg_type, 2);
+            Some(Command::Send {
+                msg_type,
+                kind,
+                args,
+                ..
+            }) => {
+                assert_eq!(
+                    resolve_send_msg_type(msg_type, kind).expect("msg type"),
+                    MessageType::Request
+                );
                 assert_eq!(args, vec!["@a", "- check auth"]);
             }
             other => panic!("unexpected command: {other:?}"),
@@ -5445,9 +5622,106 @@ mod tests {
         let send_escaped = parse_cli(["callyard", "send", "@a", "--", "--type", "4"])
             .expect("send escaped --type");
         match send_escaped.command {
-            Some(Command::Send { msg_type, args, .. }) => {
-                assert_eq!(msg_type, 1);
+            Some(Command::Send {
+                msg_type,
+                kind,
+                args,
+                ..
+            }) => {
+                assert_eq!(
+                    resolve_send_msg_type(msg_type, kind).expect("msg type"),
+                    MessageType::Fyi
+                );
                 assert_eq!(args, vec!["@a", "--type", "4"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // `--kind` alias (trailing OR leading, case-insensitive) and `broadcast` subcommand
+        let (_, rpc_send_kind) = parse_agent_cli_to_rpc(&[
+            "send".to_string(),
+            "@peer-participant".to_string(),
+            "wassup do stuff".to_string(),
+            "--kind".to_string(),
+            "request".to_string(),
+        ])
+        .expect("send with trailing --kind request");
+        assert!(matches!(
+            rpc_send_kind,
+            RpcMethod::Send {
+                msg_type: MessageType::Request,
+                ref recipients,
+                ref body,
+            } if recipients == &vec!["@peer-participant".to_string()] && body == "wassup do stuff"
+        ));
+
+        let (_, rpc_broadcast) =
+            parse_agent_cli_to_rpc(&["broadcast".to_string(), "blah blah".to_string()])
+                .expect("broadcast fyi");
+        assert!(matches!(
+            rpc_broadcast,
+            RpcMethod::Send {
+                msg_type: MessageType::Fyi,
+                ref recipients,
+                ref body,
+            } if recipients == &vec!["@all".to_string()] && body == "blah blah"
+        ));
+
+        let (_, rpc_broadcast_req) = parse_agent_cli_to_rpc(&[
+            "broadcast".to_string(),
+            "@alpha please check".to_string(),
+            "--kind=Request".to_string(),
+        ])
+        .expect("broadcast with --kind=Request");
+        assert!(matches!(
+            rpc_broadcast_req,
+            RpcMethod::Send {
+                msg_type: MessageType::Request,
+                ref recipients,
+                ref body,
+            } if recipients == &vec!["@all".to_string()] && body == "@alpha please check"
+        ));
+
+        let (mutating, rpc_broadcast_preview) =
+            parse_agent_cli_to_rpc(&["broadcast".to_string(), "--preview".to_string()])
+                .expect("broadcast --preview");
+        assert!(!mutating);
+        assert!(matches!(
+            rpc_broadcast_preview,
+            RpcMethod::PreviewRecipients { ref recipients } if recipients == &vec!["@all".to_string()]
+        ));
+
+        // Conflicting `--type` and `--kind` MUST be rejected!
+        assert!(
+            parse_cli([
+                "callyard", "send", "@a", "--type", "2", "--kind", "fyi", "hi"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_cli([
+                "callyard",
+                "broadcast",
+                "--type",
+                "1",
+                "--kind",
+                "request",
+                "hi"
+            ])
+            .is_err()
+        );
+
+        // Malformed boolean flags like `--preview=true` before `--` MUST be rejected rather than
+        // being shifted behind `--` and sent as literal message text (`M2`)!
+        assert!(parse_cli(["callyard", "broadcast", "--preview=true"]).is_err());
+        assert!(parse_cli(["callyard", "send", "@a", "--preview=true"]).is_err());
+        // Explicit `--` still allows literal `--preview=true` in a message body.
+        let escaped_preview =
+            parse_cli(["callyard", "broadcast", "--", "--preview=true"]).expect("escaped preview");
+        match escaped_preview.command {
+            Some(Command::Broadcast { preview, args, .. }) => {
+                assert!(!preview);
+                assert_eq!(args, vec!["--preview=true"]);
             }
             other => panic!("unexpected command: {other:?}"),
         }

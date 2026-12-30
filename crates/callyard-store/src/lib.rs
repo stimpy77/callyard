@@ -34,5 +34,5 @@ pub use store::{
     DEFAULT_IDEMPOTENCY_TTL_SECS, DeliveryLane, DeliveryRecord, IdempotentOutcome, InboxPage,
     JoinedOutcome, MembershipRecord, PauseOutcome, RateLimitPolicy, RecordedReply, RecoveryReport,
     RegisterSessionParams, RegisteredAttachment, ResumeOutcome, SessionEndOutcome,
-    ShownMessageRecord, Store, TicketConsumeResult,
+    ShownMessageRecord, Store, TicketConsumeResult, UniqueRootPidAttachment,
 };

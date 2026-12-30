@@ -206,6 +206,21 @@ pub struct AttachmentRecord {
     pub active: bool,
 }
 
+/// Result of resolving an already-registered active attachment strictly by `(harness, root_pid)`
+/// for opt-in `auth.bang-shell-session-auth` when a harness `!` subshell omits its session-ID env var.
+#[derive(Debug, Clone)]
+pub enum UniqueRootPidAttachment {
+    /// Exactly one active attachment matches `(harness, root_pid)`.
+    Found {
+        attachment: Box<AttachmentRecord>,
+        root_pid_start_time: Option<i64>,
+    },
+    /// No active attachment matches `(harness, root_pid)`.
+    None,
+    /// Multiple active attachments share `(harness, root_pid)` (e.g., a multi-session server).
+    Ambiguous(usize),
+}
+
 /// Stored membership record for a conversation epoch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MembershipRecord {
@@ -1538,6 +1553,74 @@ impl Store {
         )
         .optional()
         .map_err(StoreError::from)
+    }
+
+    /// Resolves an already-registered active attachment strictly by `(harness, root_pid)` for
+    /// opt-in `auth.bang-shell-session-auth` when a `!` subshell does not inherit a session-ID
+    /// environment variable. Fails closed (`None` / `Ambiguous(n)`) unless strictly one active
+    /// attachment matches.
+    pub fn get_unique_active_attachment_by_root_pid(
+        &self,
+        harness: &str,
+        root_pid: u32,
+    ) -> Result<UniqueRootPidAttachment, StoreError> {
+        if root_pid <= 1 {
+            return Ok(UniqueRootPidAttachment::None);
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT a.attachment_id, a.conversation_id, c.native_id, a.attachment_gen,
+                    a.auth_cap_hash, a.plugin_cap_hash, a.root_pid, a.harness, a.harness_version,
+                    a.sandbox_mode, a.permission_mode, c.cwd, a.endpoint_meta_json, a.active,
+                    a.root_pid_start_time
+             FROM attachments a
+             JOIN conversations c ON c.conversation_id = a.conversation_id
+             WHERE c.harness = ?1 AND a.root_pid = ?2 AND a.active = 1
+             ORDER BY a.attachment_gen DESC",
+        )?;
+        let rows = stmt.query_map(params![harness, i64::from(root_pid)], |r| {
+            let att = row_to_attachment(r)?;
+            let start_time: Option<i64> = r.get(14)?;
+            Ok((att, start_time))
+        })?;
+        let mut found = Vec::new();
+        for row in rows {
+            found.push(row?);
+        }
+        match found.len() {
+            0 => Ok(UniqueRootPidAttachment::None),
+            1 => {
+                let (attachment, root_pid_start_time) = found.remove(0);
+                Ok(UniqueRootPidAttachment::Found {
+                    attachment: Box::new(attachment),
+                    root_pid_start_time,
+                })
+            }
+            n => Ok(UniqueRootPidAttachment::Ambiguous(n)),
+        }
+    }
+
+    /// Returns `true` if `(harness, native_session_id)` already has an `offline` membership row,
+    /// so unhooked bang-shell auto-registration cannot prematurely reactivate an offline member
+    /// before `JoinAs` OOB authorization completes (`H3`).
+    pub fn has_offline_membership_by_native(
+        &self,
+        harness: &str,
+        native_session_id: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1
+                 FROM memberships m
+                 JOIN conversations c ON c.conversation_id = m.conversation_id
+                 WHERE c.harness = ?1 AND c.native_id = ?2 AND m.status = 'offline'
+                 LIMIT 1",
+                params![harness, native_session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
     }
 
     /// Looks up the active attachment for a conversation by either `conversation_id` OR `native_id`.

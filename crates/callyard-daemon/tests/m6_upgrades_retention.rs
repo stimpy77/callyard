@@ -226,9 +226,9 @@ fn m6_migration_interrupted_upgrade_preserves_all_delivery_states_and_n_minus_1_
             "PRAGMA foreign_keys = OFF;
              CREATE TABLE attachments_v5 AS SELECT
                  attachment_id, conversation_id, attachment_gen, auth_cap_hash, plugin_cap_hash,
-                 root_pid, harness, harness_version, sandbox_mode, permission_mode,
-                 host_kind, host_instance, host_surface, state, endpoint_meta_json,
-                 active, created_at, updated_at
+                 root_pid, root_pid_start_time, harness, harness_version, sandbox_mode,
+                 permission_mode, host_kind, host_instance, host_surface, os_window_meta_json,
+                 state, endpoint_meta_json, active, created_at, updated_at
              FROM attachments;
              DROP TABLE attachments;
              CREATE TABLE attachments (
@@ -238,6 +238,7 @@ fn m6_migration_interrupted_upgrade_preserves_all_delivery_states_and_n_minus_1_
                  auth_cap_hash TEXT NOT NULL,
                  plugin_cap_hash TEXT,
                  root_pid INTEGER NOT NULL,
+                 root_pid_start_time INTEGER,
                  harness TEXT NOT NULL,
                  harness_version TEXT NOT NULL,
                  sandbox_mode TEXT NOT NULL,
@@ -245,6 +246,7 @@ fn m6_migration_interrupted_upgrade_preserves_all_delivery_states_and_n_minus_1_
                  host_kind TEXT NOT NULL DEFAULT 'plain',
                  host_instance TEXT,
                  host_surface TEXT,
+                 os_window_meta_json TEXT NOT NULL DEFAULT '{}',
                  state TEXT NOT NULL CHECK (state IN ('working', 'idle', 'waiting_approval', 'detached')),
                  endpoint_meta_json TEXT NOT NULL DEFAULT '{}',
                  active INTEGER NOT NULL DEFAULT 1,
@@ -867,6 +869,7 @@ fn bang_shell_session_auth_defaults_strict_with_guidance_and_supports_bounded_ho
             root_pid: agy_root_pid,
             native_session_id: Some("conv-bang-1".to_string()),
             is_subagent: false,
+            env_readable: true,
             cwd: "/tmp/callyard".to_string(),
             agy_ls_address: None,
             agy_csrf_token: None,
@@ -879,6 +882,7 @@ fn bang_shell_session_auth_defaults_strict_with_guidance_and_supports_bounded_ho
             root_pid: agy_root_pid,
             native_session_id: Some("conv-sub-1".to_string()),
             is_subagent: true,
+            env_readable: true,
             cwd: "/tmp/callyard".to_string(),
             agy_ls_address: None,
             agy_csrf_token: None,
@@ -891,6 +895,7 @@ fn bang_shell_session_auth_defaults_strict_with_guidance_and_supports_bounded_ho
             root_pid: 3000,
             native_session_id: Some("conv-bang-1".to_string()),
             is_subagent: false,
+            env_readable: true,
             cwd: "/tmp/callyard".to_string(),
             agy_ls_address: None,
             agy_csrf_token: None,
@@ -1182,6 +1187,637 @@ fn bang_shell_session_auth_defaults_strict_with_guidance_and_supports_bounded_ho
     );
     assert_eq!(
         blocked_again.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::NotOperatorTerminal)
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bang_shell_root_pid_fallback_resolves_unique_session_and_rejects_ambiguous_reused_or_unregistered()
+ {
+    use callyard_daemon::PeerAgentIdentity;
+    use callyard_store::RegisterSessionParams;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    struct FallbackProbe {
+        op_pid: u32,
+        identities: Mutex<HashMap<u32, PeerAgentIdentity>>,
+        descendants: Mutex<Vec<(u32, u32)>>,
+        start_times: Mutex<HashMap<u32, i64>>,
+    }
+
+    impl OperatorProbe for FallbackProbe {
+        fn check_current_process(&self) -> OperatorTerminalVerdict {
+            OperatorTerminalVerdict::allowed(100, "/dev/ttys001")
+        }
+        fn check_peer_pid(&self, pid: u32) -> OperatorTerminalVerdict {
+            if pid == self.op_pid {
+                OperatorTerminalVerdict::allowed(100, "/dev/ttys001")
+            } else {
+                OperatorTerminalVerdict::denied(100, "agent process ancestor")
+            }
+        }
+        fn is_pid_descendant_of(&self, ancestor_pid: u32, descendant_pid: u32) -> bool {
+            ancestor_pid == descendant_pid
+                || self
+                    .descendants
+                    .lock()
+                    .unwrap()
+                    .contains(&(ancestor_pid, descendant_pid))
+        }
+        fn verify_harness_executable(&self, pid: u32, _harness: &str) -> bool {
+            pid > 1
+        }
+        fn is_self_callyard_binary(&self, _pid: u32) -> bool {
+            true
+        }
+        fn is_pid_alive(&self, _pid: u32) -> bool {
+            true
+        }
+        fn pid_start_time(&self, pid: u32) -> Option<i64> {
+            self.start_times.lock().unwrap().get(&pid).copied()
+        }
+        fn inspect_peer_agent_identity(&self, pid: u32) -> Option<PeerAgentIdentity> {
+            self.identities.lock().unwrap().get(&pid).cloned()
+        }
+    }
+
+    let store = Arc::new(Store::open_in_memory().expect("store"));
+    let now = 1_800_000_000;
+    let op_pid = 1001;
+    let claude_root = 4000;
+    let claude_bang = 4001;
+    let claude_unreadable_bang = 4002;
+    let claude_no_start_root = 4100;
+    let claude_no_start_bang = 4101;
+    let shared_oc_root = 5000;
+    let shared_oc_bang = 5001;
+    let unreg_pi_root = 6000;
+    let unreg_pi_bang = 6001;
+    let agy_no_sid_root = 7000;
+    let agy_no_sid_bang = 7001;
+    let offline_revive_root = 8000;
+    let offline_revive_bang = 8001;
+    let ambig_claude_root = 9000;
+    let ambig_claude_bang = 9001;
+
+    // Register & join ONE active Claude session under `claude_root` with recorded start time.
+    let reg_claude = store
+        .register_session(
+            &RegisterSessionParams {
+                harness: "claude".to_string(),
+                profile_ns: "default".to_string(),
+                native_session_id: "claude-sid-1".to_string(),
+                root_pid: claude_root,
+                harness_version: "2.1.358".to_string(),
+                sandbox_mode: "default".to_string(),
+                permission_mode: "default".to_string(),
+                cwd: "/tmp/work".to_string(),
+                git_branch: None,
+                model: None,
+                endpoint_meta: serde_json::json!({ "root_pid_start_time": 1_799_999_000 }),
+                start_source: None,
+                derived_from_session_id: None,
+                now,
+            },
+            true,
+        )
+        .expect("register claude");
+    store
+        .join_conversation(
+            &reg_claude.conversation_id,
+            "claudie",
+            "claude worker",
+            false,
+            now + 1,
+        )
+        .expect("join claude");
+
+    // Register a second active peer `@codie` to receive mail from `!cyrd send` / `!cyrd broadcast`.
+    let reg_peer = store
+        .register_session(
+            &RegisterSessionParams {
+                harness: "codex".to_string(),
+                profile_ns: "default".to_string(),
+                native_session_id: "codex-sid-1".to_string(),
+                root_pid: 4500,
+                harness_version: "0.180.0".to_string(),
+                sandbox_mode: "default".to_string(),
+                permission_mode: "default".to_string(),
+                cwd: "/tmp/work".to_string(),
+                git_branch: None,
+                model: None,
+                endpoint_meta: serde_json::json!({}),
+                start_source: None,
+                derived_from_session_id: None,
+                now,
+            },
+            true,
+        )
+        .expect("register codex");
+    store
+        .join_conversation(
+            &reg_peer.conversation_id,
+            "codie",
+            "codex worker",
+            false,
+            now + 1,
+        )
+        .expect("join codex");
+
+    // Register ONE active OpenCode session under `shared_oc_root`: even with only 1 registered
+    // session, `opencode` is a multi-session server host so PID-only fallback MUST fail closed (`H2`).
+    {
+        let reg = store
+            .register_session(
+                &RegisterSessionParams {
+                    harness: "opencode".to_string(),
+                    profile_ns: "default".to_string(),
+                    native_session_id: "oc-sid-1".to_string(),
+                    root_pid: shared_oc_root,
+                    harness_version: "2.6.3".to_string(),
+                    sandbox_mode: "default".to_string(),
+                    permission_mode: "default".to_string(),
+                    cwd: "/tmp/work".to_string(),
+                    git_branch: None,
+                    model: None,
+                    endpoint_meta: serde_json::json!({ "root_pid_start_time": 1_799_999_000 }),
+                    start_source: None,
+                    derived_from_session_id: None,
+                    now,
+                },
+                true,
+            )
+            .expect("register opencode");
+        store
+            .join_conversation(
+                &reg.conversation_id,
+                "oc-one",
+                "opencode worker",
+                false,
+                now + 1,
+            )
+            .expect("join opencode");
+    }
+
+    // Register ONE active Claude session WITHOUT `root_pid_start_time` (H1 fail-closed check).
+    {
+        let reg = store
+            .register_session(
+                &RegisterSessionParams {
+                    harness: "claude".to_string(),
+                    profile_ns: "default".to_string(),
+                    native_session_id: "claude-no-start".to_string(),
+                    root_pid: claude_no_start_root,
+                    harness_version: "2.1.358".to_string(),
+                    sandbox_mode: "default".to_string(),
+                    permission_mode: "default".to_string(),
+                    cwd: "/tmp/work".to_string(),
+                    git_branch: None,
+                    model: None,
+                    endpoint_meta: serde_json::json!({}),
+                    start_source: None,
+                    derived_from_session_id: None,
+                    now,
+                },
+                true,
+            )
+            .expect("register claude no start");
+        store
+            .join_conversation(
+                &reg.conversation_id,
+                "nostart",
+                "claude no start",
+                false,
+                now + 1,
+            )
+            .expect("join no start");
+    }
+
+    // Register TWO active Claude sessions sharing the SAME `root_pid` (Ambiguous check).
+    for sid in ["cl-ambig-1", "cl-ambig-2"] {
+        let reg = store
+            .register_session(
+                &RegisterSessionParams {
+                    harness: "claude".to_string(),
+                    profile_ns: "default".to_string(),
+                    native_session_id: sid.to_string(),
+                    root_pid: ambig_claude_root,
+                    harness_version: "2.1.358".to_string(),
+                    sandbox_mode: "default".to_string(),
+                    permission_mode: "default".to_string(),
+                    cwd: "/tmp/work".to_string(),
+                    git_branch: None,
+                    model: None,
+                    endpoint_meta: serde_json::json!({ "root_pid_start_time": 1_799_999_000 }),
+                    start_source: None,
+                    derived_from_session_id: None,
+                    now,
+                },
+                true,
+            )
+            .expect("register ambig claude");
+        store
+            .join_conversation(&reg.conversation_id, sid, "ambig claude", false, now + 1)
+            .expect("join ambig claude");
+    }
+
+    // Register, join, then end a Claude session so it has an `offline` membership (`H3`).
+    {
+        let reg = store
+            .register_session(
+                &RegisterSessionParams {
+                    harness: "claude".to_string(),
+                    profile_ns: "default".to_string(),
+                    native_session_id: "claude-offline-sid".to_string(),
+                    root_pid: 8099,
+                    harness_version: "2.1.358".to_string(),
+                    sandbox_mode: "default".to_string(),
+                    permission_mode: "default".to_string(),
+                    cwd: "/tmp/work".to_string(),
+                    git_branch: None,
+                    model: None,
+                    endpoint_meta: serde_json::json!({ "root_pid_start_time": 1_799_999_000 }),
+                    start_source: None,
+                    derived_from_session_id: None,
+                    now,
+                },
+                true,
+            )
+            .expect("register offline claude");
+        store
+            .join_conversation(
+                &reg.conversation_id,
+                "dormant",
+                "offline worker",
+                false,
+                now + 1,
+            )
+            .expect("join dormant");
+        store
+            .record_session_end("claude", "claude-offline-sid", "exit", 8099, now + 2)
+            .expect("end dormant");
+    }
+
+    let mut ids = HashMap::new();
+    ids.insert(
+        claude_bang,
+        PeerAgentIdentity {
+            harness: "claude".to_string(),
+            root_pid: claude_root,
+            native_session_id: None,
+            is_subagent: false,
+            env_readable: true,
+            cwd: "/tmp/work".to_string(),
+            agy_ls_address: None,
+            agy_csrf_token: None,
+        },
+    );
+    ids.insert(
+        shared_oc_bang,
+        PeerAgentIdentity {
+            harness: "opencode".to_string(),
+            root_pid: shared_oc_root,
+            native_session_id: None,
+            is_subagent: false,
+            env_readable: true,
+            cwd: "/tmp/work".to_string(),
+            agy_ls_address: None,
+            agy_csrf_token: None,
+        },
+    );
+    ids.insert(
+        unreg_pi_bang,
+        PeerAgentIdentity {
+            harness: "pi".to_string(),
+            root_pid: unreg_pi_root,
+            native_session_id: None,
+            is_subagent: false,
+            env_readable: true,
+            cwd: "/tmp/work".to_string(),
+            agy_ls_address: None,
+            agy_csrf_token: None,
+        },
+    );
+    ids.insert(
+        agy_no_sid_bang,
+        PeerAgentIdentity {
+            harness: "agy".to_string(),
+            root_pid: agy_no_sid_root,
+            native_session_id: None,
+            is_subagent: false,
+            env_readable: true,
+            cwd: "/tmp/work".to_string(),
+            agy_ls_address: None,
+            agy_csrf_token: None,
+        },
+    );
+    ids.insert(
+        claude_unreadable_bang,
+        PeerAgentIdentity {
+            harness: "claude".to_string(),
+            root_pid: claude_root,
+            native_session_id: None,
+            is_subagent: false,
+            env_readable: false,
+            cwd: "/tmp/work".to_string(),
+            agy_ls_address: None,
+            agy_csrf_token: None,
+        },
+    );
+    ids.insert(
+        claude_no_start_bang,
+        PeerAgentIdentity {
+            harness: "claude".to_string(),
+            root_pid: claude_no_start_root,
+            native_session_id: None,
+            is_subagent: false,
+            env_readable: true,
+            cwd: "/tmp/work".to_string(),
+            agy_ls_address: None,
+            agy_csrf_token: None,
+        },
+    );
+    ids.insert(
+        ambig_claude_bang,
+        PeerAgentIdentity {
+            harness: "claude".to_string(),
+            root_pid: ambig_claude_root,
+            native_session_id: None,
+            is_subagent: false,
+            env_readable: true,
+            cwd: "/tmp/work".to_string(),
+            agy_ls_address: None,
+            agy_csrf_token: None,
+        },
+    );
+    ids.insert(
+        offline_revive_bang,
+        PeerAgentIdentity {
+            harness: "claude".to_string(),
+            root_pid: offline_revive_root,
+            native_session_id: Some("claude-offline-sid".to_string()),
+            is_subagent: false,
+            env_readable: true,
+            cwd: "/tmp/work".to_string(),
+            agy_ls_address: None,
+            agy_csrf_token: None,
+        },
+    );
+
+    let mut starts = HashMap::new();
+    starts.insert(claude_root, 1_799_999_001); // within ±2s tolerance
+    starts.insert(claude_no_start_root, 1_799_999_001);
+    starts.insert(shared_oc_root, 1_799_999_001);
+    starts.insert(ambig_claude_root, 1_799_999_001);
+    starts.insert(offline_revive_root, 1_799_999_500);
+
+    let probe = Arc::new(FallbackProbe {
+        op_pid,
+        identities: Mutex::new(ids),
+        descendants: Mutex::new(vec![
+            (claude_root, claude_bang),
+            (claude_root, claude_unreadable_bang),
+            (claude_no_start_root, claude_no_start_bang),
+            (shared_oc_root, shared_oc_bang),
+            (ambig_claude_root, ambig_claude_bang),
+            (unreg_pi_root, unreg_pi_bang),
+            (agy_no_sid_root, agy_no_sid_bang),
+            (offline_revive_root, offline_revive_bang),
+        ]),
+        start_times: Mutex::new(starts),
+    });
+
+    let broker = Broker::new(
+        Arc::clone(&store),
+        BrokerConfig {
+            clock: Arc::new(FixedClock::new(now + 10)),
+            operator_probe: Arc::clone(&probe) as Arc<dyn OperatorProbe>,
+            ..BrokerConfig::default()
+        },
+    )
+    .expect("broker");
+
+    let uid = callyard_daemon::current_euid();
+    let op_peer = PeerCreds::new(uid, op_pid);
+
+    // Enable `auth.bang-shell-session-auth` via operator OOB confirmation.
+    let enable_req = broker.handle_request_on(
+        SocketChannel::Broker,
+        op_peer,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::ConfigSetBangShellAuth {
+                enabled: true,
+                confirmation_id: None,
+            },
+        ),
+    );
+    let cfm_id = enable_req
+        .error
+        .as_ref()
+        .and_then(|e| e.confirmation.as_ref())
+        .map(|c| c.confirmation_id.clone())
+        .expect("OOB confirmation");
+    let _ = broker
+        .handle_request_on(
+            SocketChannel::Broker,
+            op_peer,
+            &RpcRequest::new(
+                None,
+                CallerClaim::default(),
+                RpcMethod::Confirm {
+                    confirmation_id: cfm_id.clone(),
+                },
+            ),
+        )
+        .into_result()
+        .expect("confirm");
+    let _ = broker
+        .handle_request_on(
+            SocketChannel::Broker,
+            op_peer,
+            &RpcRequest::new(
+                None,
+                CallerClaim::default(),
+                RpcMethod::ConfigSetBangShellAuth {
+                    enabled: true,
+                    confirmation_id: Some(cfm_id),
+                },
+            ),
+        )
+        .into_result()
+        .expect("enable bang-shell auth");
+
+    // 1. Unique registered Claude session with NO env session ID can send peer mail as `@claudie`!
+    let send_res = broker
+        .handle_request_on(
+            SocketChannel::Broker,
+            PeerCreds::new(uid, claude_bang),
+            &RpcRequest::new(
+                Some("op-bang-send-1".to_string()),
+                CallerClaim::default(),
+                RpcMethod::Send {
+                    msg_type: callyard_protocol::MessageType::Request,
+                    recipients: vec!["@codie".to_string()],
+                    body: "wassup do stuff".to_string(),
+                },
+            ),
+        )
+        .into_result()
+        .expect("unique root_pid fallback must allow speaking-session Send");
+    match send_res {
+        RpcResult::MessageSent {
+            sender_name,
+            recipients,
+            ..
+        } => {
+            assert_eq!(sender_name, "claudie");
+            assert_eq!(recipients, vec!["codie".to_string()]);
+        }
+        other => panic!("unexpected Send result: {other:?}"),
+    }
+
+    // Operator-only commands remain strictly blocked!
+    let purge_err = broker.handle_request_on(
+        SocketChannel::Broker,
+        PeerCreds::new(uid, claude_bang),
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::Purge {
+                older_than_days: Some(30),
+                include_gone: false,
+                confirmation_id: None,
+            },
+        ),
+    );
+    assert_eq!(
+        purge_err.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::NotOperatorTerminal)
+    );
+
+    // 2. PID reuse (start_time drift > 2s) fails closed with `PeerPidMismatch`!
+    probe
+        .start_times
+        .lock()
+        .unwrap()
+        .insert(claude_root, 1_800_005_000);
+    let reused_err = broker.handle_request_on(
+        SocketChannel::Broker,
+        PeerCreds::new(uid, claude_bang),
+        &RpcRequest::new(None, CallerClaim::default(), RpcMethod::List),
+    );
+    assert_eq!(
+        reused_err.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::PeerPidMismatch)
+    );
+
+    // 3. Shared multi-session PID (2 active Claude attachments) fails closed as ambiguous!
+    let ambig_err = broker.handle_request_on(
+        SocketChannel::Broker,
+        PeerCreds::new(uid, ambig_claude_bang),
+        &RpcRequest::new(None, CallerClaim::default(), RpcMethod::List),
+    );
+    let ambig = ambig_err.error.expect("shared root_pid must fail closed");
+    assert_eq!(ambig.code, ErrorCode::NotOperatorTerminal);
+    assert!(ambig.message.contains("ambiguous"));
+
+    // 3b. H2: Multi-session host `opencode` (even with only 1 registered session!) fails closed!
+    let oc_err = broker.handle_request_on(
+        SocketChannel::Broker,
+        PeerCreds::new(uid, shared_oc_bang),
+        &RpcRequest::new(None, CallerClaim::default(), RpcMethod::List),
+    );
+    assert_eq!(
+        oc_err.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::NotOperatorTerminal)
+    );
+
+    // 3c. H1: Missing recorded `root_pid_start_time` fails closed (`PeerPidMismatch`)!
+    let no_start_err = broker.handle_request_on(
+        SocketChannel::Broker,
+        PeerCreds::new(uid, claude_no_start_bang),
+        &RpcRequest::new(None, CallerClaim::default(), RpcMethod::List),
+    );
+    assert_eq!(
+        no_start_err.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::PeerPidMismatch)
+    );
+
+    // 3d. H2: Unreadable peer env fails closed (`Forbidden`)!
+    let unreadable_err = broker.handle_request_on(
+        SocketChannel::Broker,
+        PeerCreds::new(uid, claude_unreadable_bang),
+        &RpcRequest::new(None, CallerClaim::default(), RpcMethod::List),
+    );
+    assert_eq!(
+        unreadable_err.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::Forbidden)
+    );
+
+    // 3e. H3: Unhooked bang-shell `JoinAs` for an existing `offline` membership MUST NOT
+    //     reactivate that membership before OOB approval!
+    let revive_err = broker.handle_request_on(
+        SocketChannel::Broker,
+        PeerCreds::new(uid, offline_revive_bang),
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::JoinAs {
+                name: Some("dormant".to_string()),
+                target_session: None,
+                reclaim: false,
+                description: "attempt revive".to_string(),
+                confirmation_id: None,
+            },
+        ),
+    );
+    assert_eq!(
+        revive_err.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::Forbidden)
+    );
+    let members = store.list_members().expect("list members");
+    let dormant = members
+        .iter()
+        .find(|m| m.name == "dormant")
+        .expect("dormant member still listed");
+    assert_eq!(
+        dormant.status, "offline",
+        "H3: rejected bang-shell auto-registration must leave dormant membership offline"
+    );
+
+    // 4. Unregistered root_pid fails closed (`NotFound`) and NEVER auto-registers even for `JoinAs`!
+    let unreg_err = broker.handle_request_on(
+        SocketChannel::Broker,
+        PeerCreds::new(uid, unreg_pi_bang),
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::JoinAs {
+                name: Some("rogue".to_string()),
+                target_session: None,
+                reclaim: false,
+                description: "unregistered".to_string(),
+                confirmation_id: None,
+            },
+        ),
+    );
+    assert_eq!(
+        unreg_err.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::NotFound)
+    );
+
+    // 5. `agy` without `ANTIGRAVITY_CONVERSATION_ID` ALWAYS fails closed (never uses PID fallback).
+    let agy_err = broker.handle_request_on(
+        SocketChannel::Broker,
+        PeerCreds::new(uid, agy_no_sid_bang),
+        &RpcRequest::new(None, CallerClaim::default(), RpcMethod::List),
+    );
+    assert_eq!(
+        agy_err.error.as_ref().map(|e| e.code),
         Some(ErrorCode::NotOperatorTerminal)
     );
 }

@@ -245,6 +245,10 @@ pub struct PeerAgentIdentity {
     pub root_pid: u32,
     pub native_session_id: Option<String>,
     pub is_subagent: bool,
+    /// `true` only when the peer's kernel OS environment was successfully read; bang-shell auth
+    /// MUST fail closed when `false` so unreadable environments can never bypass subagent checks
+    /// or fall into PID-only authentication (`H2`).
+    pub env_readable: bool,
     pub cwd: String,
     pub agy_ls_address: Option<String>,
     pub agy_csrf_token: Option<String>,
@@ -1563,38 +1567,26 @@ pub(crate) fn parse_kern_procargs2_env_map(
 
 /// Inspects `pid`'s kernel process ancestry and OS environment to identify a genuine coding-agent
 /// harness ancestor and its session metadata (never trusting CLI flags or self-reported claims).
-pub fn inspect_pid_agent_identity(pid: u32) -> Option<PeerAgentIdentity> {
-    let nodes = collect_ancestry_nodes(pid).ok()?;
-    let env_map = read_pid_env_map(pid).unwrap_or_default();
-
-    // Walk from immediate parent upward to locate the closest verified harness root binary.
-    let mut matched_harness: Option<(String, u32)> = None;
-    for node in nodes.iter().skip(1) {
-        for candidate in ["agy", "claude", "codex", "devin", "omp", "pi", "opencode"] {
-            if verify_pid_harness_executable(node.pid, candidate) {
-                // Disambiguate `omp` vs `pi` via `OMP_BASH_SESSION` when both share node runtime.
-                let canonical = if candidate == "pi" && env_map.contains_key("OMP_BASH_SESSION") {
-                    "omp"
-                } else {
-                    candidate
-                };
-                matched_harness = Some((canonical.to_string(), node.pid));
-                break;
-            }
-        }
-        if matched_harness.is_some() {
-            break;
-        }
-    }
-
-    let (harness, root_pid) = matched_harness?;
+fn extract_harness_env_identity(
+    harness: &str,
+    env_map: &std::collections::HashMap<String, String>,
+) -> (Option<String>, bool, Option<String>, Option<String>) {
     let non_empty = |k: &str| {
         env_map
             .get(k)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     };
-    let (native_session_id, is_subagent, agy_ls_address, agy_csrf_token) = match harness.as_str() {
+    let truthy_marker = |keys: &[&str]| {
+        keys.iter().any(|k| {
+            non_empty(k).is_some_and(|v| {
+                !v.eq_ignore_ascii_case("0")
+                    && !v.eq_ignore_ascii_case("false")
+                    && !v.eq_ignore_ascii_case("no")
+            })
+        })
+    };
+    match harness {
         "agy" => {
             let cid = non_empty("ANTIGRAVITY_CONVERSATION_ID");
             let root_cid_env = non_empty("ANTIGRAVITY_ROOT_CONVERSATION_ID");
@@ -1626,20 +1618,89 @@ pub fn inspect_pid_agent_identity(pid: u32) -> Option<PeerAgentIdentity> {
                 non_empty("ANTIGRAVITY_CSRF_TOKEN"),
             )
         }
-        "claude" => (non_empty("CLAUDE_CODE_SESSION_ID"), false, None, None),
-        "codex" => (non_empty("CODEX_THREAD_ID"), false, None, None),
-        "pi" | "omp" => (non_empty("PI_SESSION_ID"), false, None, None),
-        "opencode" => (non_empty("OPENCODE_SESSION_ID"), false, None, None),
-        "devin" => (non_empty("DEVIN_SESSION_ID"), false, None, None),
+        "claude" => (
+            non_empty("CLAUDE_CODE_SESSION_ID"),
+            truthy_marker(&[
+                "CLAUDE_CODE_SUBAGENT",
+                "CLAUDE_SUBAGENT_ID",
+                "CLAUDE_CODE_AGENT_ID",
+            ]),
+            None,
+            None,
+        ),
+        "codex" => (
+            non_empty("CODEX_THREAD_ID"),
+            truthy_marker(&["CODEX_SUBAGENT"]),
+            None,
+            None,
+        ),
+        "pi" | "omp" => (
+            non_empty("PI_SESSION_ID"),
+            truthy_marker(&["PI_SUBAGENT", "OMP_SUBAGENT"]),
+            None,
+            None,
+        ),
+        "opencode" => (
+            non_empty("OPENCODE_SESSION_ID"),
+            truthy_marker(&["OPENCODE_SUBAGENT", "OPENCODE_PARENT_SESSION_ID"]),
+            None,
+            None,
+        ),
+        "devin" => (
+            non_empty("DEVIN_SESSION_ID"),
+            truthy_marker(&["DEVIN_SUBAGENT"]),
+            None,
+            None,
+        ),
         _ => (None, false, None, None),
+    }
+}
+
+pub fn inspect_pid_agent_identity(pid: u32) -> Option<PeerAgentIdentity> {
+    let nodes = collect_ancestry_nodes(pid).ok()?;
+    let (env_map, env_readable) = match read_pid_env_map(pid) {
+        Some(m) => (m, true),
+        None => (std::collections::HashMap::new(), false),
     };
-    let cwd = non_empty("PWD").unwrap_or_else(|| "/".to_string());
+
+    // Walk from immediate parent upward to locate the closest verified harness root binary.
+    let mut matched_harness: Option<(String, u32)> = None;
+    for node in nodes.iter().skip(1) {
+        for candidate in ["agy", "claude", "codex", "devin", "omp", "pi", "opencode"] {
+            if verify_pid_harness_executable(node.pid, candidate) {
+                // Disambiguate `omp` vs `pi` via `OMP_BASH_SESSION` when both share node runtime.
+                let canonical = if candidate == "pi" && env_map.contains_key("OMP_BASH_SESSION") {
+                    "omp"
+                } else {
+                    candidate
+                };
+                matched_harness = Some((canonical.to_string(), node.pid));
+                break;
+            }
+        }
+        if matched_harness.is_some() {
+            break;
+        }
+    }
+
+    let (harness, root_pid) = matched_harness?;
+    let (native_session_id, is_subagent, agy_ls_address, agy_csrf_token) = if env_readable {
+        extract_harness_env_identity(&harness, &env_map)
+    } else {
+        (None, false, None, None)
+    };
+    let cwd = env_map
+        .get("PWD")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/".to_string());
 
     Some(PeerAgentIdentity {
         harness,
         root_pid,
         native_session_id,
         is_subagent,
+        env_readable,
         cwd,
         agy_ls_address,
         agy_csrf_token,
@@ -2395,5 +2456,53 @@ mod tests {
         }
         let self_cmd = process_cmdline(std::process::id()).expect("self cmdline");
         assert_ne!(self_cmd.trim(), "");
+    }
+
+    #[test]
+    fn extract_harness_env_identity_detects_subagents_and_session_ids() {
+        let mk = |pairs: &[(&str, &str)]| -> std::collections::HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect()
+        };
+
+        // Claude normal vs subagent marker
+        let (sid, is_sub, _, _) =
+            extract_harness_env_identity("claude", &mk(&[("CLAUDE_CODE_SESSION_ID", "c-1")]));
+        assert_eq!(sid.as_deref(), Some("c-1"));
+        assert!(!is_sub);
+
+        let (_, is_sub, _, _) =
+            extract_harness_env_identity("claude", &mk(&[("CLAUDE_CODE_SUBAGENT", "1")]));
+        assert!(is_sub);
+        let (_, is_sub, _, _) =
+            extract_harness_env_identity("claude", &mk(&[("CLAUDE_CODE_SUBAGENT", "false")]));
+        assert!(!is_sub);
+
+        // Pi / omp / opencode / codex / devin subagent markers
+        assert!(extract_harness_env_identity("pi", &mk(&[("PI_SUBAGENT", "1")])).1);
+        assert!(extract_harness_env_identity("omp", &mk(&[("OMP_SUBAGENT", "true")])).1);
+        assert!(
+            extract_harness_env_identity("opencode", &mk(&[("OPENCODE_PARENT_SESSION_ID", "p1")]))
+                .1
+        );
+        assert!(extract_harness_env_identity("codex", &mk(&[("CODEX_SUBAGENT", "1")])).1);
+        assert!(extract_harness_env_identity("devin", &mk(&[("DEVIN_SUBAGENT", "1")])).1);
+
+        // Agy fails closed when root conversation ID is missing or mismatches conversation ID
+        assert!(
+            extract_harness_env_identity("agy", &mk(&[("ANTIGRAVITY_CONVERSATION_ID", "c-1")])).1
+        );
+        assert!(
+            !extract_harness_env_identity(
+                "agy",
+                &mk(&[
+                    ("ANTIGRAVITY_CONVERSATION_ID", "c-1"),
+                    ("ANTIGRAVITY_ROOT_CONVERSATION_ID", "c-1"),
+                ])
+            )
+            .1
+        );
     }
 }
