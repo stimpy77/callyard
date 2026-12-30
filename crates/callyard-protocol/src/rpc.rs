@@ -1086,6 +1086,11 @@ pub struct MemberSummary {
     pub display_order: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
+    /// Operator-only enclosing GUI host metadata (populated strictly in `WatchSnapshot`,
+    /// never returned to peer `list`/`find` callers) so Companion can auto-pair/follow the
+    /// harness host app of the first joined session without Accessibility prompts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_window_hint: Option<FocusedWindowHint>,
 }
 
 /// Per-recipient delivery status shown to the message sender or operator in `callyard show <id>`.

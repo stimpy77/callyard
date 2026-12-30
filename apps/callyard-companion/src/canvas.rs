@@ -1099,6 +1099,7 @@ mod tests {
             urgent_allowed: false,
             display_order: 0,
             group_id: Some("g1".to_string()),
+            host_window_hint: None,
         };
         let mut m2 = m1.clone();
         m2.conversation_id = "conv-2".to_string();
@@ -1160,6 +1161,7 @@ mod tests {
                 urgent_allowed: false,
                 display_order: i64::from(i),
                 group_id: Some("g1".to_string()),
+                host_window_hint: None,
             });
         }
         let grp = GroupSummary {

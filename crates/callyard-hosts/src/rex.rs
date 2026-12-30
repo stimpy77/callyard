@@ -294,6 +294,7 @@ impl TerminalHost for RexHost {
                 bundle_id: Some(REX_BUNDLE_ID.to_string()),
                 app_pid,
                 title,
+                tmux_client_pid: None,
             },
         }))
     }

@@ -201,16 +201,16 @@ fn render_dock_icon_rgba(pixels: &mut [u8], size: usize, state: DockIconVisualSt
                 continue;
             }
             let edge_cov = (1.0 - ((sdf + 0.5).clamp(0.0, 1.5) / 1.5)).clamp(0.0, 1.0);
-            let mut r = bg_rgb.0;
-            let mut g = bg_rgb.1;
-            let mut b = bg_rgb.2;
-            let mut a = edge_cov * alpha_scale;
+            let mut red = bg_rgb.0;
+            let mut green = bg_rgb.1;
+            let mut blue = bg_rgb.2;
+            let mut alpha = edge_cov * alpha_scale;
 
             // Crisp border stroke around squircle.
             if sdf > -3.5 && sdf < 0.8 {
-                r = border_rgb.0;
-                g = border_rgb.1;
-                b = border_rgb.2;
+                red = border_rgb.0;
+                green = border_rgb.1;
+                blue = border_rgb.2;
             }
 
             // Spokes from central operator hub to 4 peer nodes.
@@ -219,13 +219,13 @@ fn render_dock_icon_rgba(pixels: &mut [u8], size: usize, state: DockIconVisualSt
                 let vy = ny - cy;
                 let len2 = vx * vx + vy * vy;
                 let t = (((fx - cx) * vx + (fy - cy) * vy) / len2).clamp(0.0, 1.0);
-                let px_l = cx + vx * t;
-                let py_l = cy + vy * t;
-                let d_line = (fx - px_l).hypot(fy - py_l);
+                let line_x = cx + vx * t;
+                let line_y = cy + vy * t;
+                let d_line = (fx - line_x).hypot(fy - line_y);
                 if d_line < 2.2 {
-                    r = (r * 0.35 + node_rgb.0 * 0.65).min(255.0);
-                    g = (g * 0.35 + node_rgb.1 * 0.65).min(255.0);
-                    b = (b * 0.35 + node_rgb.2 * 0.65).min(255.0);
+                    red = (red * 0.35 + node_rgb.0 * 0.65).min(255.0);
+                    green = (green * 0.35 + node_rgb.1 * 0.65).min(255.0);
+                    blue = (blue * 0.35 + node_rgb.2 * 0.65).min(255.0);
                 }
             }
 
@@ -233,20 +233,20 @@ fn render_dock_icon_rgba(pixels: &mut [u8], size: usize, state: DockIconVisualSt
             let d_hub = (fx - cx).hypot(fy - cy);
             if d_hub < 12.5 {
                 if d_hub > 8.5 || d_hub < 5.5 {
-                    r = hub_rgb.0;
-                    g = hub_rgb.1;
-                    b = hub_rgb.2;
-                    a = edge_cov * alpha_scale.max(0.75);
+                    red = hub_rgb.0;
+                    green = hub_rgb.1;
+                    blue = hub_rgb.2;
+                    alpha = edge_cov * alpha_scale.max(0.75);
                 }
             }
 
             // 4 switchboard peer nodes.
             for (nx, ny) in nodes {
                 if (fx - nx).hypot(fy - ny) < 6.8 {
-                    r = node_rgb.0;
-                    g = node_rgb.1;
-                    b = node_rgb.2;
-                    a = edge_cov * alpha_scale.max(0.70);
+                    red = node_rgb.0;
+                    green = node_rgb.1;
+                    blue = node_rgb.2;
+                    alpha = edge_cov * alpha_scale.max(0.70);
                 }
             }
 
@@ -256,18 +256,18 @@ fn render_dock_icon_rgba(pixels: &mut [u8], size: usize, state: DockIconVisualSt
                 let by = cy + half * 0.64;
                 let d_dot = (fx - bx).hypot(fy - by);
                 if d_dot < 9.5 {
-                    r = dr;
-                    g = dg;
-                    b = db;
-                    a = 1.0;
+                    red = dr;
+                    green = dg;
+                    blue = db;
+                    alpha = 1.0;
                 }
             }
 
             let idx = (y * size + x) * 4;
-            pixels[idx] = (r * a).clamp(0.0, 255.0) as u8;
-            pixels[idx + 1] = (g * a).clamp(0.0, 255.0) as u8;
-            pixels[idx + 2] = (b * a).clamp(0.0, 255.0) as u8;
-            pixels[idx + 3] = (a * 255.0).clamp(0.0, 255.0) as u8;
+            pixels[idx] = (red * alpha).clamp(0.0, 255.0) as u8;
+            pixels[idx + 1] = (green * alpha).clamp(0.0, 255.0) as u8;
+            pixels[idx + 2] = (blue * alpha).clamp(0.0, 255.0) as u8;
+            pixels[idx + 3] = (alpha * 255.0).clamp(0.0, 255.0) as u8;
         }
     }
 }
@@ -971,6 +971,158 @@ pub fn running_gui_apps_snapshot() -> Vec<RunningGuiApp> {
     Vec::new()
 }
 
+/// Snapshot of the currently frontmost macOS application (including `Accessory` / `Prohibited`
+/// apps such as Companion itself or Spotlight so host -> accessory -> host activation transitions
+/// are never missed, `M6`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontmostApp {
+    pub pid: u32,
+    pub bundle_id: String,
+    pub name: String,
+    pub is_regular: bool,
+}
+
+/// Returns the currently frontmost macOS application (`NSWorkspace.frontmostApplication`)
+/// without requiring Accessibility or Screen Recording permissions.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn frontmost_app() -> Option<FrontmostApp> {
+    use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
+
+    let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+    let pid = u32::try_from(app.processIdentifier()).ok()?;
+    if pid == 0 {
+        return None;
+    }
+    let is_regular = app.activationPolicy() == NSApplicationActivationPolicy::Regular;
+    let bundle_id = app
+        .bundleIdentifier()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let name = app
+        .localizedName()
+        .map_or_else(|| bundle_id.clone(), |s| s.to_string());
+    Some(FrontmostApp {
+        pid,
+        bundle_id,
+        name,
+        is_regular,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn frontmost_app() -> Option<FrontmostApp> {
+    None
+}
+
+/// Returns `true` when Companion's interactive sidebar window is currently minimized in the Dock.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn is_sidebar_window_minimized() -> bool {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSWindowStyleMask};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    for win in &app.windows() {
+        let class_name = win.class().name().to_string_lossy().into_owned();
+        if !class_name.contains("GPUIPanel") && !class_name.contains("GPUIWindow") {
+            continue;
+        }
+        if win
+            .styleMask()
+            .contains(NSWindowStyleMask::NonactivatingPanel)
+        {
+            continue;
+        }
+        if win.isMiniaturized() {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_sidebar_window_minimized() -> bool {
+    false
+}
+
+/// Unminimizes (deminiaturizes) Companion's interactive sidebar window and brings it to front.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn restore_minimized_sidebar_window() -> bool {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSWindowStyleMask};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    for win in &app.windows() {
+        let class_name = win.class().name().to_string_lossy().into_owned();
+        if !class_name.contains("GPUIPanel") && !class_name.contains("GPUIWindow") {
+            continue;
+        }
+        if win
+            .styleMask()
+            .contains(NSWindowStyleMask::NonactivatingPanel)
+        {
+            continue;
+        }
+        if win.isMiniaturized() {
+            win.deminiaturize(None);
+            win.makeKeyAndOrderFront(None);
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn restore_minimized_sidebar_window() -> bool {
+    false
+}
+
+/// Raises Companion's visible, non-minimized sidebar window to the front WITHOUT activating
+/// Companion or stealing keyboard focus from the paired harness app (`cmux`, `Rex`, `Terminal`).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn raise_sidebar_above_without_focus() -> bool {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSWindowStyleMask};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    for win in &app.windows() {
+        let class_name = win.class().name().to_string_lossy().into_owned();
+        if !class_name.contains("GPUIPanel") && !class_name.contains("GPUIWindow") {
+            continue;
+        }
+        if win
+            .styleMask()
+            .contains(NSWindowStyleMask::NonactivatingPanel)
+        {
+            continue;
+        }
+        if win.isVisible() && !win.isMiniaturized() {
+            win.orderFrontRegardless();
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn raise_sidebar_above_without_focus() -> bool {
+    false
+}
+
 /// Brings a running regular macOS GUI application (`pid`) to the foreground via
 /// `NSRunningApplication::activateWithOptions`, returning its localized app name on success.
 #[cfg(target_os = "macos")]
@@ -1034,14 +1186,17 @@ pub fn configure_active_sliver_panel_from_appkit() -> Option<String> {
     configured_class
 }
 
-/// Ensures the interactive floating Companion sidebar `GPUIPanel` remains visible alongside the
-/// user's active terminal (`setHidesOnDeactivate(false)`) instead of disappearing whenever the
-/// operator clicks back into `cmux`/`rex`/`Terminal` (`ADR-0012` §3).
+/// Configures the interactive Companion sidebar window (`setHidesOnDeactivate(false)` so clicking
+/// back into `cmux`/`rex`/`Terminal` never hides it, and normal z-order `NSNormalWindowLevel` by
+/// default unless the operator explicitly opted into `always_on_top`).
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-pub fn configure_active_sidebar_panel_from_appkit() -> bool {
+pub fn configure_active_sidebar_panel_from_appkit(always_on_top: bool) -> bool {
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSWindowCollectionBehavior, NSWindowStyleMask};
+    use objc2_app_kit::{
+        NSApplication, NSFloatingWindowLevel, NSNormalWindowLevel, NSWindowCollectionBehavior,
+        NSWindowStyleMask,
+    };
 
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
@@ -1059,13 +1214,26 @@ pub fn configure_active_sidebar_panel_from_appkit() -> bool {
             continue;
         }
         win.setHidesOnDeactivate(false);
-        win.setCollectionBehavior(
+        win.setLevel(if always_on_top {
+            NSFloatingWindowLevel
+        } else {
+            NSNormalWindowLevel
+        });
+        let behavior = if always_on_top {
             NSWindowCollectionBehavior::MoveToActiveSpace
-                | NSWindowCollectionBehavior::FullScreenAuxiliary,
-        );
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+        } else {
+            NSWindowCollectionBehavior::FullScreenAuxiliary
+        };
+        win.setCollectionBehavior(behavior);
         configured = true;
     }
     configured
+}
+
+/// Live-updates the sidebar window's always-on-top level without reopening the window.
+pub fn set_sidebar_always_on_top(always_on_top: bool) {
+    let _ = configure_active_sidebar_panel_from_appkit(always_on_top);
 }
 
 /// Toggles native `AppKit` edge-resize (`NSWindowStyleMask::Resizable`) on Companion's interactive
@@ -1274,7 +1442,7 @@ pub fn perform_native_close_sidebar_window() -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn configure_active_sidebar_panel_from_appkit() -> bool {
+pub fn configure_active_sidebar_panel_from_appkit(_always_on_top: bool) -> bool {
     false
 }
 

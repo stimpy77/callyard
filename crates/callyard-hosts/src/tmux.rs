@@ -99,6 +99,58 @@ impl TmuxHost {
         }
         args
     }
+
+    /// Queries the owner-validated `tmux` server for the best attached interactive client PID,
+    /// preferring the most recently active client attached to `preferred_session_id` (`M8`).
+    fn locate_attached_client_pid(
+        &self,
+        socket_path: Option<&str>,
+        preferred_session_id: Option<&str>,
+    ) -> Option<u32> {
+        let bin = self.resolve_bin();
+        let mut lc_args = Self::base_args(socket_path);
+        lc_args.extend([
+            "list-clients".to_string(),
+            "-F".to_string(),
+            "#{session_id}\t#{client_activity}\t#{client_pid}".to_string(),
+        ]);
+        let out = self
+            .runner
+            .run(&bin, &lc_args, TMUX_UTF8_ENV, DEFAULT_HOST_CMD_TIMEOUT)
+            .ok()?;
+        if out.exit_code != 0 {
+            return None;
+        }
+        let clients: Vec<(String, i64, u32)> = out
+            .stdout
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split('\t');
+                let sid = parts.next()?.trim();
+                let activity = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .unwrap_or(0);
+                let pid = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .filter(|&p| p > 0)?;
+                Some((sid.to_string(), activity, pid))
+            })
+            .collect();
+        if let Some(target_sid) = preferred_session_id
+            && let Some((_, _, pid)) = clients
+                .iter()
+                .filter(|(sid, _, _)| sid == target_sid)
+                .max_by_key(|(_, act, _)| *act)
+        {
+            return Some(*pid);
+        }
+        clients
+            .iter()
+            .max_by_key(|(_, act, _)| *act)
+            .map(|(_, _, pid)| *pid)
+    }
 }
 
 impl TerminalHost for TmuxHost {
@@ -176,6 +228,9 @@ impl TerminalHost for TmuxHost {
                 _ => (None, None, tty.map(ToString::to_string), None),
             };
 
+        let tmux_client_pid =
+            self.locate_attached_client_pid(Some(&sock_path), workspace_id.as_deref());
+
         let host_instance = match server_pid {
             Some(pid) => format!("{sock_path}:{pid}"),
             None => sock_path.clone(),
@@ -197,6 +252,7 @@ impl TerminalHost for TmuxHost {
                 bundle_id: None,
                 app_pid: server_pid,
                 title,
+                tmux_client_pid,
             },
         }))
     }
@@ -700,5 +756,62 @@ mod tests {
             }
             other => panic!("expected SelectedWindowNotRaised, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tmux_locate_from_env_records_attached_client_pid_preferring_pane_session() {
+        struct LocateClientRunner;
+        impl CommandRunner for LocateClientRunner {
+            fn validate_socket_owner(&self, _path: &Path) -> bool {
+                true
+            }
+            fn run(
+                &self,
+                _program: &Path,
+                args: &[String],
+                _env_overrides: &[(&str, &str)],
+                _timeout: Duration,
+            ) -> Result<CmdOutput, HostError> {
+                if args.iter().any(|a| a == "display-message") {
+                    Ok(CmdOutput {
+                        exit_code: 0,
+                        stdout: "$2\t@4\t%9\t/dev/ttys012\tdev\n".to_string(),
+                        stderr: String::new(),
+                    })
+                } else if args.iter().any(|a| a == "list-clients") {
+                    // Client 5100 is more recent on `$1`, while client 5200 is attached to the
+                    // pane's own session `$2` — locate_from_env MUST prefer 5200!
+                    Ok(CmdOutput {
+                        exit_code: 0,
+                        stdout: "$1\t9999\t5100\n$2\t1500\t5200\n$2\t1200\t5201\n".to_string(),
+                        stderr: String::new(),
+                    })
+                } else {
+                    Ok(CmdOutput {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: "unexpected command".to_string(),
+                    })
+                }
+            }
+        }
+
+        let host = TmuxHost::with_runner(Arc::new(LocateClientRunner));
+        let mut env = HashMap::new();
+        env.insert(
+            "TMUX".to_string(),
+            "/tmp/tmux-501/default,777,0".to_string(),
+        );
+        env.insert("TMUX_PANE".to_string(), "%9".to_string());
+        let loc = host
+            .locate_from_env(&env, 888, None, Some("/tmp"), None)
+            .expect("locate_from_env")
+            .expect("located tmux surface");
+        assert_eq!(loc.os_window.app_pid, Some(777));
+        assert_eq!(
+            loc.os_window.tmux_client_pid,
+            Some(5200),
+            "M8: locate_from_env must persist the attached tmux client PID for the pane's session"
+        );
     }
 }

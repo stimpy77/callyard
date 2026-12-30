@@ -962,6 +962,7 @@ mod tests {
                     urgent_allowed: true,
                     display_order: 0,
                     group_id: None,
+                    host_window_hint: None,
                 },
                 MemberSummary {
                     name: "frontend".to_string(),
@@ -987,6 +988,7 @@ mod tests {
                     urgent_allowed: false,
                     display_order: 1,
                     group_id: None,
+                    host_window_hint: None,
                 },
             ],
             total_members: 2,

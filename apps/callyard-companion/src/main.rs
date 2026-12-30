@@ -38,7 +38,10 @@ use gpui_kit::{
     WindowKind, WindowOptions, div, px, rgb,
 };
 use hotkey_macos::{GlobalHotkeyManager, HotkeyAction};
-use state::{ActionNotice, CompanionState, ConnectionState, DaemonLaunchdState, NoticeLevel};
+use state::{
+    ActionNotice, CompanionState, ConnectionState, DaemonLaunchdState, NoticeLevel, PairedHostApp,
+    PairedHostSource,
+};
 use theme::{ThemeId, ThemePalette, enumerate_user_font_families, resolve_active_ui_font};
 use tray::{NativeSystemTray, SystemTrayBackend, TrayAction, TrayViewModel};
 use ui::{CompanionView, DockUiCommand, register_keybindings};
@@ -53,6 +56,11 @@ struct CompanionAppState {
     docking: Box<dyn WindowDockingBackend>,
     daemon_lifecycle: Arc<dyn panel_macos::DaemonLifecycleBackend>,
     lifecycle_gen: u64,
+    last_frontmost_pid: Option<u32>,
+    auto_paired_for_nonempty_yard: bool,
+    auto_pair_in_flight: bool,
+    auto_pair_generation: u64,
+    user_cleared_host_pair: bool,
     hotkeys: GlobalHotkeyManager,
     displays: Vec<DisplayInfo>,
     stream_handle: Arc<StreamHandle>,
@@ -510,6 +518,412 @@ fn run_daemon_lifecycle_op(op: DaemonLifecycleOp, cx: &mut App) {
     .detach();
 }
 
+fn sync_window_behavior_to_ui(cx: &mut App) {
+    if !cx.has_global::<CompanionAppState>() {
+        return;
+    }
+    let (always_on_top, surface_with_host, auto_pair, paired_host, config_save_error, view_opt) = {
+        let st = cx.global::<CompanionAppState>();
+        (
+            st.last_state.always_on_top,
+            st.last_state.surface_with_host_app,
+            st.last_state.auto_pair_on_first_join,
+            st.last_state.paired_host.clone(),
+            st.last_state.config_save_error.clone(),
+            st.sidebar_view.clone(),
+        )
+    };
+    panel_macos::set_sidebar_always_on_top(always_on_top);
+    if let Some(view) = view_opt {
+        view.update(cx, |this, cx| {
+            this.state.always_on_top = always_on_top;
+            this.state.surface_with_host_app = surface_with_host;
+            this.state.auto_pair_on_first_join = auto_pair;
+            this.state.paired_host = paired_host;
+            this.state.config_save_error = config_save_error;
+            cx.notify();
+        });
+    }
+}
+
+/// Returns `true` when Companion currently has an open security confirmation modal (`H2`).
+fn has_open_confirmation_modal(cx: &App) -> bool {
+    if !cx.has_global::<CompanionAppState>() {
+        return false;
+    }
+    let st = cx.global::<CompanionAppState>();
+    if let Some(ref view) = st.sidebar_view {
+        return view.read(cx).state.active_confirmation_detail.is_some();
+    }
+    st.last_state.active_confirmation_detail.is_some()
+}
+
+/// Re-arms the 400 ms anti-misclick disarm window on any active confirmation modal or pending
+/// confirmation Attention rows before programmatically unminimizing or resurfacing Companion (`H2`).
+fn rearm_confirmation_disarm_timers(cx: &mut App) {
+    if !cx.has_global::<CompanionAppState>() {
+        return;
+    }
+    let now = now_ms();
+    let view_opt = {
+        let st = cx.global_mut::<CompanionAppState>();
+        if st.last_state.active_confirmation_detail.is_some() {
+            st.last_state.modal_opened_at_ms = now;
+        }
+        for row in &mut st.last_state.attention_rows {
+            if matches!(row.kind, state::AttentionKind::Confirmation(_)) {
+                row.first_seen_ms = now;
+                st.last_state
+                    .attention_first_seen
+                    .insert(row.key.clone(), now);
+            }
+        }
+        st.sidebar_view.clone()
+    };
+    if let Some(view) = view_opt {
+        view.update(cx, |this, cx| {
+            if this.state.active_confirmation_detail.is_some() {
+                this.state.modal_opened_at_ms = now;
+            }
+            for row in &mut this.state.attention_rows {
+                if matches!(row.kind, state::AttentionKind::Confirmation(_)) {
+                    row.first_seen_ms = now;
+                    this.state.attention_first_seen.insert(row.key.clone(), now);
+                }
+            }
+            cx.notify();
+        });
+    }
+}
+
+/// Pure transition evaluator for surface-with-host-app (`M6`, `H2`).
+///
+/// Updates `last_frontmost_pid` for EVERY frontmost app (including `Accessory` apps like
+/// Companion itself or Spotlight) so `host -> Companion(accessory) -> host` transitions are never
+/// missed, while raising ONLY when a paired `Regular` GUI app becomes newly frontmost and no
+/// confirmation modal is currently under review.
+fn evaluate_frontmost_surface_transition(
+    last_frontmost_pid: &mut Option<u32>,
+    front: Option<&panel_macos::FrontmostApp>,
+    my_pid: u32,
+    paired_host: Option<&PairedHostApp>,
+    confirmation_modal_open: bool,
+) -> bool {
+    let Some(front) = front else {
+        *last_frontmost_pid = None;
+        return false;
+    };
+    let prev = last_frontmost_pid.replace(front.pid);
+    if !front.is_regular || front.pid == my_pid || prev == Some(front.pid) {
+        return false;
+    }
+    if confirmation_modal_open {
+        return false;
+    }
+    paired_host.is_some_and(|ph| ph.matches_frontmost(front.pid, Some(&front.bundle_id)))
+}
+
+/// Checks whether the frontmost macOS app switched to Companion's paired/docked harness host app
+/// and, if so, re-arms confirmation disarm timers and raises Companion's non-minimized sidebar
+/// alongside it WITHOUT stealing keyboard focus (`always_on_top == false && surface_with_host_app`).
+fn poll_frontmost_host_surface(cx: &mut App) {
+    if !cx.has_global::<CompanionAppState>() {
+        return;
+    }
+    let should_check = {
+        let st = cx.global::<CompanionAppState>();
+        st.sidebar_window.is_some()
+            && !st.last_state.always_on_top
+            && st.last_state.surface_with_host_app
+            && st.last_state.paired_host.is_some()
+    };
+    if !should_check {
+        return;
+    }
+    let front = panel_macos::frontmost_app();
+    let confirmation_open = has_open_confirmation_modal(cx);
+    let my_pid = std::process::id();
+    let should_raise = {
+        let st = cx.global_mut::<CompanionAppState>();
+        evaluate_frontmost_surface_transition(
+            &mut st.last_frontmost_pid,
+            front.as_ref(),
+            my_pid,
+            st.last_state.paired_host.as_ref(),
+            confirmation_open,
+        )
+    };
+    if should_raise {
+        rearm_confirmation_disarm_timers(cx);
+        let _ = panel_macos::raise_sidebar_above_without_focus();
+    }
+}
+
+/// Snapshot-bound identity of a candidate first-joined member for stale-async validation (`M2`).
+#[derive(Debug, Clone)]
+struct AutoPairCandidate {
+    member_name: String,
+    conversation_id: String,
+    membership_epoch: i64,
+    attachment_gen: i64,
+    hint: callyard_protocol::FocusedWindowHint,
+    generation: u64,
+}
+
+/// Selects a single unambiguous on-screen, non-fullscreen, non-minimized window belonging to the
+/// kernel-ancestry-verified `app_pid` for automatic magnetic docking (`H1`, `M1`).
+///
+/// Returns `None` when multiple windows of that app are open and neither a numeric `window_id`
+/// nor a unique window title disambiguates them, avoiding shrinking an unrelated terminal window.
+fn select_unambiguous_auto_dock_window(
+    app_pid: u32,
+    hint: &callyard_protocol::FocusedWindowHint,
+    windows: &[docking::AttachableWindow],
+) -> Option<u32> {
+    let eligible: Vec<&docking::AttachableWindow> = windows
+        .iter()
+        .filter(|w| !w.is_fullscreen && !w.is_minimized && w.is_onscreen && w.pid == app_pid)
+        .collect();
+    if eligible.is_empty() {
+        return None;
+    }
+    if let Some(hint_wid) = hint
+        .window_id
+        .as_deref()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        && let Some(exact) = eligible.iter().find(|w| w.window_id == hint_wid)
+    {
+        return Some(exact.window_id);
+    }
+    if let Some(hint_title) = hint
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut title_matches = eligible.iter().filter(|w| w.title.trim() == hint_title);
+        if let Some(first) = title_matches.next()
+            && title_matches.next().is_none()
+        {
+            return Some(first.window_id);
+        }
+    }
+    if eligible.len() == 1 {
+        return Some(eligible[0].window_id);
+    }
+    None
+}
+
+/// Returns `true` when the sidebar is currently visible and non-minimized for automatic docking (`M4`).
+fn sidebar_visible_for_auto_dock(cx: &App) -> bool {
+    if !cx.has_global::<CompanionAppState>() {
+        return false;
+    }
+    let st = cx.global::<CompanionAppState>();
+    if st.sidebar_window.is_none() || st.sliver_window.is_some() {
+        return false;
+    }
+    #[cfg(test)]
+    {
+        true
+    }
+    #[cfg(not(test))]
+    {
+        !panel_macos::is_sidebar_window_minimized()
+            && panel_macos::is_sidebar_window_actually_visible()
+    }
+}
+
+fn pick_auto_pair_candidate(cx: &mut App) -> Option<AutoPairCandidate> {
+    if !cx.has_global::<CompanionAppState>() {
+        return None;
+    }
+    let mut cleared_auto_pair = false;
+    let picked = {
+        let st = cx.global_mut::<CompanionAppState>();
+        if !matches!(st.last_state.connection, ConnectionState::Connected) {
+            return None;
+        }
+        let active_members: Vec<&callyard_protocol::MemberSummary> = st
+            .last_state
+            .snapshot
+            .as_ref()
+            .map(|s| {
+                s.members
+                    .iter()
+                    .filter(|m| m.status.eq_ignore_ascii_case("active"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if active_members.is_empty() {
+            let had_auto_pair = st
+                .last_state
+                .paired_host
+                .as_ref()
+                .is_some_and(|p| p.source.is_auto());
+            st.auto_paired_for_nonempty_yard = false;
+            st.auto_pair_in_flight = false;
+            st.user_cleared_host_pair = false;
+            st.auto_pair_generation = st.auto_pair_generation.wrapping_add(1);
+            if had_auto_pair && !st.docking.status().mode.is_docked() {
+                st.last_state.paired_host = None;
+                cleared_auto_pair = true;
+            }
+            None
+        } else if !st.last_state.auto_pair_on_first_join
+            || st.user_cleared_host_pair
+            || st.auto_paired_for_nonempty_yard
+            || st.auto_pair_in_flight
+            || st.last_state.paired_host.is_some()
+            || st.docking.status().mode.is_docked()
+        {
+            None
+        } else {
+            let mut sorted = active_members;
+            sorted.sort_by(|a, b| {
+                a.joined_at
+                    .cmp(&b.joined_at)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            let generation = st.auto_pair_generation;
+            let candidate = sorted.into_iter().find_map(|m| {
+                m.host_window_hint.clone().map(|hint| AutoPairCandidate {
+                    member_name: m.name.clone(),
+                    conversation_id: m.conversation_id.clone(),
+                    membership_epoch: m.membership_epoch,
+                    attachment_gen: m.attachment_gen,
+                    hint,
+                    generation,
+                })
+            });
+            if candidate.is_some() {
+                st.auto_pair_in_flight = true;
+            }
+            candidate
+        }
+    };
+    if cleared_auto_pair {
+        sync_window_behavior_to_ui(cx);
+    }
+    picked
+}
+
+fn apply_auto_pair_resolution(
+    candidate: &AutoPairCandidate,
+    resolved_app: Option<docking::RunningGuiApp>,
+    cx: &mut App,
+) {
+    if !cx.has_global::<CompanionAppState>() {
+        return;
+    }
+    let has_disk_recovery = load_companion_config_for_app(cx).managed_dock.is_some();
+    let sidebar_ready = sidebar_visible_for_auto_dock(cx);
+    let (auto_dock_win_id, multi_window_ambiguous, preferred_side, app_name_opt) = {
+        let st = cx.global_mut::<CompanionAppState>();
+        if st.auto_pair_generation != candidate.generation {
+            return;
+        }
+        st.auto_pair_in_flight = false;
+        if !matches!(st.last_state.connection, ConnectionState::Connected)
+            || !st.last_state.auto_pair_on_first_join
+            || st.user_cleared_host_pair
+            || st.last_state.paired_host.is_some()
+            || st.docking.status().mode.is_docked()
+        {
+            return;
+        }
+        let still_active = st.last_state.snapshot.as_ref().is_some_and(|s| {
+            s.members.iter().any(|m| {
+                m.status.eq_ignore_ascii_case("active")
+                    && m.conversation_id == candidate.conversation_id
+                    && m.membership_epoch == candidate.membership_epoch
+                    && m.attachment_gen == candidate.attachment_gen
+            })
+        });
+        if !still_active {
+            return;
+        }
+        let Some(app) = resolved_app else {
+            return;
+        };
+        st.auto_paired_for_nonempty_yard = true;
+        let bundle_opt = (!app.bundle_id.trim().is_empty()).then_some(app.bundle_id.clone());
+        st.last_state.paired_host = Some(PairedHostApp {
+            pid: Some(app.pid),
+            bundle_id: bundle_opt,
+            app_name: app.name.clone(),
+            source: PairedHostSource::AutoFirstJoin {
+                member_name: candidate.member_name.clone(),
+            },
+        });
+        let can_auto_dock = st.docking.status().trust.is_trusted()
+            && st.last_state.pending_recovery.is_none()
+            && !has_disk_recovery
+            && sidebar_ready;
+        let (dock_win, ambiguous) = if can_auto_dock {
+            let wins = st.docking.enumerate_windows();
+            let chosen = select_unambiguous_auto_dock_window(app.pid, &candidate.hint, &wins);
+            let eligible_count = wins
+                .iter()
+                .filter(|w| {
+                    !w.is_fullscreen && !w.is_minimized && w.is_onscreen && w.pid == app.pid
+                })
+                .count();
+            (chosen, chosen.is_none() && eligible_count > 1)
+        } else {
+            (None, false)
+        };
+        (
+            dock_win,
+            ambiguous,
+            st.last_state.preferred_dock_side,
+            Some(app.name),
+        )
+    };
+
+    sync_window_behavior_to_ui(cx);
+    if let Some(wid) = auto_dock_win_id {
+        attach_window_to_dock(
+            wid,
+            preferred_side,
+            None,
+            Some(candidate.member_name.clone()),
+            cx,
+        );
+    } else if let Some(app_name) = app_name_opt {
+        let msg = if multi_window_ambiguous {
+            format!(
+                "Following {app_name} (from @{}) — multiple windows open; click Dock to pick one to attach.",
+                candidate.member_name
+            )
+        } else {
+            format!(
+                "Following {app_name} (from @{}) — Companion surfaces when {app_name} is focused.",
+                candidate.member_name
+            )
+        };
+        set_notice_and_sync(NoticeLevel::Info, msg, None, cx);
+    }
+}
+
+/// Automatically pairs Companion (and magnetically docks when already AX-trusted, visible,
+/// recovery-free, and unambiguous) to the enclosing GUI host app of the first active joined
+/// session (`0 -> 1` members).
+fn maybe_auto_pair_first_joined_member(cx: &mut App) {
+    let Some(candidate) = pick_auto_pair_candidate(cx) else {
+        return;
+    };
+    let hint = candidate.hint.clone();
+    cx.spawn(async move |cx| {
+        let resolved_app = cx
+            .background_executor()
+            .spawn(async move { docking_macos::resolve_running_gui_app_for_hint(&hint) })
+            .await;
+        cx.update(|cx| apply_auto_pair_resolution(&candidate, resolved_app, cx));
+    })
+    .detach();
+}
+
 fn sync_dock_state_to_ui(cx: &mut App) {
     if !cx.has_global::<CompanionAppState>() {
         return;
@@ -735,121 +1149,25 @@ fn handle_dock_ui_command(cmd: DockUiCommand, cx: &mut App) {
             side,
             desired_width,
         } => {
-            let displays = panel_macos::current_displays();
-            let primary_h = panel_macos::primary_display_height(&displays);
-            let cfg = load_companion_config_for_app(cx);
-            let prev_rec = cfg.managed_dock.clone();
-            let prev_status = cx.global::<CompanionAppState>().docking.status();
-            let recovery_hint = cx
-                .global::<CompanionAppState>()
-                .last_state
-                .pending_recovery
-                .as_ref()
-                .map(|(_, r)| r.clone());
-            #[cfg(test)]
-            let cfg_override = cx
-                .global::<CompanionAppState>()
-                .config_override_path
-                .clone();
-            let desired_w = desired_width
-                .unwrap_or_else(|| f64::from(cfg.window_width))
-                .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
-            let attach_res = {
-                let st = cx.global_mut::<CompanionAppState>();
-                st.displays.clone_from(&displays);
-                st.docking.update_displays(displays);
-                st.docking.attach(
-                    window_id,
-                    side,
-                    desired_w,
-                    recovery_hint.as_ref(),
-                    &mut |rec| {
-                        #[cfg(test)]
-                        if let Some(ref p) = cfg_override {
-                            let mut c = CompanionConfig::load_from_path(p);
-                            c.managed_dock = Some(rec.clone());
-                            return c.save_to_path(p);
-                        }
-                        persist_managed_dock_record(Some(rec.clone()))
-                    },
-                )
-            };
-            match attach_res {
-                Ok(plan) => {
-                    // R3-E: If we just attached to the window that had pending recovery, clear its
-                    // recovery banner (its `original_frame` was carried forward); if we attached to
-                    // a DIFFERENT window B, keep A's pending recovery banner intact!
-                    if let Some(ref rh) = recovery_hint
-                        && rh.window_id == window_id
-                    {
-                        cx.global_mut::<CompanionAppState>()
-                            .last_state
-                            .pending_recovery = None;
-                    }
-                    // Hide any standalone sliver while expanded docked sidebar is showing, and
-                    // disable native AppKit edge-resize while docked so `#dock-split-divider`
-                    // cleanly owns the host-facing edge (`H2`).
-                    close_sliver_window(cx);
-                    panel_macos::set_sidebar_window_resizable(!side.is_docked());
-                    if !apply_sidebar_frame_and_sync_bounds(plan.companion_frame, primary_h, cx) {
-                        cx.global_mut::<CompanionAppState>().pending_sidebar_rect =
-                            Some(plan.companion_frame);
-                        open_or_show_sidebar_window(cx, true);
-                    }
-                    let mut cfg2 = load_companion_config_for_app(cx);
-                    cfg2.preferred_dock_side = side;
-                    #[allow(clippy::cast_possible_truncation)]
-                    {
-                        cfg2.window_width =
-                            (plan.effective_sidebar_width as f32).clamp(300.0, 560.0);
-                    }
-                    let _ = save_companion_config_for_app(&cfg2, cx);
-                    let label = cx
-                        .global::<CompanionAppState>()
-                        .docking
-                        .status()
-                        .attached_host_label
-                        .unwrap_or_else(|| "host window".to_string());
-                    set_notice_and_sync(
-                        NoticeLevel::Info,
-                        format!("{} to {label}", side.label()),
-                        None,
-                        cx,
-                    );
-                }
-                Err(err) => {
-                    // R3-B + R4-M2 + R3-M1: On clean attach failure (host untouched or verified
-                    // rolled back), restore `prev_rec` to disk UNLESS `prev_rec` was a live docked
-                    // host that `attach` already detached & restored while switching windows! On
-                    // unverified failure (including `R3-M1` when switching away from a full-screen
-                    // / hidden host), preserve disk `managed_dock` and surface its recovery banner.
-                    let st_after = cx.global::<CompanionAppState>().docking.status();
-                    if !st_after.mode.is_docked() {
-                        close_sliver_window(cx);
-                        panel_macos::set_sidebar_window_resizable(true);
-                    }
-                    if err.host_untouched_or_rolled_back {
-                        let prev_was_detached_live_dock = prev_rec.as_ref().is_some_and(|pr| {
-                            prev_status.attached_window_id == Some(pr.window_id)
-                                && prev_status.attached_window_id != Some(window_id)
-                                && st_after.attached_window_id != Some(pr.window_id)
-                        });
-                        if prev_was_detached_live_dock {
-                            let _ = persist_managed_dock_record_for_app(None, cx);
-                        } else {
-                            let _ = persist_managed_dock_record_for_app(prev_rec, cx);
-                        }
-                    } else if let Some(disk_rec) = load_companion_config_for_app(cx).managed_dock {
-                        cx.global_mut::<CompanionAppState>()
-                            .last_state
-                            .pending_recovery = Some((err.message.clone(), disk_rec));
-                    }
-                    set_notice_and_sync(NoticeLevel::Warning, err.message, None, cx);
-                }
-            }
-            sync_dock_state_to_ui(cx);
+            attach_window_to_dock(window_id, side, desired_width, None, cx);
         }
         DockUiCommand::Detach { restore_frame } => {
+            {
+                let st = cx.global_mut::<CompanionAppState>();
+                // Prevent auto-dock from re-attaching behind the operator's back after manual detach.
+                st.user_cleared_host_pair = true;
+                st.auto_pair_in_flight = false;
+                st.auto_pair_generation = st.auto_pair_generation.wrapping_add(1);
+                if let Some(ref mut ph) = st.last_state.paired_host
+                    && matches!(
+                        ph.source,
+                        PairedHostSource::DockedWindow | PairedHostSource::AutoDocked { .. }
+                    )
+                {
+                    ph.source = PairedHostSource::Manual;
+                }
+            }
+            sync_window_behavior_to_ui(cx);
             let prev_window_id = cx
                 .global::<CompanionAppState>()
                 .docking
@@ -1498,7 +1816,231 @@ fn handle_dock_ui_command(cmd: DockUiCommand, cx: &mut App) {
         DockUiCommand::QuitAndStopDaemon => {
             run_daemon_lifecycle_op(DaemonLifecycleOp::QuitAndStop, cx);
         }
+        DockUiCommand::SetAlwaysOnTop(val) => {
+            let mut cfg = load_companion_config_for_app(cx);
+            cfg.always_on_top = val;
+            let save_err = save_companion_config_for_app(&cfg, cx).err();
+            {
+                let st = cx.global_mut::<CompanionAppState>();
+                st.last_state.always_on_top = val;
+                st.last_state.config_save_error = save_err;
+            }
+            sync_window_behavior_to_ui(cx);
+        }
+        DockUiCommand::SetSurfaceWithHostApp(val) => {
+            let mut cfg = load_companion_config_for_app(cx);
+            cfg.surface_with_host_app = val;
+            let save_err = save_companion_config_for_app(&cfg, cx).err();
+            {
+                let st = cx.global_mut::<CompanionAppState>();
+                st.last_state.surface_with_host_app = val;
+                st.last_state.config_save_error = save_err;
+            }
+            sync_window_behavior_to_ui(cx);
+        }
+        DockUiCommand::SetAutoPairOnFirstJoin(val) => {
+            let mut cfg = load_companion_config_for_app(cx);
+            cfg.auto_pair_on_first_join = val;
+            let save_err = save_companion_config_for_app(&cfg, cx).err();
+            {
+                let st = cx.global_mut::<CompanionAppState>();
+                st.last_state.auto_pair_on_first_join = val;
+                st.last_state.config_save_error = save_err;
+                st.auto_pair_in_flight = false;
+                st.auto_pair_generation = st.auto_pair_generation.wrapping_add(1);
+                if val {
+                    st.user_cleared_host_pair = false;
+                }
+            }
+            sync_window_behavior_to_ui(cx);
+            if val {
+                maybe_auto_pair_first_joined_member(cx);
+            }
+        }
+        DockUiCommand::SyncWindowBehaviorFromConfig {
+            always_on_top,
+            surface_with_host_app,
+            auto_pair_on_first_join,
+        } => {
+            {
+                let st = cx.global_mut::<CompanionAppState>();
+                st.last_state.always_on_top = always_on_top;
+                st.last_state.surface_with_host_app = surface_with_host_app;
+                st.last_state.auto_pair_on_first_join = auto_pair_on_first_join;
+                if auto_pair_on_first_join {
+                    st.user_cleared_host_pair = false;
+                }
+            }
+            sync_window_behavior_to_ui(cx);
+        }
+        DockUiCommand::ClearPairedHost => {
+            {
+                let st = cx.global_mut::<CompanionAppState>();
+                st.last_state.paired_host = None;
+                st.user_cleared_host_pair = true;
+                st.auto_pair_in_flight = false;
+                st.auto_pair_generation = st.auto_pair_generation.wrapping_add(1);
+            }
+            sync_window_behavior_to_ui(cx);
+        }
     }
+}
+
+/// Executes magnetic docking for manual `DockUiCommand::Attach` (`auto_member == None`) or
+/// first-join automatic docking (`auto_member == Some(member_name)`).
+#[allow(clippy::too_many_lines)]
+fn attach_window_to_dock(
+    window_id: u32,
+    side: DockMode,
+    desired_width: Option<f64>,
+    auto_member: Option<String>,
+    cx: &mut App,
+) {
+    // M4: Automatic docking MUST NEVER unexpectedly reopen a hidden/closed/minimized sidebar
+    // or close a user's collapsed sliver!
+    if auto_member.is_some() && !sidebar_visible_for_auto_dock(cx) {
+        return;
+    }
+    let displays = panel_macos::current_displays();
+    let primary_h = panel_macos::primary_display_height(&displays);
+    let cfg = load_companion_config_for_app(cx);
+    let prev_rec = cfg.managed_dock.clone();
+    let prev_status = cx.global::<CompanionAppState>().docking.status();
+    let recovery_hint = cx
+        .global::<CompanionAppState>()
+        .last_state
+        .pending_recovery
+        .as_ref()
+        .map(|(_, r)| r.clone());
+    // M5: Never overwrite an unresolved crash-recovery record during automatic docking!
+    if auto_member.is_some() && (recovery_hint.is_some() || prev_rec.is_some()) {
+        return;
+    }
+    #[cfg(test)]
+    let cfg_override = cx
+        .global::<CompanionAppState>()
+        .config_override_path
+        .clone();
+    let desired_w = desired_width
+        .unwrap_or_else(|| f64::from(cfg.window_width))
+        .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+    let attach_res = {
+        let st = cx.global_mut::<CompanionAppState>();
+        st.displays.clone_from(&displays);
+        st.docking.update_displays(displays);
+        st.docking.attach(
+            window_id,
+            side,
+            desired_w,
+            recovery_hint.as_ref(),
+            &mut |rec| {
+                #[cfg(test)]
+                if let Some(ref p) = cfg_override {
+                    let mut c = CompanionConfig::load_from_path(p);
+                    c.managed_dock = Some(rec.clone());
+                    return c.save_to_path(p);
+                }
+                persist_managed_dock_record(Some(rec.clone()))
+            },
+        )
+    };
+    match attach_res {
+        Ok(plan) => {
+            if let Some(ref rh) = recovery_hint
+                && rh.window_id == window_id
+            {
+                cx.global_mut::<CompanionAppState>()
+                    .last_state
+                    .pending_recovery = None;
+            }
+            close_sliver_window(cx);
+            panel_macos::set_sidebar_window_resizable(!side.is_docked());
+            if !apply_sidebar_frame_and_sync_bounds(plan.companion_frame, primary_h, cx)
+                && auto_member.is_none()
+            {
+                cx.global_mut::<CompanionAppState>().pending_sidebar_rect =
+                    Some(plan.companion_frame);
+                open_or_show_sidebar_window(cx, true);
+            }
+            let mut cfg2 = load_companion_config_for_app(cx);
+            cfg2.preferred_dock_side = side;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                cfg2.window_width = (plan.effective_sidebar_width as f32).clamp(300.0, 560.0);
+            }
+            let _ = save_companion_config_for_app(&cfg2, cx);
+            let (label, attached_pid, matched_win) = {
+                let st = cx.global::<CompanionAppState>();
+                let ds = st.docking.status();
+                let win_meta = st
+                    .last_state
+                    .attachable_windows
+                    .iter()
+                    .find(|w| w.window_id == window_id)
+                    .cloned();
+                (
+                    ds.attached_host_label
+                        .unwrap_or_else(|| "host window".to_string()),
+                    ds.attached_pid,
+                    win_meta,
+                )
+            };
+            {
+                let st = cx.global_mut::<CompanionAppState>();
+                if auto_member.is_none() {
+                    st.user_cleared_host_pair = false;
+                }
+                st.auto_paired_for_nonempty_yard = true;
+                let source = match auto_member {
+                    Some(member_name) => PairedHostSource::AutoDocked { member_name },
+                    None => PairedHostSource::DockedWindow,
+                };
+                st.last_state.paired_host = Some(PairedHostApp {
+                    pid: attached_pid.or_else(|| matched_win.as_ref().map(|w| w.pid)),
+                    bundle_id: matched_win
+                        .as_ref()
+                        .filter(|w| !w.bundle_id.is_empty())
+                        .map(|w| w.bundle_id.clone()),
+                    app_name: matched_win
+                        .as_ref()
+                        .map_or_else(|| label.clone(), |w| w.app_name.clone()),
+                    source,
+                });
+            }
+            sync_window_behavior_to_ui(cx);
+            set_notice_and_sync(
+                NoticeLevel::Info,
+                format!("{} to {label}", side.label()),
+                None,
+                cx,
+            );
+        }
+        Err(err) => {
+            let st_after = cx.global::<CompanionAppState>().docking.status();
+            if !st_after.mode.is_docked() {
+                close_sliver_window(cx);
+                panel_macos::set_sidebar_window_resizable(true);
+            }
+            if err.host_untouched_or_rolled_back {
+                let prev_was_detached_live_dock = prev_rec.as_ref().is_some_and(|pr| {
+                    prev_status.attached_window_id == Some(pr.window_id)
+                        && prev_status.attached_window_id != Some(window_id)
+                        && st_after.attached_window_id != Some(pr.window_id)
+                });
+                if prev_was_detached_live_dock {
+                    let _ = persist_managed_dock_record_for_app(None, cx);
+                } else {
+                    let _ = persist_managed_dock_record_for_app(prev_rec, cx);
+                }
+            } else if let Some(disk_rec) = load_companion_config_for_app(cx).managed_dock {
+                cx.global_mut::<CompanionAppState>()
+                    .last_state
+                    .pending_recovery = Some((err.message.clone(), disk_rec));
+            }
+            set_notice_and_sync(NoticeLevel::Warning, err.message, None, cx);
+        }
+    }
+    sync_dock_state_to_ui(cx);
 }
 
 fn wall_secs() -> i64 {
@@ -1609,6 +2151,19 @@ fn close_sidebar_window_without_dock_hook(cx: &mut App) {
 
 #[allow(clippy::too_many_lines)]
 fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
+    // Single-click unminimize: if the sidebar window is currently minimized in the macOS Dock
+    // (yellow button), re-arm confirmation disarm timers (`H2`) and deminiaturize immediately
+    // instead of toggling it closed!
+    if cx.has_global::<CompanionAppState>()
+        && cx.global::<CompanionAppState>().sidebar_window.is_some()
+        && panel_macos::is_sidebar_window_minimized()
+    {
+        rearm_confirmation_disarm_timers(cx);
+        let _ = panel_macos::restore_minimized_sidebar_window();
+        sync_dock_policy_and_icon(cx);
+        return;
+    }
+
     // M1: When closing/hiding a docked expanded sidebar, collapse to sliver (restoring the host
     // frame cleanly!) rather than leaving the host window shrunk; when reopening while docked &
     // collapsed, re-expand in lockstep!
@@ -1918,7 +2473,9 @@ fn open_or_show_sidebar_window(cx: &mut App, force_open: bool) {
                         this.open_confirmation_detail(cid, cx);
                     });
                 }
-                panel_macos::configure_active_sidebar_panel_from_appkit();
+                let always_on_top = cx.has_global::<CompanionAppState>()
+                    && cx.global::<CompanionAppState>().last_state.always_on_top;
+                panel_macos::configure_active_sidebar_panel_from_appkit(always_on_top);
                 let is_docked = cx.has_global::<CompanionAppState>()
                     && cx.global::<CompanionAppState>().docking.status().mode.is_docked();
                 panel_macos::set_sidebar_window_resizable(!is_docked);
@@ -2395,6 +2952,11 @@ fn main() {
             docking: docking_backend,
             daemon_lifecycle: Arc::clone(&daemon_lifecycle),
             lifecycle_gen: 0,
+            last_frontmost_pid: None,
+            auto_paired_for_nonempty_yard: false,
+            auto_pair_in_flight: false,
+            auto_pair_generation: 0,
+            user_cleared_host_pair: false,
             hotkeys,
             displays,
             stream_handle: Arc::clone(&stream_handle),
@@ -2613,10 +3175,22 @@ fn main() {
                             ConnectionState::Connected
                         );
                         if prev_connected != now_connected {
+                            if !now_connected {
+                                let st = cx.global_mut::<CompanionAppState>();
+                                st.auto_pair_in_flight = false;
+                                st.auto_pair_generation = st.auto_pair_generation.wrapping_add(1);
+                            }
                             spawn_probe_daemon_launchd_status(cx);
+                        }
+                        if now_connected {
+                            maybe_auto_pair_first_joined_member(cx);
                         }
                     });
                 }
+
+                // Surface Companion alongside its paired/docked harness host app whenever that
+                // host app gains focus (zero Accessibility permission required, normal z-order!).
+                cx.update(poll_frontmost_host_surface);
 
                 // H8: Decay active sliver traffic ticks smoothly while collapsed (zero idle CPU
                 // once all traffic pulses have finished decaying!).
@@ -2844,6 +3418,25 @@ fn main() {
                                     close_sliver_window(cx);
                                     panel_macos::set_sidebar_window_resizable(true);
                                     panel_macos::set_docked_windows_visible(true, true, false);
+                                    // M3: Clear docked/auto-docked pairing when the host window
+                                    // closes so future first-join sessions can auto-pair cleanly.
+                                    {
+                                        let st = cx.global_mut::<CompanionAppState>();
+                                        if st.last_state.paired_host.as_ref().is_some_and(|p| {
+                                            matches!(
+                                                p.source,
+                                                PairedHostSource::DockedWindow
+                                                    | PairedHostSource::AutoDocked { .. }
+                                            )
+                                        }) {
+                                            st.last_state.paired_host = None;
+                                            st.auto_paired_for_nonempty_yard = false;
+                                            st.auto_pair_in_flight = false;
+                                            st.auto_pair_generation =
+                                                st.auto_pair_generation.wrapping_add(1);
+                                        }
+                                    }
+                                    sync_window_behavior_to_ui(cx);
                                     // R2-L-c: If the host closed while collapsed to sliver, reopen
                                     // the floating sidebar so the user is never left with zero windows!
                                     if cx.global::<CompanionAppState>().sidebar_window.is_none() {
@@ -2874,20 +3467,11 @@ fn main() {
                     while let Ok(hk_act) = hotkey_rx.try_recv() {
                         match hk_act {
                             HotkeyAction::ToggleCompanion => {
-                                let docked = cx
-                                    .global::<CompanionAppState>()
-                                    .docking
-                                    .status()
-                                    .mode
-                                    .is_docked();
-                                if docked {
-                                    handle_dock_ui_command(
-                                        DockUiCommand::ToggleCollapseToSliver,
-                                        cx,
-                                    );
-                                } else {
-                                    open_or_show_sidebar_window(cx, false);
-                                }
+                                // M7: Route through `open_or_show_sidebar_window(cx, false)` so a
+                                // minimized docked window unminimizes in one press (with confirmation
+                                // re-disarm), while non-minimized docked windows still collapse/expand
+                                // to sliver cleanly!
+                                open_or_show_sidebar_window(cx, false);
                             }
                             HotkeyAction::ApplyLayout(layout_id) => {
                                 handle_dock_ui_command(
@@ -3239,6 +3823,7 @@ mod gpui_tests {
                     urgent_allowed: false,
                     display_order: 0,
                     group_id: Some("grp-be".to_string()),
+                    host_window_hint: None,
                 },
                 MemberSummary {
                     name: "beta".to_string(),
@@ -3264,6 +3849,7 @@ mod gpui_tests {
                     urgent_allowed: false,
                     display_order: 1,
                     group_id: Some("grp-be".to_string()),
+                    host_window_hint: None,
                 },
             ],
             total_members: 2,
@@ -4531,6 +5117,11 @@ mod gpui_tests {
                 )),
                 daemon_lifecycle: Arc::new(panel_macos::PlatformDaemonLifecycle),
                 lifecycle_gen: 0,
+                last_frontmost_pid: None,
+                auto_paired_for_nonempty_yard: false,
+                auto_pair_in_flight: false,
+                auto_pair_generation: 0,
+                user_cleared_host_pair: false,
                 hotkeys,
                 displays: vec![DisplayInfo::fallback_primary()],
                 stream_handle: Arc::new(sh),
@@ -4907,6 +5498,11 @@ mod gpui_tests {
                 docking: Box::new(backend),
                 daemon_lifecycle: Arc::new(panel_macos::PlatformDaemonLifecycle),
                 lifecycle_gen: 0,
+                last_frontmost_pid: None,
+                auto_paired_for_nonempty_yard: false,
+                auto_pair_in_flight: false,
+                auto_pair_generation: 0,
+                user_cleared_host_pair: false,
                 hotkeys,
                 displays: vec![DisplayInfo::fallback_primary()],
                 stream_handle: Arc::new(sh),
@@ -6141,6 +6737,11 @@ mod gpui_tests {
                 daemon_lifecycle: Arc::clone(&mock_lc)
                     as Arc<dyn panel_macos::DaemonLifecycleBackend>,
                 lifecycle_gen: 0,
+                last_frontmost_pid: None,
+                auto_paired_for_nonempty_yard: false,
+                auto_pair_in_flight: false,
+                auto_pair_generation: 0,
+                user_cleared_host_pair: false,
                 hotkeys,
                 displays: vec![DisplayInfo::fallback_primary()],
                 stream_handle: Arc::new(sh),
@@ -6238,18 +6839,29 @@ mod gpui_tests {
             );
         });
 
-        // 3. Preferences modal shows `Restart` and `Stop Daemon`; both work cleanly!
+        // 3. Preferences modal shows `Restart`, `Stop Daemon`, and Window & Host App behavior toggles!
         cx.update_window(handle.into(), |_, window, cx| {
             view.update(cx, |v, cx| v.open_settings(window, cx));
             window.render_frame(cx);
             assert!(window.find("btn-settings-restart-daemon").visible());
             assert!(window.find("btn-settings-stop-daemon").visible());
+            assert!(window.find("btn-settings-always-on-top").visible());
+            assert!(window.find("btn-settings-surface-host").visible());
+            assert!(window.find("btn-settings-auto-pair").visible());
+            assert!(!view.read(cx).state.always_on_top);
+            assert!(view.read(cx).state.surface_with_host_app);
+            assert!(view.read(cx).state.auto_pair_on_first_join);
+            window.click("btn-settings-always-on-top", cx);
             window.click("btn-settings-restart-daemon", cx);
             window.render_frame(cx);
         })
-        .expect("click restart in settings");
+        .expect("click restart & always-on-top in settings");
         cx.run_until_parked();
         cx.update(|cx| {
+            assert!(
+                view.read(cx).state.always_on_top,
+                "toggling Always on Top in Preferences must update live state"
+            );
             assert_eq!(*mock_lc.restarts.lock().expect("lock"), 1);
             assert_eq!(
                 view.read(cx).state.daemon_launchd_state,
@@ -6337,5 +6949,501 @@ mod gpui_tests {
             assert_eq!(notice.level, NoticeLevel::Error);
             assert!(notice.message.contains("untrusted or revoked"));
         });
+    }
+
+    #[test]
+    fn frontmost_surface_tracks_accessory_transitions_and_suppresses_during_confirmation_modal() {
+        let paired = PairedHostApp {
+            pid: Some(100),
+            bundle_id: Some("com.cmuxterm.app".to_string()),
+            app_name: "cmux".to_string(),
+            source: PairedHostSource::AutoFirstJoin {
+                member_name: "alpha".to_string(),
+            },
+        };
+        let cmux = panel_macos::FrontmostApp {
+            pid: 100,
+            bundle_id: "com.cmuxterm.app".to_string(),
+            name: "cmux".to_string(),
+            is_regular: true,
+        };
+        let companion_accessory = panel_macos::FrontmostApp {
+            pid: 200,
+            bundle_id: "dev.callyard.companion".to_string(),
+            name: "CallyardCompanion".to_string(),
+            is_regular: false,
+        };
+        let spotlight_accessory = panel_macos::FrontmostApp {
+            pid: 300,
+            bundle_id: "com.apple.Spotlight".to_string(),
+            name: "Spotlight".to_string(),
+            is_regular: false,
+        };
+        let chrome = panel_macos::FrontmostApp {
+            pid: 400,
+            bundle_id: "com.google.Chrome".to_string(),
+            name: "Google Chrome".to_string(),
+            is_regular: true,
+        };
+
+        let mut last_pid = None;
+        // Initial switch to cmux -> raises once.
+        assert!(evaluate_frontmost_surface_transition(
+            &mut last_pid,
+            Some(&cmux),
+            200,
+            Some(&paired),
+            false
+        ));
+        // Staying on cmux -> does NOT repeatedly raise.
+        assert!(!evaluate_frontmost_surface_transition(
+            &mut last_pid,
+            Some(&cmux),
+            200,
+            Some(&paired),
+            false
+        ));
+        // M6: Switch to Companion in Accessory policy -> updates last_pid, does not raise.
+        assert!(!evaluate_frontmost_surface_transition(
+            &mut last_pid,
+            Some(&companion_accessory),
+            200,
+            Some(&paired),
+            false
+        ));
+        assert_eq!(last_pid, Some(200));
+        // Returning to cmux after Accessory Companion -> MUST raise!
+        assert!(evaluate_frontmost_surface_transition(
+            &mut last_pid,
+            Some(&cmux),
+            200,
+            Some(&paired),
+            false
+        ));
+        // M6: Switch to Spotlight (Accessory) -> back to cmux -> MUST raise!
+        assert!(!evaluate_frontmost_surface_transition(
+            &mut last_pid,
+            Some(&spotlight_accessory),
+            200,
+            Some(&paired),
+            false
+        ));
+        assert!(evaluate_frontmost_surface_transition(
+            &mut last_pid,
+            Some(&cmux),
+            200,
+            Some(&paired),
+            false
+        ));
+        // Switch to unrelated Chrome -> does NOT raise.
+        assert!(!evaluate_frontmost_surface_transition(
+            &mut last_pid,
+            Some(&chrome),
+            200,
+            Some(&paired),
+            false
+        ));
+        // H2: Returning to cmux while a confirmation modal is open MUST suppress automatic raising!
+        assert!(!evaluate_frontmost_surface_transition(
+            &mut last_pid,
+            Some(&cmux),
+            200,
+            Some(&paired),
+            true
+        ));
+    }
+
+    #[test]
+    fn select_unambiguous_auto_dock_window_handles_exact_title_single_and_ambiguous_multi_window() {
+        let mk = |wid: u32, pid: u32, title: &str, fs: bool, min: bool, on: bool| {
+            docking::AttachableWindow {
+                window_id: wid,
+                pid,
+                pid_start_time: 10,
+                bundle_id: "com.cmuxterm.app".to_string(),
+                app_name: "cmux".to_string(),
+                title: title.to_string(),
+                frame: docking::ScreenRect::new(0.0, 0.0, 1200.0, 800.0),
+                display_id: 1,
+                is_terminal_host: true,
+                is_fullscreen: fs,
+                is_minimized: min,
+                is_onscreen: on,
+            }
+        };
+        let empty_hint = callyard_protocol::FocusedWindowHint {
+            bundle_id: None,
+            app_pid: None,
+            window_id: None,
+            title: None,
+            root_pid: Some(400),
+            tmux_client_pid: None,
+        };
+
+        // Single eligible window -> auto-docks cleanly.
+        let one_win = vec![
+            mk(10, 100, "main", false, false, true),
+            mk(11, 100, "minimized", false, true, true),
+            mk(12, 100, "fullscreen", true, false, true),
+            mk(13, 100, "other-space", false, false, false),
+            mk(99, 999, "wrong-pid", false, false, true),
+        ];
+        assert_eq!(
+            select_unambiguous_auto_dock_window(100, &empty_hint, &one_win),
+            Some(10)
+        );
+
+        // M1: Multiple eligible windows for same app with non-numeric/absent window_id & no title
+        // -> MUST refuse to guess an unrelated window!
+        let two_wins = vec![
+            mk(10, 100, "work-a", false, false, true),
+            mk(20, 100, "work-b", false, false, true),
+        ];
+        let non_numeric_hint = callyard_protocol::FocusedWindowHint {
+            window_id: Some("term_abc".to_string()),
+            ..empty_hint.clone()
+        };
+        assert_eq!(
+            select_unambiguous_auto_dock_window(100, &non_numeric_hint, &two_wins),
+            None
+        );
+
+        // Exact unique title disambiguates between multiple windows.
+        let title_hint = callyard_protocol::FocusedWindowHint {
+            title: Some("work-b".to_string()),
+            ..empty_hint.clone()
+        };
+        assert_eq!(
+            select_unambiguous_auto_dock_window(100, &title_hint, &two_wins),
+            Some(20)
+        );
+
+        // Duplicate titles stay ambiguous -> None.
+        let dup_titles = vec![
+            mk(10, 100, "zsh", false, false, true),
+            mk(20, 100, "zsh", false, false, true),
+        ];
+        let dup_hint = callyard_protocol::FocusedWindowHint {
+            title: Some("zsh".to_string()),
+            ..empty_hint.clone()
+        };
+        assert_eq!(
+            select_unambiguous_auto_dock_window(100, &dup_hint, &dup_titles),
+            None
+        );
+
+        // Exact numeric CGWindowID picks that window (only if PID also matches!).
+        let wid_hint = callyard_protocol::FocusedWindowHint {
+            window_id: Some("20".to_string()),
+            ..empty_hint
+        };
+        assert_eq!(
+            select_unambiguous_auto_dock_window(100, &wid_hint, &two_wins),
+            Some(20)
+        );
+        assert_eq!(
+            select_unambiguous_auto_dock_window(999, &wid_hint, &two_wins),
+            None
+        );
+    }
+
+    #[gpui_kit::test]
+    #[allow(clippy::too_many_lines)]
+    fn auto_pair_stale_resolution_yard_turnover_pending_recovery_and_reset_defaults(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            register_keybindings(cx);
+        });
+
+        let cfg_path = std::env::temp_dir().join(format!(
+            "callyard-autopair-test-{}-{}.json",
+            std::process::id(),
+            now_ms()
+        ));
+        let cfg = CompanionConfig::default();
+        cfg.save_to_path(&cfg_path).expect("save cfg");
+
+        let mk_member = |name: &str, conv: &str, epoch: i64, att_gen: i64, root_pid: u32| {
+            let mut m = populated_snapshot().members[0].clone();
+            m.name = name.to_string();
+            m.conversation_id = conv.to_string();
+            m.native_session_id = conv.to_string();
+            m.membership_epoch = epoch;
+            m.attachment_gen = att_gen;
+            m.host_window_hint = Some(callyard_protocol::FocusedWindowHint {
+                bundle_id: None,
+                app_pid: None,
+                window_id: Some("10".to_string()),
+                title: Some("dev".to_string()),
+                root_pid: Some(root_pid),
+                tmux_client_pid: None,
+            });
+            m
+        };
+
+        let mk_snap = |members: Vec<MemberSummary>| {
+            let mut s = populated_snapshot();
+            s.total_members = members.len();
+            s.members = members;
+            s.pending_confirmations.clear();
+            s.total_pending_confirmations = 0;
+            s.recent_alerts.clear();
+            s.operator_mailbox.clear();
+            s
+        };
+
+        let client = CompanionClient::new("/nonexistent/autopair.sock".into());
+        let (sh, _rx) = spawn_daemon_stream(client.clone());
+        sh.shutdown();
+
+        let mut init_state = CompanionState::new(ThemeId::SwitchboardObsidian, false);
+        init_state.apply_config(&cfg, 1_000);
+        init_state.apply_snapshot(
+            mk_snap(vec![mk_member("alpha", "conv-1", 1, 1, 400)]),
+            vec![],
+            client::SnapshotSyncMode::InitialConnect,
+            1_000,
+            100,
+        );
+        // Seed an armed confirmation modal + confirmation row to verify H2 re-arming!
+        init_state.modal_opened_at_ms = 100;
+        init_state.active_confirmation_detail = Some(callyard_protocol::ConfirmationDetailView {
+            confirmation_id: "cfm-1".to_string(),
+            action_kind: "join_proposal".to_string(),
+            binding_sha256: "deadbeef".to_string(),
+            status: "pending".to_string(),
+            initiator_surface: "agent_session".to_string(),
+            approver_surface: None,
+            display_summary: "Approve join".to_string(),
+            display_json: Some(serde_json::json!({"complete": true})),
+            created_at: 90,
+            expires_at: 9_999_999_999,
+        });
+        init_state.attention_rows.push(state::AttentionRow {
+            key: "cfm:cfm-1".to_string(),
+            title: "join_proposal".to_string(),
+            subtitle: "Approve join".to_string(),
+            badge: "PENDING".to_string(),
+            is_urgent: false,
+            first_seen_ms: 100,
+            obsolete: false,
+            kind: state::AttentionKind::Confirmation(callyard_protocol::ConfirmationSummaryView {
+                confirmation_id: "cfm-1".to_string(),
+                action_kind: "join_proposal".to_string(),
+                binding_sha256: "deadbeef".to_string(),
+                status: "pending".to_string(),
+                initiator_surface: "agent_session".to_string(),
+                approver_surface: None,
+                summary_preview: "Approve join".to_string(),
+                has_full_detail: true,
+                created_at: 90,
+                expires_at: 9_999_999_999,
+            }),
+        });
+
+        let vm = init_state.to_tray_view_model(false, false);
+
+        cx.update(|cx| {
+            let (hotkeys, _) = GlobalHotkeyManager::init(None, &[]);
+            cx.set_global(CompanionAppState {
+                tray: None,
+                vm,
+                docking: Box::new(docking::FloatingNoopBackend::new(
+                    docking::AccessibilityTrust::Trusted,
+                )),
+                daemon_lifecycle: Arc::new(panel_macos::PlatformDaemonLifecycle),
+                lifecycle_gen: 0,
+                last_frontmost_pid: None,
+                auto_paired_for_nonempty_yard: false,
+                auto_pair_in_flight: false,
+                auto_pair_generation: 0,
+                user_cleared_host_pair: false,
+                hotkeys,
+                displays: vec![DisplayInfo::fallback_primary()],
+                stream_handle: Arc::new(sh),
+                client: client.clone(),
+                sidebar_window: None,
+                sidebar_view: None,
+                sidebar_opening: false,
+                sliver_window: None,
+                sliver_view: None,
+                sliver_opening: false,
+                pending_confirmation_detail_id: None,
+                pending_open_preferences: false,
+                pending_open_dock_modal: false,
+                pending_sidebar_rect: None,
+                cached_fonts: None,
+                last_state: init_state.clone(),
+                config_override_path: Some(cfg_path.clone()),
+            });
+        });
+
+        let real_cb: ui::DockingActionCallback = Arc::new(handle_dock_ui_command);
+        let mut view_holder: Option<Entity<CompanionView>> = None;
+        let handle = cx.open_window(Size::new(px(390.0), px(720.0)), |window, cx| {
+            let view = cx.new(|cx| {
+                CompanionView::new_with_fonts(
+                    init_state.clone(),
+                    client.clone(),
+                    None,
+                    None,
+                    None,
+                    Some(real_cb),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            view_holder = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = view_holder.expect("view initialized");
+        cx.update(|cx| {
+            let st = cx.global_mut::<CompanionAppState>();
+            st.sidebar_window = Some(handle.into());
+            st.sidebar_view = Some(view.clone());
+        });
+
+        let cmux_app = docking::RunningGuiApp {
+            pid: 100,
+            bundle_id: "com.cmuxterm.app".to_string(),
+            name: "cmux".to_string(),
+        };
+
+        // 1. H2: `rearm_confirmation_disarm_timers` refreshes modal & confirmation row timestamps.
+        cx.update(|cx| {
+            assert!(has_open_confirmation_modal(cx));
+            rearm_confirmation_disarm_timers(cx);
+            let v = view.read(cx);
+            assert!(v.state.modal_opened_at_ms > 100);
+            assert!(v.state.attention_rows[0].first_seen_ms > 100);
+        });
+
+        // 2. M2: Stale async resolution rejected when epoch/attachment_gen changes mid-flight!
+        cx.update(|cx| {
+            let cand = pick_auto_pair_candidate(cx).expect("pick candidate");
+            cx.global_mut::<CompanionAppState>()
+                .last_state
+                .apply_snapshot(
+                    mk_snap(vec![mk_member("alpha", "conv-1", 2, 1, 400)]),
+                    vec![],
+                    client::SnapshotSyncMode::Reconcile,
+                    2_000,
+                    200,
+                );
+            apply_auto_pair_resolution(&cand, Some(cmux_app.clone()), cx);
+            assert!(
+                cx.global::<CompanionAppState>()
+                    .last_state
+                    .paired_host
+                    .is_none(),
+                "M2: stale resolution from epoch 1 must be ignored once member is on epoch 2"
+            );
+        });
+
+        // 3. M5: Pending recovery record blocks auto-dock while still setting zero-TCC AutoFirstJoin!
+        cx.update(|cx| {
+            cx.global_mut::<CompanionAppState>()
+                .last_state
+                .pending_recovery = Some((
+                "recovery pending".to_string(),
+                docking::ManagedDockRecord {
+                    app_id: "com.apple.Terminal".to_string(),
+                    pid: 55,
+                    pid_start_time: 1,
+                    window_id: 99,
+                    display_id: 1,
+                    side: DockMode::DockedRight,
+                    original_frame: docking::ScreenRect::new(0.0, 0.0, 1000.0, 700.0),
+                    last_applied_frame: docking::ScreenRect::new(0.0, 0.0, 700.0, 700.0),
+                    last_observed_frame: docking::ScreenRect::new(0.0, 0.0, 700.0, 700.0),
+                    docking_gen: 1,
+                    collapsed: false,
+                    user_repositioned: false,
+                },
+            ));
+            let cand = pick_auto_pair_candidate(cx).expect("pick candidate with pending recovery");
+            apply_auto_pair_resolution(&cand, Some(cmux_app.clone()), cx);
+            let st = cx.global::<CompanionAppState>();
+            assert!(
+                matches!(
+                    st.last_state.paired_host.as_ref().map(|p| &p.source),
+                    Some(PairedHostSource::AutoFirstJoin { .. })
+                ),
+                "M5: zero-TCC AutoFirstJoin still succeeds with pending recovery"
+            );
+            assert!(
+                st.last_state.pending_recovery.is_some(),
+                "M5: pending crash recovery MUST NOT be cleared/overwritten by auto-pair"
+            );
+        });
+
+        // 4. M3: Yard empties (`1 -> 0`) -> clears AutoFirstJoin (in BOTH AppState & UI view!)
+        //    and allows fresh first-join (`0 -> 1`).
+        cx.update(|cx| {
+            cx.global_mut::<CompanionAppState>()
+                .last_state
+                .apply_snapshot(
+                    mk_snap(vec![]),
+                    vec![],
+                    client::SnapshotSyncMode::Reconcile,
+                    3_000,
+                    300,
+                );
+            assert!(pick_auto_pair_candidate(cx).is_none());
+            let st = cx.global::<CompanionAppState>();
+            assert!(
+                st.last_state.paired_host.is_none(),
+                "M3: empty yard must clear AutoFirstJoin pairing"
+            );
+            assert!(
+                view.read(cx).state.paired_host.is_none(),
+                "M3: empty yard must sync cleared paired_host to UI view"
+            );
+            assert!(!st.auto_paired_for_nonempty_yard);
+            assert!(!st.user_cleared_host_pair);
+
+            cx.global_mut::<CompanionAppState>()
+                .last_state
+                .apply_snapshot(
+                    mk_snap(vec![mk_member("beta", "conv-2", 1, 1, 401)]),
+                    vec![],
+                    client::SnapshotSyncMode::Reconcile,
+                    4_000,
+                    400,
+                );
+            let cand2 = pick_auto_pair_candidate(cx).expect("second yard cycle candidate");
+            assert_eq!(cand2.member_name, "beta");
+
+            // Manual Unpair sets `user_cleared_host_pair` and invalidates in-flight resolution.
+            handle_dock_ui_command(DockUiCommand::ClearPairedHost, cx);
+            apply_auto_pair_resolution(&cand2, Some(cmux_app.clone()), cx);
+            assert!(
+                cx.global::<CompanionAppState>()
+                    .last_state
+                    .paired_host
+                    .is_none(),
+                "manual ClearPairedHost must invalidate in-flight auto-pair"
+            );
+        });
+
+        // 5. L1: `Reset Defaults` propagates `always_on_top` back to `CompanionAppState`!
+        cx.update(|cx| {
+            handle_dock_ui_command(DockUiCommand::SetAlwaysOnTop(true), cx);
+            assert!(cx.global::<CompanionAppState>().last_state.always_on_top);
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| v.reset_visual_defaults(window, cx));
+        })
+        .expect("reset visual defaults");
+        cx.update(|cx| {
+            assert!(
+                !cx.global::<CompanionAppState>().last_state.always_on_top,
+                "L1: Reset Defaults must sync always_on_top=false back to CompanionAppState"
+            );
+        });
+        let _ = std::fs::remove_file(&cfg_path);
     }
 }

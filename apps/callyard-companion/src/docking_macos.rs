@@ -14,7 +14,26 @@
 //!   host window close, Accessibility-denied/stale-grant fallback, Vorssaint-plus layouts, and
 //!   deep GUI OS-window raise (`NSRunningApplication` + `AXRaise`).
 
-use crate::docking::{AccessibilityTrust, FloatingNoopBackend, WindowDockingBackend};
+use crate::docking::{
+    AccessibilityTrust, FloatingNoopBackend, RunningGuiApp, WindowDockingBackend,
+};
+
+/// Resolves the live enclosing regular macOS GUI application (e.g. `cmux`, `Rex`, `Terminal`,
+/// `iTerm2`, `Ghostty`) for a session's [`callyard_protocol::FocusedWindowHint`] using `NSWorkspace`
+/// + `sysctl` ancestry (zero Accessibility or Screen Recording permissions required).
+pub fn resolve_running_gui_app_for_hint(
+    hint: &callyard_protocol::FocusedWindowHint,
+) -> Option<RunningGuiApp> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::resolve_running_gui_app_for_hint_impl(hint)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = hint;
+        None
+    }
+}
 
 /// Creates the platform's [`WindowDockingBackend`].
 ///
@@ -498,6 +517,25 @@ mod macos {
             .unwrap_or(comm_slice.len());
         let comm = String::from_utf8_lossy(&comm_slice[..nul_pos]).into_owned();
         Some((parent_pid, start_secs, comm))
+    }
+
+    /// Resolves the live enclosing regular macOS GUI application for a session hint using ONLY
+    /// kernel-verified `root_pid` or daemon-verified `tmux_client_pid` ancestry (`H1`, zero TCC).
+    pub(super) fn resolve_running_gui_app_for_hint_impl(
+        hint: &FocusedWindowHint,
+    ) -> Option<RunningGuiApp> {
+        let gui_apps = running_gui_apps_snapshot();
+        let mut seeds = Vec::new();
+        if let Some(p) = hint.root_pid {
+            seeds.push(p);
+        }
+        if let Some(p) = hint.tmux_client_pid {
+            seeds.push(p);
+        }
+        let procs = collect_ancestry_map(&seeds);
+        let gui_pid =
+            crate::docking::resolve_verified_gui_app_pid_for_auto_pair(hint, &procs, &gui_apps)?;
+        gui_apps.into_iter().find(|a| a.pid == gui_pid)
     }
 
     /// Builds the process ancestry map needed by [`resolve_gui_app_pid`] starting from candidate PIDs.

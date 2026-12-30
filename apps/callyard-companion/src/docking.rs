@@ -1291,6 +1291,58 @@ pub fn resolve_gui_app_pid(
     None
 }
 
+/// Strict, ancestry-verified GUI app PID resolver for automatic first-join pairing and
+/// auto-docking (`H1`).
+///
+/// Unlike [`resolve_gui_app_pid`] (which is only used for operator-initiated `focus`), automatic
+/// pairing/docking MUST NOT trust unverified registration metadata (`app_pid` or `bundle_id`
+/// fallbacks) to target or resize an unrelated GUI application. Only kernel-verified `root_pid`
+/// process ancestry and daemon-verified `tmux_client_pid` ancestry are accepted.
+pub fn resolve_verified_gui_app_pid_for_auto_pair(
+    hint: &FocusedWindowHint,
+    procs: &HashMap<u32, ProcessNode>,
+    gui_apps: &[RunningGuiApp],
+) -> Option<u32> {
+    let gui_by_pid: HashMap<u32, &RunningGuiApp> = gui_apps.iter().map(|a| (a.pid, a)).collect();
+
+    let walk_to_gui = |start_pid: u32| -> Option<u32> {
+        let mut cur = start_pid;
+        let mut visited = HashSet::new();
+        for _ in 0..32 {
+            if cur <= 1 || !visited.insert(cur) {
+                break;
+            }
+            if let Some(app) = gui_by_pid.get(&cur)
+                && (!app.bundle_id.trim().is_empty() || !is_non_gui_process_name(&app.name))
+            {
+                return Some(cur);
+            }
+            let Some(node) = procs.get(&cur) else {
+                break;
+            };
+            cur = node.ppid;
+        }
+        None
+    };
+
+    // 1. Kernel-verified session root PID ancestry (works for cmux, Rex, Terminal, Ghostty, etc.).
+    if let Some(root_pid) = hint.root_pid
+        && let Some(gui_pid) = walk_to_gui(root_pid)
+    {
+        return Some(gui_pid);
+    }
+
+    // 2. Daemon-verified tmux client PID ancestry (only when `root_pid` is detached under a
+    // `tmux` server whose parent is `ppid 1`).
+    if let Some(client_pid) = hint.tmux_client_pid
+        && let Some(gui_pid) = walk_to_gui(client_pid)
+    {
+        return Some(gui_pid);
+    }
+
+    None
+}
+
 /// Vorssaint-plus saved window slot stored normalized `(0.0..=1.0)` against its target display's
 /// `visible_frame` (`M4.5b-04`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3227,6 +3279,110 @@ mod tests {
         assert!(
             host_matches_managed_frame(expand_plan.host_frame, &staged_expand, false),
             "R4-M1: freshly expanded host must match staged record for recovery and side-switching"
+        );
+    }
+
+    #[test]
+    fn resolve_verified_gui_app_pid_rejects_spoofed_app_pid_and_bundle_id() {
+        let gui_apps = vec![
+            RunningGuiApp {
+                pid: 100,
+                bundle_id: "com.cmuxterm.app".to_string(),
+                name: "cmux".to_string(),
+            },
+            RunningGuiApp {
+                pid: 900,
+                bundle_id: "com.apple.Safari".to_string(),
+                name: "Safari".to_string(),
+            },
+        ];
+        let mut procs = HashMap::new();
+        // Session root_pid 400 -> zsh 300 -> cmux 100.
+        procs.insert(
+            400,
+            ProcessNode {
+                pid: 400,
+                ppid: 300,
+                name: "claude".to_string(),
+            },
+        );
+        procs.insert(
+            300,
+            ProcessNode {
+                pid: 300,
+                ppid: 100,
+                name: "zsh".to_string(),
+            },
+        );
+        // Detached tmux session root_pid 550 -> tmux server 500 -> ppid 1,
+        // while daemon-verified tmux_client_pid 600 -> zsh 300 -> cmux 100.
+        procs.insert(
+            550,
+            ProcessNode {
+                pid: 550,
+                ppid: 500,
+                name: "codex".to_string(),
+            },
+        );
+        procs.insert(
+            500,
+            ProcessNode {
+                pid: 500,
+                ppid: 1,
+                name: "tmux".to_string(),
+            },
+        );
+        procs.insert(
+            600,
+            ProcessNode {
+                pid: 600,
+                ppid: 300,
+                name: "tmux".to_string(),
+            },
+        );
+
+        // H1: Even if `app_pid` / `bundle_id` point at Safari, verified resolution MUST follow
+        // kernel `root_pid` ancestry to cmux (100)!
+        let spoofed_with_root = FocusedWindowHint {
+            bundle_id: Some("com.apple.Safari".to_string()),
+            app_pid: Some(900),
+            window_id: None,
+            title: None,
+            root_pid: Some(400),
+            tmux_client_pid: None,
+        };
+        assert_eq!(
+            resolve_verified_gui_app_pid_for_auto_pair(&spoofed_with_root, &procs, &gui_apps),
+            Some(100)
+        );
+
+        // H1: Without verified ancestry (`root_pid` detached, no `tmux_client_pid`), spoofed
+        // `app_pid` and `bundle_id` MUST return `None` instead of targeting Safari!
+        let spoofed_only = FocusedWindowHint {
+            bundle_id: Some("com.apple.Safari".to_string()),
+            app_pid: Some(900),
+            window_id: None,
+            title: None,
+            root_pid: Some(550),
+            tmux_client_pid: None,
+        };
+        assert_eq!(
+            resolve_verified_gui_app_pid_for_auto_pair(&spoofed_only, &procs, &gui_apps),
+            None
+        );
+
+        // M8: Detached tmux server with daemon-verified `tmux_client_pid` resolves cleanly to cmux.
+        let tmux_verified = FocusedWindowHint {
+            bundle_id: None,
+            app_pid: Some(500),
+            window_id: Some("@4".to_string()),
+            title: Some("dev".to_string()),
+            root_pid: Some(550),
+            tmux_client_pid: Some(600),
+        };
+        assert_eq!(
+            resolve_verified_gui_app_pid_for_auto_pair(&tmux_verified, &procs, &gui_apps),
+            Some(100)
         );
     }
 }

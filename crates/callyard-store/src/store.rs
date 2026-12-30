@@ -867,11 +867,21 @@ impl Store {
             .endpoint_meta
             .get("root_pid_start_time")
             .and_then(serde_json::Value::as_i64);
+        // H1: Never accept caller-supplied `tmux_client_pid` in untrusted registration payloads;
+        // only daemon-side `TmuxHost` enrichment (after validating socket ownership) may write it.
         let os_window_meta_str = p
             .endpoint_meta
             .get("os_window")
             .filter(|v| !v.is_null())
-            .and_then(|v| serde_json::to_string(v).ok());
+            .and_then(|v| {
+                if let Some(obj) = v.as_object() {
+                    let mut cleaned = obj.clone();
+                    cleaned.remove("tmux_client_pid");
+                    serde_json::to_string(&serde_json::Value::Object(cleaned)).ok()
+                } else {
+                    serde_json::to_string(v).ok()
+                }
+            });
 
         let conversation_id = if let Some(cid) = existing_conv {
             tx.execute(
@@ -3407,11 +3417,63 @@ impl Store {
     pub fn list_members(&self) -> Result<Vec<MemberSummary>, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        Self::list_members_tx(&tx)
+        Self::list_members_tx(&tx, false)
+    }
+
+    /// Builds an operator-only [`callyard_protocol::FocusedWindowHint`] for `WatchSnapshot`
+    /// member rows without ever trusting registration-supplied `app_pid` or `bundle_id` (`H1`).
+    /// Only kernel-verified `root_pid`, daemon-enriched `tmux_client_pid` (when `host_kind ==
+    /// "tmux"`), and window-disambiguation metadata (`window_id`, `title`) are emitted.
+    fn build_member_host_window_hint(
+        root_pid_raw: i64,
+        host_kind: &str,
+        os_meta_raw: &str,
+    ) -> Option<callyard_protocol::FocusedWindowHint> {
+        let meta: serde_json::Value = serde_json::from_str(os_meta_raw).unwrap_or_default();
+        let window_id = meta
+            .get("window_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let title = meta
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let root_pid = u32::try_from(root_pid_raw).ok().filter(|&p| p > 0);
+        let tmux_client_pid = if host_kind == "tmux" {
+            meta.get("tmux_client_pid")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|p| u32::try_from(p).ok())
+                .filter(|&p| p > 0)
+        } else {
+            None
+        };
+        if window_id.is_some() || title.is_some() || root_pid.is_some() || tmux_client_pid.is_some()
+        {
+            Some(callyard_protocol::FocusedWindowHint {
+                bundle_id: None,
+                app_pid: None,
+                window_id,
+                title,
+                root_pid,
+                tmux_client_pid,
+            })
+        } else {
+            None
+        }
     }
 
     /// Lists all active and offline members inside an existing SQLite transaction (`M4`).
-    pub(crate) fn list_members_tx(tx: &Transaction<'_>) -> Result<Vec<MemberSummary>, StoreError> {
+    /// `include_host_hints` MUST be `true` ONLY for operator-authenticated `WatchSnapshot`
+    /// queries (never for peer `list`/`find` calls) so GUI window titles and host PIDs are never
+    /// disclosed to joined agent sessions.
+    pub(crate) fn list_members_tx(
+        tx: &Transaction<'_>,
+        include_host_hints: bool,
+    ) -> Result<Vec<MemberSummary>, StoreError> {
         let machine_id: String = tx
             .query_row("SELECT value FROM meta WHERE key = 'machine_id'", [], |r| {
                 r.get(0)
@@ -3432,7 +3494,10 @@ impl Store {
                     m.dnd_until,
                     m.urgent_allowed,
                     COALESCE(gm.display_order, m.display_order) AS effective_display_order,
-                    gm.group_id
+                    gm.group_id,
+                    COALESCE(a.root_pid, 0),
+                    COALESCE(a.host_kind, 'plain'),
+                    COALESCE(a.os_window_meta_json, '{}')
              FROM memberships m
              JOIN conversations c ON c.conversation_id = m.conversation_id
              LEFT JOIN attachments a ON a.conversation_id = m.conversation_id AND a.active = 1
@@ -3448,6 +3513,14 @@ impl Store {
                 let permission_mode: String = r.get(6)?;
                 let isolation: IsolationBoundary =
                     classify_isolation(&harness, &sandbox_mode, &permission_mode);
+                let root_pid_raw: i64 = r.get(21)?;
+                let host_kind: String = r.get(22)?;
+                let os_meta_raw: String = r.get(23)?;
+                let host_window_hint = if include_host_hints {
+                    Self::build_member_host_window_hint(root_pid_raw, &host_kind, &os_meta_raw)
+                } else {
+                    None
+                };
                 Ok(MemberSummary {
                     name: r.get(0)?,
                     description: r.get(1)?,
@@ -3472,6 +3545,7 @@ impl Store {
                     urgent_allowed: r.get::<_, i64>(18)? != 0,
                     display_order: r.get(19)?,
                     group_id: r.get(20)?,
+                    host_window_hint,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -8937,5 +9011,102 @@ mod tests {
             .expect("priority notice must skip stalled peer mail");
         assert_eq!(c_op.msg_id, op_msg.msg_id);
         assert_eq!(c_op.lane, DeliveryLane::OperatorPriority);
+    }
+
+    #[test]
+    fn watch_snapshot_emits_verified_host_hint_while_peer_list_and_find_omit_it() {
+        let store = Store::open_in_memory().expect("store");
+        let now = 1_770_000_000;
+
+        // Register a session attempting to spoof `app_pid`, `bundle_id`, and `tmux_client_pid`
+        // via untrusted registration metadata (`H1`).
+        let mut params = reg_params("claude", "sess-hint-1", now);
+        params.root_pid = 4123;
+        params.endpoint_meta = serde_json::json!({
+            "host_kind": "tmux",
+            "os_window": {
+                "app_pid": 99999,
+                "bundle_id": "com.apple.Safari",
+                "tmux_client_pid": 88888,
+                "window_id": "42",
+                "title": "dev-shell"
+            }
+        });
+        let reg = store.register_session(&params, true).expect("register");
+        store
+            .join_conversation(
+                &reg.conversation_id,
+                "alpha",
+                "worker alpha",
+                false,
+                now + 1,
+            )
+            .expect("join");
+
+        // Peer `list_members` and `find_members` MUST omit `host_window_hint` completely.
+        let peer_listed = store.list_members().expect("list_members");
+        assert_eq!(peer_listed.len(), 1);
+        assert!(peer_listed[0].host_window_hint.is_none());
+        let peer_json = serde_json::to_string(&peer_listed[0]).expect("serialize peer member");
+        assert!(
+            !peer_json.contains("host_window_hint"),
+            "peer MemberSummary JSON must omit host_window_hint: {peer_json}"
+        );
+        let peer_found = store.find_members("alpha").expect("find_members");
+        assert_eq!(peer_found.len(), 1);
+        assert!(peer_found[0].host_window_hint.is_none());
+
+        // Operator `read_watch_snapshot_data` emits ONLY kernel-verified `root_pid` +
+        // disambiguation fields (`window_id`, `title`), rejecting registration-spoofed `app_pid`,
+        // `bundle_id`, and `tmux_client_pid`!
+        let snap1 = store
+            .read_watch_snapshot_data(10, 10, now + 2)
+            .expect("watch_snapshot 1");
+        let h1 = snap1.members[0]
+            .host_window_hint
+            .as_ref()
+            .expect("operator WatchSnapshot must include host_window_hint");
+        assert_eq!(h1.root_pid, Some(4123));
+        assert_eq!(h1.app_pid, None);
+        assert_eq!(h1.bundle_id, None);
+        assert_eq!(
+            h1.tmux_client_pid, None,
+            "H1: registration-supplied tmux_client_pid must be stripped"
+        );
+        assert_eq!(h1.window_id.as_deref(), Some("42"));
+        assert_eq!(h1.title.as_deref(), Some("dev-shell"));
+
+        // Daemon-side host enrichment (`update_attachment_host_surface`) MAY persist a verified
+        // `tmux_client_pid` for `host_kind == "tmux"` (`M8`), which `WatchSnapshot` surfaces.
+        let updated = store
+            .update_attachment_host_surface(
+                &reg.attachment_id,
+                "tmux",
+                "/tmp/tmux-501/default:777",
+                "%9",
+                &serde_json::json!({
+                    "app_pid": 777,
+                    "tmux_client_pid": 5200,
+                    "window_id": "@4",
+                    "title": "dev"
+                }),
+                &serde_json::Map::new(),
+                Some(reg.location_rev),
+                now + 3,
+            )
+            .expect("update_attachment_host_surface");
+        assert!(updated);
+
+        let snap2 = store
+            .read_watch_snapshot_data(10, 10, now + 4)
+            .expect("watch_snapshot 2");
+        let h2 = snap2.members[0]
+            .host_window_hint
+            .as_ref()
+            .expect("operator WatchSnapshot hint after daemon enrichment");
+        assert_eq!(h2.root_pid, Some(4123));
+        assert_eq!(h2.tmux_client_pid, Some(5200));
+        assert_eq!(h2.app_pid, None);
+        assert_eq!(h2.bundle_id, None);
     }
 }

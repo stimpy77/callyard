@@ -202,6 +202,19 @@ pub struct CompanionConfig {
     /// hidden with daemon running).
     #[serde(default)]
     pub show_in_dock: bool,
+    /// When `false` (default), Companion uses normal macOS window z-order (`NSNormalWindowLevel`)
+    /// so other apps naturally cover it instead of floating always-on-top over your desktop.
+    #[serde(default)]
+    pub always_on_top: bool,
+    /// When `true` (default) and `always_on_top` is `false`, Companion surfaces alongside its
+    /// paired/docked harness host app (e.g. `cmux`, `Rex`, `Terminal`) whenever that app gains
+    /// focus, without stealing keyboard focus.
+    #[serde(default = "default_true")]
+    pub surface_with_host_app: bool,
+    /// When `true` (default), Companion automatically pairs (and magnetically docks if window-control
+    /// access is already granted) to whichever GUI host app runs the first active joined session.
+    #[serde(default = "default_true")]
+    pub auto_pair_on_first_join: bool,
     /// Preferred docking edge when attaching to a host window (`M4.5b-02`).
     #[serde(
         default = "default_preferred_dock_side",
@@ -295,6 +308,9 @@ impl Default for CompanionConfig {
             canvas_collapsed: false,
             attention_collapsed: false,
             show_in_dock: false,
+            always_on_top: false,
+            surface_with_host_app: true,
+            auto_pair_on_first_join: true,
             preferred_dock_side: default_preferred_dock_side(),
             global_hotkey: default_global_hotkey(),
             last_trusted_binary_stamp: None,
@@ -457,6 +473,9 @@ mod tests {
             canvas_collapsed: true,
             attention_collapsed: false,
             show_in_dock: true,
+            always_on_top: true,
+            surface_with_host_app: false,
+            auto_pair_on_first_join: false,
             preferred_dock_side: DockMode::DockedRight,
             global_hotkey: Some("ctrl+opt+space".to_string()),
             last_trusted_binary_stamp: Some("stamp-abc123".to_string()),

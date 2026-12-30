@@ -238,6 +238,15 @@ pub enum DockUiCommand {
     StopDaemon,
     QuitCompanion,
     QuitAndStopDaemon,
+    SetAlwaysOnTop(bool),
+    SetSurfaceWithHostApp(bool),
+    SetAutoPairOnFirstJoin(bool),
+    SyncWindowBehaviorFromConfig {
+        always_on_top: bool,
+        surface_with_host_app: bool,
+        auto_pair_on_first_join: bool,
+    },
+    ClearPairedHost,
 }
 
 /// Marker payload for GPUI `on_drag` / `on_drag_move` on `#dock-split-divider` so dragging
@@ -673,6 +682,9 @@ impl CompanionView {
         cfg.reduce_motion_override = self.state.reduce_motion_override;
         cfg.canvas_collapsed = self.state.canvas_collapsed;
         cfg.attention_collapsed = self.state.attention_collapsed;
+        cfg.always_on_top = self.state.always_on_top;
+        cfg.surface_with_host_app = self.state.surface_with_host_app;
+        cfg.auto_pair_on_first_join = self.state.auto_pair_on_first_join;
         match cfg.save() {
             Ok(()) => self.state.config_save_error = None,
             Err(err) => self.state.config_save_error = Some(err),
@@ -873,6 +885,14 @@ impl CompanionView {
         self.apply_theme_and_font(cx);
         window.set_rem_size(px(16.0 * self.state.ui_scale));
         self.persist_config();
+        self.emit_dock_action(
+            DockUiCommand::SyncWindowBehaviorFromConfig {
+                always_on_top: def.always_on_top,
+                surface_with_host_app: def.surface_with_host_app,
+                auto_pair_on_first_join: def.auto_pair_on_first_join,
+            },
+            cx,
+        );
         self.sync_tray(cx);
         cx.notify();
     }
@@ -6330,6 +6350,7 @@ impl CompanionView {
             )
             .child(self.render_settings_font_section(p, cx))
             .child(self.render_settings_visual_sections(p, cx))
+            .child(self.render_settings_window_behavior_section(p, cx))
             .child(self.render_settings_daemon_section(p, cx));
 
         Some(
@@ -6447,6 +6468,138 @@ impl CompanionView {
                 .focus_trap("settings-modal", &self.settings_focus_handle)
                 .into_any_element(),
         )
+    }
+
+    #[inline(never)]
+    fn render_settings_window_behavior_toggles(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let always_on_top = self.state.always_on_top;
+        let surface_with_host = self.state.surface_with_host_app;
+        let auto_pair = self.state.auto_pair_on_first_join;
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(
+                Button::new("btn-settings-always-on-top")
+                    .accessibility_id("btn-settings-always-on-top")
+                    .outline()
+                    .xsmall()
+                    .compact()
+                    .label(if always_on_top {
+                        "Always on Top: On"
+                    } else {
+                        "Always on Top: Off"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.emit_dock_action(DockUiCommand::SetAlwaysOnTop(!always_on_top), cx);
+                    })),
+            )
+            .child(
+                Button::new("btn-settings-surface-host")
+                    .accessibility_id("btn-settings-surface-host")
+                    .outline()
+                    .xsmall()
+                    .compact()
+                    .disabled(always_on_top)
+                    .label(if surface_with_host {
+                        "Surface with Host: On"
+                    } else {
+                        "Surface with Host: Off"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.emit_dock_action(
+                            DockUiCommand::SetSurfaceWithHostApp(!surface_with_host),
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                Button::new("btn-settings-auto-pair")
+                    .accessibility_id("btn-settings-auto-pair")
+                    .outline()
+                    .xsmall()
+                    .compact()
+                    .label(if auto_pair {
+                        "Auto-Attach First Join: On"
+                    } else {
+                        "Auto-Attach First Join: Off"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.emit_dock_action(
+                            DockUiCommand::SetAutoPairOnFirstJoin(!auto_pair),
+                            cx,
+                        );
+                    })),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_settings_window_behavior_section(
+        &self,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let paired_label = self
+            .state
+            .paired_host
+            .as_ref()
+            .map(crate::state::PairedHostApp::display_label);
+        div()
+            .pt_1p5()
+            .border_t_1()
+            .border_color(rgb(p.border))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.muted))
+                    .child("WINDOW & HOST APP BEHAVIOR"),
+            )
+            .child(self.render_settings_window_behavior_toggles(cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child(match paired_label {
+                                Some(ref lbl) => {
+                                    format!("Paired host: {}", sanitize_inline_text(lbl))
+                                }
+                                None => "Paired host: None (auto-pairs on first join)".to_string(),
+                            }),
+                    )
+                    .when(paired_label.is_some(), |el| {
+                        el.child(
+                            div().flex_shrink_0().child(
+                                Button::new("btn-settings-unpair-host")
+                                    .accessibility_id("btn-settings-unpair-host")
+                                    .ghost()
+                                    .xsmall()
+                                    .compact()
+                                    .label("Unpair")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.emit_dock_action(DockUiCommand::ClearPairedHost, cx);
+                                    })),
+                            ),
+                        )
+                    }),
+            )
+            .into_any_element()
     }
 
     #[inline(never)]

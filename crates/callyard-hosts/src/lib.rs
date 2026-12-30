@@ -87,6 +87,11 @@ pub struct OsWindowMeta {
     pub app_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Daemon-discovered interactive `tmux` client PID attached to this pane's server (`M8`).
+    /// Only populated by `TmuxHost` after validating socket ownership; stripped from untrusted
+    /// session-registration payloads (`H1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_client_pid: Option<u32>,
 }
 
 /// Canonical located surface for a live session inside a terminal host.

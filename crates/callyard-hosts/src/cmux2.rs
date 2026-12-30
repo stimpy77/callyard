@@ -251,6 +251,7 @@ impl TerminalHost for Cmux2Host {
                 bundle_id,
                 app_pid,
                 title: None,
+                tmux_client_pid: None,
             },
         }))
     }

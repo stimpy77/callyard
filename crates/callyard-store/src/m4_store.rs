@@ -2471,7 +2471,7 @@ impl Store {
         };
 
         let alert_config = Self::get_alert_config_tx(&tx, now)?;
-        let all_members = Self::list_members_tx(&tx)?;
+        let all_members = Self::list_members_tx(&tx, true)?;
         let total_members = all_members.len();
         let waiting_approval_count = all_members
             .iter()

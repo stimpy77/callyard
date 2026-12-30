@@ -80,6 +80,66 @@ impl DaemonLaunchdState {
     }
 }
 
+/// How Companion's currently paired GUI host app (used for surface-with-host-app z-order)
+/// was selected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairedHostSource {
+    /// Automatically paired from the earliest active joined session (`0 -> 1` first join).
+    AutoFirstJoin { member_name: String },
+    /// Automatically paired AND magnetically docked from the first active joined session (`M3`).
+    AutoDocked { member_name: String },
+    /// Automatically synced from a manually magnetically docked host window.
+    DockedWindow,
+    /// Explicitly selected by the user without requiring magnetic docking / Accessibility.
+    Manual,
+}
+
+impl PairedHostSource {
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::AutoFirstJoin { .. } | Self::AutoDocked { .. })
+    }
+}
+
+/// GUI host application (e.g., `cmux`, `Rex`, `Terminal`) paired with Companion so Companion
+/// surfaces cleanly whenever that host app becomes active without staying always-on-top over
+/// unrelated apps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedHostApp {
+    pub pid: Option<u32>,
+    pub bundle_id: Option<String>,
+    pub app_name: String,
+    pub source: PairedHostSource,
+}
+
+impl PairedHostApp {
+    pub fn matches_frontmost(&self, frontmost_pid: u32, frontmost_bundle: Option<&str>) -> bool {
+        if self.pid == Some(frontmost_pid) {
+            return true;
+        }
+        if let (Some(ours), Some(theirs)) = (self.bundle_id.as_deref(), frontmost_bundle)
+            && !ours.trim().is_empty()
+            && !theirs.trim().is_empty()
+            && ours.eq_ignore_ascii_case(theirs)
+        {
+            return true;
+        }
+        false
+    }
+
+    pub fn display_label(&self) -> String {
+        match &self.source {
+            PairedHostSource::AutoFirstJoin { member_name } => {
+                format!("{} (auto · @{member_name})", self.app_name)
+            }
+            PairedHostSource::AutoDocked { member_name } => {
+                format!("{} (auto-docked · @{member_name})", self.app_name)
+            }
+            PairedHostSource::DockedWindow => format!("{} (docked)", self.app_name),
+            PairedHostSource::Manual => self.app_name.clone(),
+        }
+    }
+}
+
 /// Live connection state between Companion and the local headless `callyard` daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -443,6 +503,10 @@ pub struct CompanionState {
     pub canvas_collapsed: bool,
     pub attention_collapsed: bool,
     pub show_in_dock: bool,
+    pub always_on_top: bool,
+    pub surface_with_host_app: bool,
+    pub auto_pair_on_first_join: bool,
+    pub paired_host: Option<PairedHostApp>,
     pub header_overflow_open: bool,
     pub palette_open: bool,
     pub settings_open: bool,
@@ -543,6 +607,10 @@ impl CompanionState {
             canvas_collapsed: false,
             attention_collapsed: false,
             show_in_dock: false,
+            always_on_top: false,
+            surface_with_host_app: true,
+            auto_pair_on_first_join: true,
+            paired_host: None,
             header_overflow_open: false,
             palette_open: false,
             settings_open: false,
@@ -633,6 +701,9 @@ impl CompanionState {
         self.canvas_collapsed = cfg.canvas_collapsed;
         self.attention_collapsed = cfg.attention_collapsed;
         self.show_in_dock = cfg.show_in_dock;
+        self.always_on_top = cfg.always_on_top;
+        self.surface_with_host_app = cfg.surface_with_host_app;
+        self.auto_pair_on_first_join = cfg.auto_pair_on_first_join;
         self.preferred_dock_side = if cfg.preferred_dock_side.is_docked() {
             cfg.preferred_dock_side
         } else {
@@ -2318,6 +2389,7 @@ mod tests {
             urgent_allowed: false,
             display_order: order,
             group_id: group_id.map(ToString::to_string),
+            host_window_hint: None,
         }
     }
 
@@ -3235,5 +3307,35 @@ mod tests {
         assert!(st.active_mention_query().is_none());
         assert!(st.unresolved_leading_mention_token().is_none());
         assert!(st.mention_candidates().is_empty());
+    }
+
+    #[test]
+    fn window_behavior_defaults_and_paired_host_matching() {
+        let cfg = CompanionConfig::default();
+        assert!(
+            !cfg.always_on_top,
+            "Companion must NOT default to always-on-top"
+        );
+        assert!(cfg.surface_with_host_app);
+        assert!(cfg.auto_pair_on_first_join);
+
+        let st = CompanionState::new(ThemeId::default(), false);
+        assert!(!st.always_on_top);
+        assert!(st.surface_with_host_app);
+        assert!(st.auto_pair_on_first_join);
+        assert!(st.paired_host.is_none());
+
+        let cmux = PairedHostApp {
+            pid: Some(4200),
+            bundle_id: Some("com.cmuxterm.app".to_string()),
+            app_name: "cmux".to_string(),
+            source: PairedHostSource::AutoFirstJoin {
+                member_name: "callyard-support".to_string(),
+            },
+        };
+        assert!(cmux.matches_frontmost(4200, None));
+        assert!(cmux.matches_frontmost(9999, Some("COM.CMUXTERM.APP")));
+        assert!(!cmux.matches_frontmost(9999, Some("com.google.Chrome")));
+        assert_eq!(cmux.display_label(), "cmux (auto · @callyard-support)");
     }
 }

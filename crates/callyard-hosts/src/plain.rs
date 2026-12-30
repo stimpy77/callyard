@@ -60,6 +60,7 @@ pub(crate) fn fallback_location(
             bundle_id: None,
             app_pid: (root_pid > 0).then_some(root_pid),
             title: None,
+            tmux_client_pid: None,
         },
     }
 }
