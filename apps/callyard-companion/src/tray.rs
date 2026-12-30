@@ -18,6 +18,7 @@ use tray_icon::menu::{
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::docking::DockMode;
+use crate::state::DaemonLaunchdState;
 use crate::theme::ThemeId;
 
 /// Brief summary of an `Attention` item mirrored into the menu bar submenu.
@@ -50,8 +51,13 @@ pub enum TrayAction {
     ToggleMute,
     ToggleShowInDock,
     SetTheme(ThemeId),
+    StartDaemon,
+    RestartDaemon,
+    StopDaemon,
     ReconnectDaemon,
+    CopyDiagnostics,
     QuitCompanion,
+    QuitAndStopDaemon,
 }
 
 /// Snapshot of state reflected in the OS menu bar icon & submenu.
@@ -62,6 +68,8 @@ pub struct TrayViewModel {
     pub top_attention: Vec<TrayAttentionEntry>,
     pub daemon_connected: bool,
     pub untrusted: bool,
+    pub launchd_state: DaemonLaunchdState,
+    pub lifecycle_busy: Option<String>,
     pub member_count: usize,
     pub paused: bool,
     pub alerts_muted: bool,
@@ -84,6 +92,8 @@ impl Default for TrayViewModel {
             top_attention: Vec::new(),
             daemon_connected: false,
             untrusted: false,
+            launchd_state: DaemonLaunchdState::Unknown,
+            lifecycle_busy: None,
             member_count: 0,
             paused: false,
             alerts_muted: false,
@@ -115,8 +125,13 @@ const MENU_ID_DETACH_DOCK: &str = "callyard.tray.detach_dock";
 const MENU_ID_TOGGLE_PAUSE: &str = "callyard.tray.toggle_pause";
 const MENU_ID_TOGGLE_MUTE: &str = "callyard.tray.toggle_mute";
 const MENU_ID_SHOW_IN_DOCK: &str = "callyard.tray.show_in_dock";
+const MENU_ID_START_DAEMON: &str = "callyard.tray.daemon.start";
+const MENU_ID_RESTART_DAEMON: &str = "callyard.tray.daemon.restart";
+const MENU_ID_STOP_DAEMON: &str = "callyard.tray.daemon.stop";
 const MENU_ID_RECONNECT: &str = "callyard.tray.reconnect";
+const MENU_ID_COPY_DOCTOR: &str = "callyard.tray.copy_doctor";
 const MENU_ID_QUIT: &str = "callyard.tray.quit";
+const MENU_ID_QUIT_AND_STOP: &str = "callyard.tray.quit_and_stop";
 const MENU_PREFIX_THEME: &str = "callyard.tray.theme.";
 const MENU_PREFIX_LAYOUT: &str = "callyard.tray.layout.";
 const MENU_PREFIX_ATTN_CFM: &str = "callyard.tray.attn.cfm.";
@@ -391,31 +406,96 @@ fn build_menu(vm: &TrayViewModel) -> Menu {
     let _ = menu.append(&item_prefs);
     let _ = menu.append(&PredefinedMenuItem::separator());
 
-    let status_label = if vm.untrusted {
+    let busy = vm.lifecycle_busy.is_some();
+    let installed = vm.launchd_state.is_installed();
+    let launchd_running = vm.launchd_state.is_launchd_running();
+
+    let status_label = if let Some(ref msg) = vm.lifecycle_busy {
+        format!("Daemon: {msg}")
+    } else if vm.untrusted {
         "Daemon: Untrusted — run `callyard companion trust`".to_string()
     } else if vm.daemon_connected {
-        format!("Daemon: Connected ({} members)", vm.member_count)
+        if launchd_running {
+            format!("Daemon: Connected ({} members)", vm.member_count)
+        } else if matches!(
+            vm.launchd_state,
+            DaemonLaunchdState::Stopped | DaemonLaunchdState::NotInstalled
+        ) {
+            format!("Daemon: Connected ({} members, unmanaged)", vm.member_count)
+        } else {
+            format!("Daemon: Connected ({} members)", vm.member_count)
+        }
     } else {
-        "Daemon: Offline".to_string()
+        match vm.launchd_state {
+            DaemonLaunchdState::Stopped => "Daemon: Stopped (LaunchAgent ready)".to_string(),
+            DaemonLaunchdState::NotInstalled => {
+                "Daemon: Not Installed — run `callyard install`".to_string()
+            }
+            _ => "Daemon: Offline".to_string(),
+        }
     };
     let item_status = MenuItem::new(status_label, false, None);
-    let item_reconnect = MenuItem::with_id(
-        MenuId::new(MENU_ID_RECONNECT),
-        "Reconnect Daemon",
+
+    // Full Callyard Daemon lifecycle submenu (Start / Restart / Stop / Reconnect / Diagnostics).
+    // Astra H3 + M1: Disable destructive lifecycle controls when Companion is untrusted/revoked
+    // or when an unmanaged terminal daemon is connected outside launchd.
+    let unmanaged_connected = vm.daemon_connected && !launchd_running;
+    let can_restart = !busy && !vm.untrusted && installed && !unmanaged_connected;
+    let can_stop = !busy && !vm.untrusted && launchd_running;
+    let daemon_sub = Submenu::new("Daemon", true);
+    let item_start_daemon = MenuItem::with_id(
+        MenuId::new(MENU_ID_START_DAEMON),
+        "Start Daemon",
+        !busy && !vm.untrusted && !vm.daemon_connected && installed,
+        None,
+    );
+    let item_restart_daemon = MenuItem::with_id(
+        MenuId::new(MENU_ID_RESTART_DAEMON),
+        "Restart Daemon",
+        can_restart,
+        None,
+    );
+    let item_stop_daemon = MenuItem::with_id(
+        MenuId::new(MENU_ID_STOP_DAEMON),
+        "Stop Daemon",
+        can_stop,
+        None,
+    );
+    let item_reconnect =
+        MenuItem::with_id(MenuId::new(MENU_ID_RECONNECT), "Reconnect", !busy, None);
+    let item_copy_doctor = MenuItem::with_id(
+        MenuId::new(MENU_ID_COPY_DOCTOR),
+        "Copy Diagnostics (cyrd doctor)",
         true,
         None,
     );
+    let _ = daemon_sub.append(&item_start_daemon);
+    let _ = daemon_sub.append(&item_restart_daemon);
+    let _ = daemon_sub.append(&item_stop_daemon);
+    let _ = daemon_sub.append(&PredefinedMenuItem::separator());
+    let _ = daemon_sub.append(&item_reconnect);
+    let _ = daemon_sub.append(&item_copy_doctor);
+
+    // Astra M5: Keep ordinary Quit Companion ALWAYS enabled even if launchctl is busy.
     let item_quit = MenuItem::with_id(
         MenuId::new(MENU_ID_QUIT),
         "Quit Companion (Daemon keeps running)",
         true,
         None,
     );
+    // Astra L3: `muda` strips single `&` mnemonics on macOS; double `&&` renders literal `&`.
+    let item_quit_and_stop = MenuItem::with_id(
+        MenuId::new(MENU_ID_QUIT_AND_STOP),
+        "Quit Companion && Stop Daemon",
+        can_stop,
+        None,
+    );
 
     let _ = menu.append(&item_status);
-    let _ = menu.append(&item_reconnect);
+    let _ = menu.append(&daemon_sub);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&item_quit);
+    let _ = menu.append(&item_quit_and_stop);
     menu
 }
 
@@ -450,10 +530,20 @@ impl NativeSystemTray {
                 Some(TrayAction::ToggleMute)
             } else if id_str == MENU_ID_SHOW_IN_DOCK {
                 Some(TrayAction::ToggleShowInDock)
+            } else if id_str == MENU_ID_START_DAEMON {
+                Some(TrayAction::StartDaemon)
+            } else if id_str == MENU_ID_RESTART_DAEMON {
+                Some(TrayAction::RestartDaemon)
+            } else if id_str == MENU_ID_STOP_DAEMON {
+                Some(TrayAction::StopDaemon)
             } else if id_str == MENU_ID_RECONNECT {
                 Some(TrayAction::ReconnectDaemon)
+            } else if id_str == MENU_ID_COPY_DOCTOR {
+                Some(TrayAction::CopyDiagnostics)
             } else if id_str == MENU_ID_QUIT {
                 Some(TrayAction::QuitCompanion)
+            } else if id_str == MENU_ID_QUIT_AND_STOP {
+                Some(TrayAction::QuitAndStopDaemon)
             } else if id_str.starts_with(MENU_PREFIX_THEME) {
                 parse_theme_menu_id(id_str).map(TrayAction::SetTheme)
             } else if let Some(lid) = id_str.strip_prefix(MENU_PREFIX_LAYOUT) {

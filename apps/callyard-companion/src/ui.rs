@@ -42,8 +42,8 @@ use crate::docking::{
 };
 use crate::state::{
     ActionNotice, ActiveTab, AttentionKind, CompanionState, ComposerMentionCandidate, ComposerMode,
-    ConnectionState, GroupDialogMode, InspectedDetail, LoadedMessageDetail, MentionKind,
-    NoticeLevel, RosterTreeNode, StreamFilter,
+    ConnectionState, DaemonLaunchdState, GroupDialogMode, InspectedDetail, LoadedMessageDetail,
+    MentionKind, NoticeLevel, RosterTreeNode, StreamFilter,
 };
 use crate::theme::{
     ThemeId, ThemePalette, apply_ui_font_to_gpui_theme, curated_installed_ui_fonts,
@@ -232,6 +232,12 @@ pub enum DockUiCommand {
         resume_cmd: Option<String>,
         hint: Option<FocusedWindowHint>,
     },
+    RefreshDaemonStatus,
+    StartDaemon,
+    RestartDaemon,
+    StopDaemon,
+    QuitCompanion,
+    QuitAndStopDaemon,
 }
 
 /// Marker payload for GPUI `on_drag` / `on_drag_move` on `#dock-split-divider` so dragging
@@ -754,6 +760,7 @@ impl CompanionView {
         self.state.settings_open = true;
         self.state.palette_open = false;
         self.state.dock_modal_open = false;
+        self.emit_dock_action(DockUiCommand::RefreshDaemonStatus, cx);
         window.focus(&self.settings_focus_handle, cx);
         cx.notify();
     }
@@ -2642,75 +2649,7 @@ impl CompanionView {
                 reason,
                 last_snapshot_at,
             } => {
-                let stale_note = last_snapshot_at.map_or_else(
-                    || "No snapshot loaded yet.".to_string(),
-                    |ts| {
-                        let secs_in_day = ts.rem_euclid(86_400);
-                        let hh = secs_in_day / 3600;
-                        let mm = (secs_in_day % 3600) / 60;
-                        format!("Last connected snapshot at {hh:02}:{mm:02} UTC.")
-                    },
-                );
-                stack = stack.child(
-                    div()
-                        .id("banner-offline")
-                        .mx_2()
-                        .mt_1()
-                        .p_2p5()
-                        .rounded_md()
-                        .bg(ThemePalette::hsla(p.urgent, 0.14))
-                        .border_1()
-                        .border_color(rgb(p.urgent))
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(rgb(p.urgent_text))
-                                .child("Daemon offline"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(p.text))
-                                .child(format!("{stale_note} ({})", sanitize_inline_text(reason))),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    Button::new("btn-reconnect")
-                                        .accessibility_id("btn-reconnect")
-                                        .primary()
-                                        .small()
-                                        .compact()
-                                        .label("Reconnect")
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            this.request_reconnect();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("btn-copy-daemon-cmd")
-                                        .outline()
-                                        .small()
-                                        .compact()
-                                        .label("Copy daemon start")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            copy_to_clipboard("callyard daemon");
-                                            this.state.notice = Some(ActionNotice {
-                                                level: NoticeLevel::Info,
-                                                message: "Copied `callyard daemon` to clipboard."
-                                                    .to_string(),
-                                                copyable_cmd: None,
-                                            });
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                );
+                stack = stack.child(self.render_offline_banner(reason, *last_snapshot_at, p, cx));
             }
             ConnectionState::Connecting | ConnectionState::Connected => {}
         }
@@ -2893,6 +2832,154 @@ impl CompanionView {
         }
 
         stack
+    }
+
+    #[inline(never)]
+    fn render_offline_banner(
+        &self,
+        reason: &str,
+        last_snapshot_at: Option<i64>,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let stale_note = last_snapshot_at.map_or_else(
+            || "No snapshot loaded yet.".to_string(),
+            |ts| {
+                let secs_in_day = ts.rem_euclid(86_400);
+                let hh = secs_in_day / 3600;
+                let mm = (secs_in_day % 3600) / 60;
+                format!("Last connected snapshot at {hh:02}:{mm:02} UTC.")
+            },
+        );
+        let busy = self.state.daemon_lifecycle_busy.clone();
+        let not_installed = matches!(
+            self.state.daemon_launchd_state,
+            DaemonLaunchdState::NotInstalled
+        );
+        let launchd_running = self.state.daemon_launchd_state.is_launchd_running();
+        let headline = if let Some(ref b) = busy {
+            b.clone()
+        } else if not_installed {
+            "Daemon not installed".to_string()
+        } else if matches!(self.state.daemon_launchd_state, DaemonLaunchdState::Stopped) {
+            "Daemon stopped".to_string()
+        } else {
+            "Daemon offline".to_string()
+        };
+        let subtitle = if not_installed {
+            format!(
+                "LaunchAgent is not installed yet. Run `callyard install` in a terminal to enable one-click daemon start & harness hooks. ({})",
+                sanitize_inline_text(reason)
+            )
+        } else {
+            format!("{stale_note} ({})", sanitize_inline_text(reason))
+        };
+        let mut actions_row = div().flex().flex_wrap().gap_1p5();
+        if not_installed {
+            actions_row = actions_row
+                .child(
+                    Button::new("btn-copy-install-cmd")
+                        .accessibility_id("btn-copy-install-cmd")
+                        .primary()
+                        .small()
+                        .compact()
+                        .label("Copy install command")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            copy_to_clipboard("callyard install");
+                            this.state.notice = Some(ActionNotice {
+                                level: NoticeLevel::Info,
+                                message: "Copied `callyard install` to clipboard.".to_string(),
+                                copyable_cmd: None,
+                            });
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("btn-reconnect")
+                        .accessibility_id("btn-reconnect")
+                        .outline()
+                        .small()
+                        .compact()
+                        .disabled(busy.is_some())
+                        .label("Reconnect")
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.request_reconnect();
+                        })),
+                );
+        } else {
+            actions_row = actions_row
+                .child(
+                    Button::new("btn-start-daemon")
+                        .accessibility_id("btn-start-daemon")
+                        .primary()
+                        .small()
+                        .compact()
+                        .disabled(busy.is_some())
+                        .label(if busy.is_some() {
+                            "Working…"
+                        } else {
+                            "Start Daemon"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.emit_dock_action(DockUiCommand::StartDaemon, cx);
+                        })),
+                )
+                .child(
+                    Button::new("btn-reconnect")
+                        .accessibility_id("btn-reconnect")
+                        .outline()
+                        .small()
+                        .compact()
+                        .disabled(busy.is_some())
+                        .label("Reconnect")
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.request_reconnect();
+                        })),
+                )
+                .when(launchd_running, |el| {
+                    el.child(
+                        Button::new("btn-restart-daemon")
+                            .accessibility_id("btn-restart-daemon")
+                            .outline()
+                            .small()
+                            .compact()
+                            .disabled(busy.is_some())
+                            .label("Restart")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.emit_dock_action(DockUiCommand::RestartDaemon, cx);
+                            })),
+                    )
+                });
+        }
+        div()
+            .id("banner-offline")
+            .mx_2()
+            .mt_1()
+            .p_2p5()
+            .rounded_md()
+            .bg(ThemePalette::hsla(p.urgent, 0.14))
+            .border_1()
+            .border_color(rgb(p.urgent))
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.urgent_text))
+                    .child(headline),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(rgb(p.text))
+                    .child(subtitle),
+            )
+            .child(actions_row)
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_lines)]
@@ -5516,13 +5603,14 @@ impl CompanionView {
         }
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_lines)]
     fn render_confirmation_modal(
         &self,
         win_h: f32,
         p: ThemePalette,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    ) -> Option<gpui_kit::AnyElement> {
         let detail = self.state.active_confirmation_detail.as_ref()?;
         let cid_app = detail.confirmation_id.clone();
         let bind_app = detail.binding_sha256.clone();
@@ -5740,130 +5828,18 @@ impl CompanionView {
                                 }),
                         ),
                 )
-                .focus_trap("confirmation-detail-modal", &self.confirmation_focus_handle),
+                .focus_trap("confirmation-detail-modal", &self.confirmation_focus_handle)
+                .into_any_element(),
         )
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn render_settings_modal(
+    #[inline(never)]
+    fn render_settings_font_section(
         &self,
-        win_h: f32,
         p: ThemePalette,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    ) -> gpui_kit::AnyElement {
         const MAX_SHOWN_FONTS: usize = 60;
-        if !self.state.settings_open {
-            return None;
-        }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let pct = (self.state.ui_scale * 100.0).round() as u32;
-        let density_tag = if pct <= 80 {
-            "Precision HUD"
-        } else if pct <= 95 {
-            "Compact"
-        } else if pct <= 105 {
-            "Standard"
-        } else {
-            "Large"
-        };
-
-        let mut scale_presets = div().flex().flex_wrap().items_center().gap_1();
-        for (preset_pct, preset_val) in [
-            (70u32, 0.70_f32),
-            (78u32, 0.78_f32),
-            (90u32, 0.90_f32),
-            (100u32, 1.00_f32),
-            (115u32, 1.15_f32),
-            (125u32, 1.25_f32),
-        ] {
-            let active = (self.state.ui_scale - preset_val).abs() < 0.02;
-            let mut b = Button::new(SharedString::from(format!("btn-scale-preset-{preset_pct}")))
-                .accessibility_id(SharedString::from(format!("btn-scale-preset-{preset_pct}")))
-                .xsmall()
-                .compact()
-                .label(format!("{preset_pct}%"))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.set_ui_scale(preset_val, window, cx);
-                }));
-            b = if active { b.primary() } else { b.outline() };
-            scale_presets = scale_presets.child(b);
-        }
-
-        let mut theme_grid = div().flex().flex_wrap().gap_1();
-        for t in ThemeId::ALL {
-            let tp = t.palette();
-            let active = t == self.state.theme;
-            let mut tb = Button::new(SharedString::from(format!(
-                "btn-settings-theme-{}",
-                t.label()
-            )))
-            .xsmall()
-            .compact()
-            .label(t.label())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.set_theme(t, cx);
-            }));
-            tb = if active { tb.primary() } else { tb.outline() };
-            theme_grid = theme_grid.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .w(px(8.0))
-                            .h(px(8.0))
-                            .rounded_full()
-                            .bg(rgb(tp.accent))
-                            .border_1()
-                            .border_color(rgb(tp.border)),
-                    )
-                    .child(tb),
-            );
-        }
-
-        let mut fps_row = div().flex().flex_wrap().items_center().gap_1();
-        for fps in [120u32, 60u32, 30u32] {
-            let active = self.state.canvas_fps == fps;
-            let mut fb = Button::new(SharedString::from(format!("btn-fps-{fps}")))
-                .accessibility_id(SharedString::from(format!("btn-fps-{fps}")))
-                .xsmall()
-                .compact()
-                .label(if fps == 120 {
-                    "120 fps (ProMotion)".to_string()
-                } else {
-                    format!("{fps} fps")
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_canvas_fps(fps, cx);
-                }));
-            fb = if active { fb.primary() } else { fb.outline() };
-            fps_row = fps_row.child(fb);
-        }
-
-        let mut rm_row = div().flex().flex_wrap().items_center().gap_1();
-        for (id_s, label, val) in [
-            ("btn-rm-system", "System", None),
-            ("btn-rm-off", "Off", Some(false)),
-            ("btn-rm-on", "On", Some(true)),
-        ] {
-            let active = self.state.reduce_motion_override == val;
-            let mut rb = Button::new(id_s)
-                .xsmall()
-                .compact()
-                .label(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_reduce_motion_override(val, cx);
-                }));
-            rb = if active { rb.primary() } else { rb.outline() };
-            rm_row = rm_row.child(rb);
-        }
-
-        let cur_scale = self.state.ui_scale;
-        let compact_legend = self.state.compact_canvas_legend;
-        let canvas_shown = !self.state.canvas_collapsed;
-
-        // UI Font Picker (`System` + installed curated presets + searchable full system font list).
         let (_, font_missing_fallback) = self.active_ui_font();
         let active_font_label = self.state.ui_font_family.as_deref().unwrap_or("System UI");
         let installed_fonts: &[String] = self.available_fonts.as_deref().unwrap_or(&[]);
@@ -5905,7 +5881,6 @@ impl CompanionView {
             font_presets =
                 font_presets.child(div().font_family(SharedString::from(fam.clone())).child(fb));
         }
-        // If the user picked a non-curated installed font, show it as an active pill right here.
         if let Some(ref selected_fam) = self.state.ui_font_family
             && !font_missing_fallback
             && !curated_fonts.iter().any(|c| c == selected_fam)
@@ -5997,6 +5972,366 @@ impl CompanionView {
             );
         }
 
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.muted))
+                            .child(Label::new(format!(
+                                "UI FONT · {}",
+                                sanitize_inline_text(active_font_label)
+                            ))),
+                    )
+                    .child(
+                        div().flex_shrink_0().child(
+                            Button::new("btn-toggle-font-browser")
+                                .accessibility_id("btn-toggle-font-browser")
+                                .outline()
+                                .xsmall()
+                                .compact()
+                                .label(if font_browser_open {
+                                    "Hide Fonts ▴".to_string()
+                                } else {
+                                    format!("All Fonts ({}) ▾", installed_fonts.len())
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.ensure_fonts_loaded(cx);
+                                    this.font_browser_open = !this.font_browser_open;
+                                    if this.font_browser_open {
+                                        this.font_filter_input.update(cx, |inp, cx| {
+                                            inp.focus(window, cx);
+                                        });
+                                    } else {
+                                        window.focus(&this.settings_focus_handle, cx);
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+            )
+            .when(font_missing_fallback, |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.attention_text))
+                        .child(format!(
+                            "Saved font '{}' not installed — using System UI",
+                            sanitize_inline_text(active_font_label)
+                        )),
+                )
+            })
+            .child(font_presets)
+            .when(font_browser_open, |el| {
+                el.child(
+                    div()
+                        .mt_0p5()
+                        .p_1p5()
+                        .rounded_sm()
+                        .bg(rgb(p.bg))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(Input::new(&self.font_filter_input).xsmall())
+                        .child(
+                            div()
+                                .id("settings-font-list")
+                                .max_h(px(148.0))
+                                .overflow_y_scroll()
+                                .child(font_list_rows),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_settings_visual_sections(
+        &self,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let mut theme_grid = div().flex().flex_wrap().gap_1();
+        for t in ThemeId::ALL {
+            let tp = t.palette();
+            let active = t == self.state.theme;
+            let mut tb = Button::new(SharedString::from(format!(
+                "btn-settings-theme-{}",
+                t.label()
+            )))
+            .xsmall()
+            .compact()
+            .label(t.label())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_theme(t, cx);
+            }));
+            tb = if active { tb.primary() } else { tb.outline() };
+            theme_grid = theme_grid.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded_full()
+                            .bg(rgb(tp.accent))
+                            .border_1()
+                            .border_color(rgb(tp.border)),
+                    )
+                    .child(tb),
+            );
+        }
+
+        let mut fps_row = div().flex().flex_wrap().items_center().gap_1();
+        for fps in [120u32, 60u32, 30u32] {
+            let active = self.state.canvas_fps == fps;
+            let mut fb = Button::new(SharedString::from(format!("btn-fps-{fps}")))
+                .accessibility_id(SharedString::from(format!("btn-fps-{fps}")))
+                .xsmall()
+                .compact()
+                .label(if fps == 120 {
+                    "120 fps (ProMotion)".to_string()
+                } else {
+                    format!("{fps} fps")
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_canvas_fps(fps, cx);
+                }));
+            fb = if active { fb.primary() } else { fb.outline() };
+            fps_row = fps_row.child(fb);
+        }
+
+        let mut rm_row = div().flex().flex_wrap().items_center().gap_1();
+        for (id_s, label, val) in [
+            ("btn-rm-system", "System", None),
+            ("btn-rm-off", "Off", Some(false)),
+            ("btn-rm-on", "On", Some(true)),
+        ] {
+            let active = self.state.reduce_motion_override == val;
+            let mut rb = Button::new(id_s)
+                .xsmall()
+                .compact()
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_reduce_motion_override(val, cx);
+                }));
+            rb = if active { rb.primary() } else { rb.outline() };
+            rm_row = rm_row.child(rb);
+        }
+
+        let compact_legend = self.state.compact_canvas_legend;
+        let canvas_shown = !self.state.canvas_collapsed;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.muted))
+                            .child("VISUAL THEME"),
+                    )
+                    .child(theme_grid),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.muted))
+                            .child("ANIMATION BURST CADENCE"),
+                    )
+                    .child(fps_row),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.muted))
+                            .child("REDUCE MOTION & CANVAS LAYOUT"),
+                    )
+                    .child(rm_row)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("btn-toggle-compact-legend")
+                                    .accessibility_id("btn-toggle-compact-legend")
+                                    .outline()
+                                    .xsmall()
+                                    .compact()
+                                    .label(if compact_legend {
+                                        "Canvas Labels: Inline"
+                                    } else {
+                                        "Canvas Labels: Inline + Chip Bar"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_compact_canvas_legend(!compact_legend, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-settings-toggle-canvas")
+                                    .outline()
+                                    .xsmall()
+                                    .compact()
+                                    .label(if canvas_shown {
+                                        "Graph: Visible"
+                                    } else {
+                                        "Graph: Hidden"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.canvas_collapsed = !this.state.canvas_collapsed;
+                                        this.persist_config();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_lines)]
+    fn render_settings_modal(
+        &self,
+        win_h: f32,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        if !self.state.settings_open {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let pct = (self.state.ui_scale * 100.0).round() as u32;
+        let density_tag = if pct <= 80 {
+            "Precision HUD"
+        } else if pct <= 95 {
+            "Compact"
+        } else if pct <= 105 {
+            "Standard"
+        } else {
+            "Large"
+        };
+
+        let mut scale_presets = div().flex().flex_wrap().items_center().gap_1();
+        for (preset_pct, preset_val) in [
+            (70u32, 0.70_f32),
+            (78u32, 0.78_f32),
+            (90u32, 0.90_f32),
+            (100u32, 1.00_f32),
+            (115u32, 1.15_f32),
+            (125u32, 1.25_f32),
+        ] {
+            let active = (self.state.ui_scale - preset_val).abs() < 0.02;
+            let mut b = Button::new(SharedString::from(format!("btn-scale-preset-{preset_pct}")))
+                .accessibility_id(SharedString::from(format!("btn-scale-preset-{preset_pct}")))
+                .xsmall()
+                .compact()
+                .label(format!("{preset_pct}%"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_ui_scale(preset_val, window, cx);
+                }));
+            b = if active { b.primary() } else { b.outline() };
+            scale_presets = scale_presets.child(b);
+        }
+
+        let cur_scale = self.state.ui_scale;
+        let scroll_body = div()
+            .id("settings-modal-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.muted))
+                                    .child(format!("UI SCALE · {pct}% ({density_tag})")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("btn-scale-down")
+                                            .accessibility_id("btn-scale-down")
+                                            .outline()
+                                            .xsmall()
+                                            .compact()
+                                            .label("−")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.set_ui_scale(cur_scale - 0.05, window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btn-scale-up")
+                                            .accessibility_id("btn-scale-up")
+                                            .outline()
+                                            .xsmall()
+                                            .compact()
+                                            .label("+")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.set_ui_scale(cur_scale + 0.05, window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(scale_presets),
+            )
+            .child(self.render_settings_font_section(p, cx))
+            .child(self.render_settings_visual_sections(p, cx))
+            .child(self.render_settings_daemon_section(p, cx));
+
         Some(
             div()
                 // Astra M1: pin Preferences recovery chrome (`System`, `Reset Defaults`, `Done`,
@@ -6060,270 +6395,7 @@ impl CompanionView {
                                     ),
                                 ),
                         )
-                        .child(
-                            div()
-                                .id("settings-modal-scroll")
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(p.muted))
-                                                        .child(format!(
-                                                            "UI SCALE · {pct}% ({density_tag})"
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_1()
-                                                        .child(
-                                                            Button::new("btn-scale-down")
-                                                                .accessibility_id("btn-scale-down")
-                                                                .outline()
-                                                                .xsmall()
-                                                                .compact()
-                                                                .label("−")
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, window, cx| {
-                                                                        this.set_ui_scale(
-                                                                            cur_scale - 0.05,
-                                                                            window,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                        )
-                                                        .child(
-                                                            Button::new("btn-scale-up")
-                                                                .accessibility_id("btn-scale-up")
-                                                                .outline()
-                                                                .xsmall()
-                                                                .compact()
-                                                                .label("+")
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, window, cx| {
-                                                                        this.set_ui_scale(
-                                                                            cur_scale + 0.05,
-                                                                            window,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                        ),
-                                                ),
-                                        )
-                                        .child(scale_presets),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .flex_1()
-                                                        .overflow_hidden()
-                                                        .whitespace_nowrap()
-                                                        .text_xs()
-                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(p.muted))
-                                                        .child(Label::new(format!(
-                                                            "UI FONT · {}",
-                                                            sanitize_inline_text(active_font_label)
-                                                        ))),
-                                                )
-                                                .child(
-                                                    div().flex_shrink_0().child(
-                                                        Button::new("btn-toggle-font-browser")
-                                                            .accessibility_id(
-                                                                "btn-toggle-font-browser",
-                                                            )
-                                                            .outline()
-                                                            .xsmall()
-                                                            .compact()
-                                                            .label(if font_browser_open {
-                                                                "Hide Fonts ▴".to_string()
-                                                            } else {
-                                                                format!(
-                                                                    "All Fonts ({}) ▾",
-                                                                    installed_fonts.len()
-                                                                )
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    this.ensure_fonts_loaded(cx);
-                                                                    this.font_browser_open =
-                                                                        !this.font_browser_open;
-                                                                    if this.font_browser_open {
-                                                                        this.font_filter_input
-                                                                            .update(cx, |inp, cx| {
-                                                                                inp.focus(
-                                                                                    window, cx,
-                                                                                );
-                                                                            });
-                                                                    } else {
-                                                                        window.focus(
-                                                                            &this.settings_focus_handle,
-                                                                            cx,
-                                                                        );
-                                                                    }
-                                                                    cx.notify();
-                                                                },
-                                                            )),
-                                                    ),
-                                                ),
-                                        )
-                                        .when(font_missing_fallback, |el| {
-                                            el.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(p.attention_text))
-                                                    .child(format!(
-                                                        "Saved font '{}' not installed — using System UI",
-                                                        sanitize_inline_text(active_font_label)
-                                                    )),
-                                            )
-                                        })
-                                        .child(font_presets)
-                                        .when(font_browser_open, |el| {
-                                            el.child(
-                                                div()
-                                                    .mt_0p5()
-                                                    .p_1p5()
-                                                    .rounded_sm()
-                                                    .bg(rgb(p.bg))
-                                                    .border_1()
-                                                    .border_color(rgb(p.border))
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1()
-                                                    .child(
-                                                        Input::new(&self.font_filter_input)
-                                                            .xsmall(),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id("settings-font-list")
-                                                            .max_h(px(148.0))
-                                                            .overflow_y_scroll()
-                                                            .child(font_list_rows),
-                                                    ),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(rgb(p.muted))
-                                                .child("VISUAL THEME"),
-                                        )
-                                        .child(theme_grid),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(rgb(p.muted))
-                                                .child("ANIMATION BURST CADENCE"),
-                                        )
-                                        .child(fps_row),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(rgb(p.muted))
-                                                .child("REDUCE MOTION & CANVAS LAYOUT"),
-                                        )
-                                        .child(rm_row)
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap_1()
-                                                .child(
-                                                    Button::new("btn-toggle-compact-legend")
-                                                        .accessibility_id(
-                                                            "btn-toggle-compact-legend",
-                                                        )
-                                                        .outline()
-                                                        .xsmall()
-                                                        .compact()
-                                                        .label(if compact_legend {
-                                                            "Canvas Labels: Inline"
-                                                        } else {
-                                                            "Canvas Labels: Inline + Chip Bar"
-                                                        })
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.set_compact_canvas_legend(
-                                                                    !compact_legend,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    Button::new("btn-settings-toggle-canvas")
-                                                        .outline()
-                                                        .xsmall()
-                                                        .compact()
-                                                        .label(if canvas_shown {
-                                                            "Graph: Visible"
-                                                        } else {
-                                                            "Graph: Hidden"
-                                                        })
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.state.canvas_collapsed =
-                                                                !this.state.canvas_collapsed;
-                                                            this.persist_config();
-                                                            cx.notify();
-                                                        })),
-                                                ),
-                                        ),
-                                ),
-                        )
+                        .child(scroll_body)
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -6372,17 +6444,181 @@ impl CompanionView {
                                 ),
                         ),
                 )
-                .focus_trap("settings-modal", &self.settings_focus_handle),
+                .focus_trap("settings-modal", &self.settings_focus_handle)
+                .into_any_element(),
         )
     }
 
+    #[inline(never)]
+    fn render_settings_daemon_section(
+        &self,
+        p: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let connected = matches!(self.state.connection, ConnectionState::Connected);
+        let untrusted = matches!(
+            self.state.connection,
+            ConnectionState::UntrustedOrRevoked { .. }
+        );
+        let busy = self.state.daemon_lifecycle_busy.as_deref();
+        let installed = self.state.daemon_launchd_state.is_installed();
+        let launchd_running = self.state.daemon_launchd_state.is_launchd_running();
+        let unmanaged_connected = connected && !launchd_running;
+        // Astra L1: Only report guardrails mode when live-connected with a snapshot.
+        let guardrails_str = if connected {
+            self.state.snapshot.as_ref().map_or_else(
+                || "unknown (loading)".to_string(),
+                |s| format!("{} (terminal-only)", s.guardrails_mode.as_str()),
+            )
+        } else {
+            "unknown (offline)".to_string()
+        };
+        let status_line = if let Some(b) = busy {
+            format!("Status: {b}")
+        } else {
+            format!(
+                "Status: {} · Guardrails: {guardrails_str}",
+                self.state.daemon_launchd_state.summary_label(connected)
+            )
+        };
+        let inline_feedback = self
+            .state
+            .notice
+            .as_ref()
+            .filter(|n| matches!(n.level, NoticeLevel::Error | NoticeLevel::Warning))
+            .map(|n| (n.level, sanitize_inline_text(&n.message)));
+        div()
+            .pt_1p5()
+            .border_t_1()
+            .border_color(rgb(p.border))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.muted))
+                    .child("DAEMON & LIFECYCLE"),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(rgb(p.text))
+                    .child(status_line),
+            )
+            // Astra M6: Surface lifecycle errors/warnings inline while Preferences modal is open.
+            .when_some(inline_feedback, |el, (lvl, msg)| {
+                let col = match lvl {
+                    NoticeLevel::Error => p.urgent_text,
+                    NoticeLevel::Warning => p.attention_text,
+                    NoticeLevel::Info => p.accent_text,
+                };
+                el.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(rgb(col))
+                        .child(msg),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("btn-settings-start-daemon")
+                            .accessibility_id("btn-settings-start-daemon")
+                            .primary()
+                            .xsmall()
+                            .compact()
+                            .disabled(busy.is_some() || untrusted || connected || !installed)
+                            .label("Start")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.emit_dock_action(DockUiCommand::StartDaemon, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-settings-restart-daemon")
+                            .accessibility_id("btn-settings-restart-daemon")
+                            .outline()
+                            .xsmall()
+                            .compact()
+                            .disabled(
+                                busy.is_some() || untrusted || !installed || unmanaged_connected,
+                            )
+                            .label("Restart")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.emit_dock_action(DockUiCommand::RestartDaemon, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-settings-stop-daemon")
+                            .accessibility_id("btn-settings-stop-daemon")
+                            .danger()
+                            .xsmall()
+                            .compact()
+                            .disabled(busy.is_some() || untrusted || !launchd_running)
+                            .label("Stop Daemon")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.emit_dock_action(DockUiCommand::StopDaemon, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-settings-copy-doctor")
+                            .accessibility_id("btn-settings-copy-doctor")
+                            .outline()
+                            .xsmall()
+                            .compact()
+                            .label("Copy cyrd doctor")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                copy_to_clipboard("cyrd doctor");
+                                this.state.notice = Some(ActionNotice {
+                                    level: NoticeLevel::Info,
+                                    message: "Copied `cyrd doctor` to clipboard.".to_string(),
+                                    copyable_cmd: None,
+                                });
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(untrusted, |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.attention_text))
+                        .child("Enroll Companion via `callyard companion trust` before controlling daemon lifecycle."),
+                )
+            })
+            .when(
+                matches!(
+                    self.state.daemon_launchd_state,
+                    DaemonLaunchdState::NotInstalled
+                ),
+                |el| {
+                    el.child(
+                        div().text_xs().text_color(rgb(p.muted)).child(
+                            "Run `callyard install` in a terminal to install the LaunchAgent.",
+                        ),
+                    )
+                },
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
     #[allow(clippy::too_many_lines)]
     fn render_dock_modal(
         &self,
         win_h: f32,
         p: ThemePalette,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    ) -> Option<gpui_kit::AnyElement> {
         if !self.state.dock_modal_open {
             return None;
         }
@@ -7092,23 +7328,40 @@ impl CompanionView {
                                 ),
                         ),
                 )
-                .focus_trap("docking-layouts-modal", &self.dock_focus_handle),
+                .focus_trap("docking-layouts-modal", &self.dock_focus_handle)
+                .into_any_element(),
         )
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_lines)]
     fn render_palette_overlay(
         &self,
         p: ThemePalette,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    ) -> Option<gpui_kit::AnyElement> {
         if !self.state.palette_open {
             return None;
         }
         let paused = self.state.snapshot.as_ref().is_some_and(|s| s.paused);
         let muted = self.state.snapshot.as_ref().is_some_and(|s| s.alerts_muted);
+        let connected = matches!(self.state.connection, ConnectionState::Connected);
+        let untrusted = matches!(
+            self.state.connection,
+            ConnectionState::UntrustedOrRevoked { .. }
+        );
+        let busy = self.state.daemon_lifecycle_busy.is_some();
+        let installed = self.state.daemon_launchd_state.is_installed();
+        let launchd_running = self.state.daemon_launchd_state.is_launchd_running();
+        let unmanaged_connected = connected && !launchd_running;
 
-        let mut list = div().flex().flex_col().gap_0p5();
+        let mut list = div()
+            .id("palette-action-list")
+            .max_h(px(360.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_0p5();
         list = list
             .child(
                 Button::new("pal-open-docking")
@@ -7192,7 +7445,89 @@ impl CompanionView {
                         this.close_palette(window, cx);
                         this.request_gap_resync();
                     })),
-            );
+            )
+            .when(!connected && !untrusted && installed, |el| {
+                el.child(
+                    Button::new("pal-start-daemon")
+                        .accessibility_id("pal-start-daemon")
+                        .ghost()
+                        .small()
+                        .disabled(busy)
+                        .label("Start Callyard Daemon")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_palette(window, cx);
+                            this.emit_dock_action(DockUiCommand::StartDaemon, cx);
+                        })),
+                )
+            })
+            .when(!untrusted && installed && !unmanaged_connected, |el| {
+                el.child(
+                    Button::new("pal-restart-daemon")
+                        .accessibility_id("pal-restart-daemon")
+                        .ghost()
+                        .small()
+                        .disabled(busy)
+                        .label("Restart Callyard Daemon")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_palette(window, cx);
+                            this.emit_dock_action(DockUiCommand::RestartDaemon, cx);
+                        })),
+                )
+            })
+            .when(!untrusted && launchd_running, |el| {
+                el.child(
+                    Button::new("pal-stop-daemon")
+                        .accessibility_id("pal-stop-daemon")
+                        .ghost()
+                        .small()
+                        .disabled(busy)
+                        .label("Stop Callyard Daemon")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_palette(window, cx);
+                            this.emit_dock_action(DockUiCommand::StopDaemon, cx);
+                        })),
+                )
+            })
+            .child(
+                Button::new("pal-copy-doctor")
+                    .ghost()
+                    .small()
+                    .label("Copy Diagnostics Command (cyrd doctor)")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_palette(window, cx);
+                        copy_to_clipboard("cyrd doctor");
+                        this.state.notice = Some(ActionNotice {
+                            level: NoticeLevel::Info,
+                            message: "Copied `cyrd doctor` to clipboard.".to_string(),
+                            copyable_cmd: None,
+                        });
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("pal-quit-companion")
+                    .ghost()
+                    .small()
+                    .label("Quit Companion (Daemon keeps running)")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_palette(window, cx);
+                        this.emit_dock_action(DockUiCommand::QuitCompanion, cx);
+                    })),
+            )
+            .when(!untrusted && launchd_running, |el| {
+                el.child(
+                    Button::new("pal-quit-and-stop")
+                        .accessibility_id("pal-quit-and-stop")
+                        .ghost()
+                        .small()
+                        .disabled(busy)
+                        .label("Quit Companion & Stop Daemon")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_palette(window, cx);
+                            this.emit_dock_action(DockUiCommand::QuitAndStopDaemon, cx);
+                        })),
+                )
+            });
         for t in ThemeId::ALL {
             list = list.child(
                 Button::new(SharedString::from(format!("pal-theme-{}", t.label())))
@@ -7262,7 +7597,8 @@ impl CompanionView {
                         )
                         .child(list),
                 )
-                .focus_trap("command-palette-overlay", &self.palette_focus_handle),
+                .focus_trap("command-palette-overlay", &self.palette_focus_handle)
+                .into_any_element(),
         )
     }
 }

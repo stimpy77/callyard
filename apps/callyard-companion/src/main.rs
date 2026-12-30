@@ -38,7 +38,7 @@ use gpui_kit::{
     WindowKind, WindowOptions, div, px, rgb,
 };
 use hotkey_macos::{GlobalHotkeyManager, HotkeyAction};
-use state::{ActionNotice, CompanionState, ConnectionState, NoticeLevel};
+use state::{ActionNotice, CompanionState, ConnectionState, DaemonLaunchdState, NoticeLevel};
 use theme::{ThemeId, ThemePalette, enumerate_user_font_families, resolve_active_ui_font};
 use tray::{NativeSystemTray, SystemTrayBackend, TrayAction, TrayViewModel};
 use ui::{CompanionView, DockUiCommand, register_keybindings};
@@ -51,6 +51,8 @@ struct CompanionAppState {
     tray: Option<NativeSystemTray>,
     vm: TrayViewModel,
     docking: Box<dyn WindowDockingBackend>,
+    daemon_lifecycle: Arc<dyn panel_macos::DaemonLifecycleBackend>,
+    lifecycle_gen: u64,
     hotkeys: GlobalHotkeyManager,
     displays: Vec<DisplayInfo>,
     stream_handle: Arc<StreamHandle>,
@@ -256,6 +258,256 @@ fn sync_sliver_view(cx: &mut App) {
             cx.notify();
         });
     }
+}
+
+fn sync_daemon_lifecycle_state_to_ui(cx: &mut App) {
+    if !cx.has_global::<CompanionAppState>() {
+        return;
+    }
+    let (launchd_st, busy, view_opt) = {
+        let st = cx.global_mut::<CompanionAppState>();
+        let vm = st
+            .last_state
+            .to_tray_view_model(st.sidebar_window.is_some(), st.sliver_window.is_some());
+        st.vm = vm.clone();
+        if let Some(t) = st.tray.as_mut() {
+            t.update(&vm);
+        }
+        (
+            st.last_state.daemon_launchd_state.clone(),
+            st.last_state.daemon_lifecycle_busy.clone(),
+            st.sidebar_view.clone(),
+        )
+    };
+    if let Some(view) = view_opt {
+        view.update(cx, |this, cx| {
+            this.state.daemon_launchd_state = launchd_st;
+            this.state.daemon_lifecycle_busy = busy;
+            cx.notify();
+        });
+    }
+    sync_sliver_view(cx);
+    sync_dock_policy_and_icon(cx);
+}
+
+fn spawn_probe_daemon_launchd_status(cx: &mut App) {
+    if !cx.has_global::<CompanionAppState>() {
+        return;
+    }
+    let (backend, probe_gen) = {
+        let st = cx.global::<CompanionAppState>();
+        if st.last_state.daemon_lifecycle_busy.is_some() {
+            return;
+        }
+        (Arc::clone(&st.daemon_lifecycle), st.lifecycle_gen)
+    };
+    cx.spawn(async move |cx| {
+        let probed = cx
+            .background_executor()
+            .spawn(async move { backend.probe_status() })
+            .await;
+        cx.update(|cx| {
+            if !cx.has_global::<CompanionAppState>() {
+                return;
+            }
+            // Astra M4: Discard stale async probe results if any lifecycle op started/finished
+            // after this probe began.
+            let st = cx.global_mut::<CompanionAppState>();
+            if st.lifecycle_gen != probe_gen || st.last_state.daemon_lifecycle_busy.is_some() {
+                return;
+            }
+            st.last_state.daemon_launchd_state = probed;
+            sync_daemon_lifecycle_state_to_ui(cx);
+        });
+    })
+    .detach();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaemonLifecycleOp {
+    Start,
+    Restart,
+    Stop,
+    QuitAndStop,
+}
+
+fn quit_companion_cleanly(cx: &mut App) {
+    if cx.has_global::<CompanionAppState>() {
+        let st = cx.global_mut::<CompanionAppState>();
+        if st.docking.status().mode.is_docked() {
+            // R2-H2: Clear `managed_dock` on quit ONLY when restore returned a definitive
+            // `Ok(...)` outcome; keep on `Err` so crash recovery can restore next launch!
+            if matches!(
+                st.docking.detach_and_restore(true),
+                Ok(RestoreOutcome::Restored
+                    | RestoreOutcome::SkippedUserMoved
+                    | RestoreOutcome::WindowGone)
+            ) {
+                let _ = persist_managed_dock_record(None);
+            }
+        }
+        st.stream_handle.shutdown();
+    }
+    cx.quit();
+}
+
+fn run_daemon_lifecycle_op(op: DaemonLifecycleOp, cx: &mut App) {
+    if !cx.has_global::<CompanionAppState>() {
+        return;
+    }
+    let (backend, stream_handle, busy_now, untrusted) = {
+        let st = cx.global::<CompanionAppState>();
+        (
+            Arc::clone(&st.daemon_lifecycle),
+            Arc::clone(&st.stream_handle),
+            st.last_state.daemon_lifecycle_busy.is_some(),
+            matches!(
+                st.last_state.connection,
+                ConnectionState::UntrustedOrRevoked { .. }
+            ),
+        )
+    };
+    if busy_now {
+        return;
+    }
+    // Astra H3: A revoked or untrusted Companion MUST NOT start, restart, or stop the daemon.
+    if untrusted {
+        set_notice_and_sync(
+            NoticeLevel::Error,
+            "Companion is untrusted or revoked — enroll via `callyard companion trust` before managing daemon lifecycle."
+                .to_string(),
+            Some("callyard companion trust".to_string()),
+            cx,
+        );
+        if cx.global::<CompanionAppState>().sidebar_window.is_none() {
+            open_or_show_sidebar_window(cx, true);
+        }
+        return;
+    }
+    let busy_label = match op {
+        DaemonLifecycleOp::Start => "Starting daemon…",
+        DaemonLifecycleOp::Restart => "Restarting daemon…",
+        DaemonLifecycleOp::Stop => "Stopping daemon…",
+        DaemonLifecycleOp::QuitAndStop => "Stopping daemon & quitting…",
+    };
+    {
+        let st = cx.global_mut::<CompanionAppState>();
+        st.lifecycle_gen = st.lifecycle_gen.wrapping_add(1);
+        st.last_state.daemon_lifecycle_busy = Some(busy_label.to_string());
+    }
+    sync_daemon_lifecycle_state_to_ui(cx);
+
+    let broker_sock = client::broker_socket_path();
+    cx.spawn(async move |cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move {
+                match op {
+                    DaemonLifecycleOp::Start => backend.start_daemon(&broker_sock),
+                    DaemonLifecycleOp::Restart => backend.restart_daemon(&broker_sock),
+                    DaemonLifecycleOp::Stop | DaemonLifecycleOp::QuitAndStop => {
+                        backend.stop_daemon(&broker_sock)
+                    }
+                }
+            })
+            .await;
+
+        let should_quit = cx.update(|cx| {
+            if !cx.has_global::<CompanionAppState>() {
+                return false;
+            }
+            {
+                let st = cx.global_mut::<CompanionAppState>();
+                st.lifecycle_gen = st.lifecycle_gen.wrapping_add(1);
+                st.last_state.daemon_lifecycle_busy = None;
+            }
+            match res {
+                Ok(next_st) => {
+                    cx.global_mut::<CompanionAppState>()
+                        .last_state
+                        .daemon_launchd_state = next_st.clone();
+                    match op {
+                        DaemonLifecycleOp::Start => {
+                            let pid_suffix = match next_st {
+                                DaemonLaunchdState::Running { pid: Some(p) } => {
+                                    format!(" (pid {p})")
+                                }
+                                _ => String::new(),
+                            };
+                            stream_handle.request_reconnect();
+                            set_notice_and_sync(
+                                NoticeLevel::Info,
+                                format!("Callyard daemon started{pid_suffix}."),
+                                None,
+                                cx,
+                            );
+                        }
+                        DaemonLifecycleOp::Restart => {
+                            let pid_suffix = match next_st {
+                                DaemonLaunchdState::Running { pid: Some(p) } => {
+                                    format!(" (pid {p})")
+                                }
+                                _ => String::new(),
+                            };
+                            stream_handle.request_reconnect();
+                            set_notice_and_sync(
+                                NoticeLevel::Info,
+                                format!("Callyard daemon restarted{pid_suffix}."),
+                                None,
+                                cx,
+                            );
+                        }
+                        DaemonLifecycleOp::Stop => {
+                            set_notice_and_sync(
+                                NoticeLevel::Info,
+                                "Callyard daemon stopped (LaunchAgent preserved — click Start Daemon anytime)."
+                                    .to_string(),
+                                None,
+                                cx,
+                            );
+                        }
+                        DaemonLifecycleOp::QuitAndStop => {
+                            sync_daemon_lifecycle_state_to_ui(cx);
+                            return true;
+                        }
+                    }
+                    sync_daemon_lifecycle_state_to_ui(cx);
+                    false
+                }
+                Err(err) => {
+                    set_notice_and_sync(NoticeLevel::Error, err, None, cx);
+                    sync_daemon_lifecycle_state_to_ui(cx);
+                    // Astra M6: If triggered from tray while sidebar is closed (or on failed
+                    // Quit & Stop), raise the sidebar so the failure notice is immediately visible!
+                    if cx.global::<CompanionAppState>().sidebar_window.is_none()
+                        || matches!(op, DaemonLifecycleOp::QuitAndStop)
+                    {
+                        open_or_show_sidebar_window(cx, true);
+                    }
+                    spawn_probe_daemon_launchd_status(cx);
+                    false
+                }
+            }
+        });
+
+        if should_quit {
+            cx.update(quit_companion_cleanly);
+        } else if matches!(op, DaemonLifecycleOp::Start | DaemonLifecycleOp::Restart) {
+            // Brief second reconnect nudge in case the broker UDS finished binding right after start.
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = cx.update(|cx| {
+                if cx.has_global::<CompanionAppState>() {
+                    let st = cx.global::<CompanionAppState>();
+                    if !matches!(st.last_state.connection, ConnectionState::Connected) {
+                        st.stream_handle.request_reconnect();
+                    }
+                }
+            });
+        }
+    })
+    .detach();
 }
 
 fn sync_dock_state_to_ui(cx: &mut App) {
@@ -1228,6 +1480,24 @@ fn handle_dock_ui_command(cmd: DockUiCommand, cx: &mut App) {
             };
             set_notice_and_sync(level, msg, copy_cmd, cx);
         }
+        DockUiCommand::RefreshDaemonStatus => {
+            spawn_probe_daemon_launchd_status(cx);
+        }
+        DockUiCommand::StartDaemon => {
+            run_daemon_lifecycle_op(DaemonLifecycleOp::Start, cx);
+        }
+        DockUiCommand::RestartDaemon => {
+            run_daemon_lifecycle_op(DaemonLifecycleOp::Restart, cx);
+        }
+        DockUiCommand::StopDaemon => {
+            run_daemon_lifecycle_op(DaemonLifecycleOp::Stop, cx);
+        }
+        DockUiCommand::QuitCompanion => {
+            quit_companion_cleanly(cx);
+        }
+        DockUiCommand::QuitAndStopDaemon => {
+            run_daemon_lifecycle_op(DaemonLifecycleOp::QuitAndStop, cx);
+        }
     }
 }
 
@@ -1267,12 +1537,14 @@ fn sync_dock_policy_and_icon(cx: &mut App) {
     };
     let sidebar_visible = has_sidebar && panel_macos::is_sidebar_window_actually_visible();
     panel_macos::apply_activation_policy(cx, show_in_dock);
-    let vis = if sidebar_visible {
-        panel_macos::DockIconVisualState::ActiveVisible
-    } else if connected {
-        panel_macos::DockIconVisualState::BackgroundDaemonRunning
-    } else {
+    // Astra L2: When daemon is disconnected/stopped, dim the Dock icon and remove the green
+    // live dot even while the sidebar window remains open!
+    let vis = if !connected {
         panel_macos::DockIconVisualState::Disconnected
+    } else if sidebar_visible {
+        panel_macos::DockIconVisualState::ActiveVisible
+    } else {
+        panel_macos::DockIconVisualState::BackgroundDaemonRunning
     };
     panel_macos::sync_dock_icon(vis, show_in_dock);
 }
@@ -1892,7 +2164,6 @@ fn main() {
     app.run(|cx: &mut App| {
         let cfg = CompanionConfig::load();
         panel_macos::apply_activation_policy(cx, cfg.show_in_dock);
-        panel_macos::kickstart_daemon_if_installed(client::broker_socket_path());
         gpui_kit::init(cx);
         register_keybindings(cx);
         let startup_fonts = cfg
@@ -2094,10 +2365,36 @@ fn main() {
             }
         };
 
+        // Astra H3: Isolate mock-driver sessions with a no-op lifecycle backend so automated
+        // driver captures NEVER touch the host's live LaunchAgent!
+        struct NoopMockDaemonLifecycle;
+        impl panel_macos::DaemonLifecycleBackend for NoopMockDaemonLifecycle {
+            fn probe_status(&self) -> DaemonLaunchdState {
+                DaemonLaunchdState::Running { pid: Some(1) }
+            }
+            fn start_daemon(&self, _: &std::path::Path) -> Result<DaemonLaunchdState, String> {
+                Err("Daemon lifecycle controls are disabled in mock driver mode.".to_string())
+            }
+            fn restart_daemon(&self, _: &std::path::Path) -> Result<DaemonLaunchdState, String> {
+                Err("Daemon lifecycle controls are disabled in mock driver mode.".to_string())
+            }
+            fn stop_daemon(&self, _: &std::path::Path) -> Result<DaemonLaunchdState, String> {
+                Err("Daemon lifecycle controls are disabled in mock driver mode.".to_string())
+            }
+        }
+
+        let daemon_lifecycle: Arc<dyn panel_macos::DaemonLifecycleBackend> = if driver_mock_loaded {
+            Arc::new(NoopMockDaemonLifecycle)
+        } else {
+            Arc::new(panel_macos::PlatformDaemonLifecycle)
+        };
+
         cx.set_global(CompanionAppState {
             tray: tray_opt,
             vm: initial_vm,
             docking: docking_backend,
+            daemon_lifecycle: Arc::clone(&daemon_lifecycle),
+            lifecycle_gen: 0,
             hotkeys,
             displays,
             stream_handle: Arc::clone(&stream_handle),
@@ -2117,6 +2414,86 @@ fn main() {
             #[cfg(test)]
             config_override_path: None,
         });
+
+        // Ordered startup daemon probe + auto-kickstart (Astra M3 + M4):
+        // handles both Stopped and loaded-but-idle (`Running { pid: None }`), serializes via
+        // `lifecycle_gen` / `busy` so a user's early Stop can never be undone, and surfaces
+        // real startup failures instead of discarding them!
+        if !driver_mock_loaded {
+            let startup_backend = Arc::clone(&daemon_lifecycle);
+            let startup_stream = Arc::clone(&stream_handle);
+            let broker_sock = client::broker_socket_path();
+            cx.spawn(async move |cx| {
+                let probed = cx
+                    .background_executor()
+                    .spawn({
+                        let b = Arc::clone(&startup_backend);
+                        async move { b.probe_status() }
+                    })
+                    .await;
+                let needs_kickstart = matches!(
+                    probed,
+                    DaemonLaunchdState::Stopped | DaemonLaunchdState::Running { pid: None }
+                );
+                let sock_reachable = std::os::unix::net::UnixStream::connect(&broker_sock).is_ok();
+                let should_start = cx.update(|cx| {
+                    if !cx.has_global::<CompanionAppState>() {
+                        return false;
+                    }
+                    let st = cx.global_mut::<CompanionAppState>();
+                    if st.lifecycle_gen != 0 || st.last_state.daemon_lifecycle_busy.is_some() {
+                        return false;
+                    }
+                    st.last_state.daemon_launchd_state = probed.clone();
+                    if needs_kickstart && !sock_reachable {
+                        st.lifecycle_gen = st.lifecycle_gen.wrapping_add(1);
+                        st.last_state.daemon_lifecycle_busy =
+                            Some("Starting daemon…".to_string());
+                        sync_daemon_lifecycle_state_to_ui(cx);
+                        true
+                    } else {
+                        sync_daemon_lifecycle_state_to_ui(cx);
+                        false
+                    }
+                });
+                if should_start {
+                    let start_res = cx
+                        .background_executor()
+                        .spawn(async move { startup_backend.start_daemon(&broker_sock) })
+                        .await;
+                    cx.update(|cx| {
+                        if !cx.has_global::<CompanionAppState>() {
+                            return;
+                        }
+                        {
+                            let st = cx.global_mut::<CompanionAppState>();
+                            st.lifecycle_gen = st.lifecycle_gen.wrapping_add(1);
+                            st.last_state.daemon_lifecycle_busy = None;
+                        }
+                        match start_res {
+                            Ok(running) => {
+                                cx.global_mut::<CompanionAppState>()
+                                    .last_state
+                                    .daemon_launchd_state = running;
+                                startup_stream.request_reconnect();
+                                sync_daemon_lifecycle_state_to_ui(cx);
+                            }
+                            Err(err) => {
+                                set_notice_and_sync(
+                                    NoticeLevel::Warning,
+                                    format!("Auto-start daemon failed: {err}"),
+                                    None,
+                                    cx,
+                                );
+                                sync_daemon_lifecycle_state_to_ui(cx);
+                                spawn_probe_daemon_launchd_status(cx);
+                            }
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
 
         // Background loop draining live UDS snapshots, stream packets & POSIX SIGUSR1 toggle.
         cx.spawn(async move |cx| {
@@ -2154,6 +2531,10 @@ fn main() {
                         let view_opt = cx.global::<CompanionAppState>().sidebar_view.clone();
                         let now = now_ms();
                         let wsecs = wall_secs();
+                        let prev_connected = matches!(
+                            cx.global::<CompanionAppState>().last_state.connection,
+                            ConnectionState::Connected
+                        );
                         if let Some(view) = view_opt {
                             view.update(cx, |this, cx| {
                                 for upd in &updates {
@@ -2226,6 +2607,13 @@ fn main() {
                             // sidebar view is closed!
                             sync_sliver_view(cx);
                             sync_dock_policy_and_icon(cx);
+                        }
+                        let now_connected = matches!(
+                            cx.global::<CompanionAppState>().last_state.connection,
+                            ConnectionState::Connected
+                        );
+                        if prev_connected != now_connected {
+                            spawn_probe_daemon_launchd_status(cx);
                         }
                     });
                 }
@@ -2752,31 +3140,37 @@ fn main() {
                                     }
                                 }
                             }
+                            TrayAction::StartDaemon => {
+                                run_daemon_lifecycle_op(DaemonLifecycleOp::Start, cx);
+                            }
+                            TrayAction::RestartDaemon => {
+                                run_daemon_lifecycle_op(DaemonLifecycleOp::Restart, cx);
+                            }
+                            TrayAction::StopDaemon => {
+                                run_daemon_lifecycle_op(DaemonLifecycleOp::Stop, cx);
+                            }
                             TrayAction::ReconnectDaemon => {
                                 if cx.has_global::<CompanionAppState>() {
                                     cx.global::<CompanionAppState>()
                                         .stream_handle
                                         .request_reconnect();
                                 }
+                                spawn_probe_daemon_launchd_status(cx);
+                            }
+                            TrayAction::CopyDiagnostics => {
+                                ui::copy_to_clipboard("cyrd doctor");
+                                set_notice_and_sync(
+                                    NoticeLevel::Info,
+                                    "Copied `cyrd doctor` to clipboard.".to_string(),
+                                    None,
+                                    cx,
+                                );
                             }
                             TrayAction::QuitCompanion => {
-                                if cx.has_global::<CompanionAppState>() {
-                                    let st = cx.global_mut::<CompanionAppState>();
-                                    if st.docking.status().mode.is_docked() {
-                                        // R2-H2: Clear `managed_dock` on quit ONLY when restore
-                                        // returned a definitive `Ok(...)` outcome; keep on `Err`!
-                                        if matches!(
-                                            st.docking.detach_and_restore(true),
-                                            Ok(RestoreOutcome::Restored
-                                                | RestoreOutcome::SkippedUserMoved
-                                                | RestoreOutcome::WindowGone)
-                                        ) {
-                                            let _ = persist_managed_dock_record(None);
-                                        }
-                                    }
-                                    st.stream_handle.shutdown();
-                                }
-                                cx.quit();
+                                quit_companion_cleanly(cx);
+                            }
+                            TrayAction::QuitAndStopDaemon => {
+                                run_daemon_lifecycle_op(DaemonLifecycleOp::QuitAndStop, cx);
                             }
                         });
                     }
@@ -4135,6 +4529,8 @@ mod gpui_tests {
                 docking: Box::new(docking::FloatingNoopBackend::new(
                     docking::AccessibilityTrust::Denied,
                 )),
+                daemon_lifecycle: Arc::new(panel_macos::PlatformDaemonLifecycle),
+                lifecycle_gen: 0,
                 hotkeys,
                 displays: vec![DisplayInfo::fallback_primary()],
                 stream_handle: Arc::new(sh),
@@ -4509,6 +4905,8 @@ mod gpui_tests {
                 tray: None,
                 vm,
                 docking: Box::new(backend),
+                daemon_lifecycle: Arc::new(panel_macos::PlatformDaemonLifecycle),
+                lifecycle_gen: 0,
                 hotkeys,
                 displays: vec![DisplayInfo::fallback_primary()],
                 stream_handle: Arc::new(sh),
@@ -5657,5 +6055,287 @@ mod gpui_tests {
             );
         })
         .expect("operator reply inspector actions");
+    }
+
+    #[gpui_kit::test]
+    #[allow(clippy::unused_async, clippy::too_many_lines)]
+    async fn companion_full_daemon_lifecycle_start_restart_stop_and_quit_stop(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::Mutex;
+
+        struct MockDaemonLifecycle {
+            state: Mutex<DaemonLaunchdState>,
+            fail_stop_msg: Mutex<Option<String>>,
+            starts: Mutex<usize>,
+            restarts: Mutex<usize>,
+            stops: Mutex<usize>,
+        }
+
+        impl panel_macos::DaemonLifecycleBackend for MockDaemonLifecycle {
+            fn probe_status(&self) -> DaemonLaunchdState {
+                self.state.lock().expect("lock").clone()
+            }
+            fn start_daemon(
+                &self,
+                _broker_sock: &std::path::Path,
+            ) -> Result<DaemonLaunchdState, String> {
+                *self.starts.lock().expect("lock") += 1;
+                let next = DaemonLaunchdState::Running { pid: Some(4242) };
+                *self.state.lock().expect("lock") = next.clone();
+                Ok(next)
+            }
+            fn restart_daemon(
+                &self,
+                _broker_sock: &std::path::Path,
+            ) -> Result<DaemonLaunchdState, String> {
+                *self.restarts.lock().expect("lock") += 1;
+                let next = DaemonLaunchdState::Running { pid: Some(5353) };
+                *self.state.lock().expect("lock") = next.clone();
+                Ok(next)
+            }
+            fn stop_daemon(
+                &self,
+                _broker_sock: &std::path::Path,
+            ) -> Result<DaemonLaunchdState, String> {
+                *self.stops.lock().expect("lock") += 1;
+                if let Some(ref err) = *self.fail_stop_msg.lock().expect("lock") {
+                    return Err(err.clone());
+                }
+                let next = DaemonLaunchdState::Stopped;
+                *self.state.lock().expect("lock") = next.clone();
+                Ok(next)
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            register_keybindings(cx);
+        });
+
+        let mock_lc = Arc::new(MockDaemonLifecycle {
+            state: Mutex::new(DaemonLaunchdState::NotInstalled),
+            fail_stop_msg: Mutex::new(None),
+            starts: Mutex::new(0),
+            restarts: Mutex::new(0),
+            stops: Mutex::new(0),
+        });
+
+        let mut init_state = CompanionState::new(ThemeId::SwitchboardObsidian, false);
+        init_state.set_offline("connect failed".to_string());
+        init_state.daemon_launchd_state = DaemonLaunchdState::NotInstalled;
+
+        let client = CompanionClient::new("/nonexistent/lifecycle.sock".into());
+        let (sh, _rx) = spawn_daemon_stream(client.clone());
+        sh.shutdown();
+        let vm = init_state.to_tray_view_model(true, false);
+
+        cx.update(|cx| {
+            let (hotkeys, _) = GlobalHotkeyManager::init(None, &[]);
+            cx.set_global(CompanionAppState {
+                tray: None,
+                vm,
+                docking: Box::new(docking::FloatingNoopBackend::new(
+                    docking::AccessibilityTrust::Denied,
+                )),
+                daemon_lifecycle: Arc::clone(&mock_lc)
+                    as Arc<dyn panel_macos::DaemonLifecycleBackend>,
+                lifecycle_gen: 0,
+                hotkeys,
+                displays: vec![DisplayInfo::fallback_primary()],
+                stream_handle: Arc::new(sh),
+                client: client.clone(),
+                sidebar_window: None,
+                sidebar_view: None,
+                sidebar_opening: false,
+                sliver_window: None,
+                sliver_view: None,
+                sliver_opening: false,
+                pending_confirmation_detail_id: None,
+                pending_open_preferences: false,
+                pending_open_dock_modal: false,
+                pending_sidebar_rect: None,
+                cached_fonts: None,
+                last_state: init_state.clone(),
+                config_override_path: None,
+            });
+        });
+
+        let real_cb: ui::DockingActionCallback = Arc::new(handle_dock_ui_command);
+        let mut view_holder: Option<Entity<CompanionView>> = None;
+        let handle = cx.open_window(Size::new(px(390.0), px(720.0)), |window, cx| {
+            let view = cx.new(|cx| {
+                CompanionView::new_with_fonts(
+                    init_state,
+                    client.clone(),
+                    Some(Arc::clone(&cx.global::<CompanionAppState>().stream_handle)),
+                    None,
+                    None,
+                    Some(real_cb),
+                    Some(vec!["Menlo".to_string()]),
+                    window,
+                    cx,
+                )
+            });
+            view_holder = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = view_holder.expect("view initialized");
+        cx.update(|cx| {
+            let st = cx.global_mut::<CompanionAppState>();
+            st.sidebar_window = Some(handle.into());
+            st.sidebar_view = Some(view.clone());
+        });
+
+        // 1. NotInstalled offline banner renders `Copy install command`, NOT `Start Daemon`.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.find("btn-copy-install-cmd").visible(),
+                "NotInstalled state must guide user with Copy install command"
+            );
+            assert!(
+                !window
+                    .try_find("btn-start-daemon")
+                    .is_some_and(|n| n.visible()),
+                "NotInstalled state must not show Start Daemon"
+            );
+        })
+        .expect("not installed banner");
+
+        // 2. Installed & Stopped offline banner shows `Start Daemon`; clicking it starts daemon!
+        *mock_lc.state.lock().expect("lock") = DaemonLaunchdState::Stopped;
+        cx.update(|cx| {
+            cx.global_mut::<CompanionAppState>()
+                .last_state
+                .daemon_launchd_state = DaemonLaunchdState::Stopped;
+            sync_daemon_lifecycle_state_to_ui(cx);
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.find("btn-start-daemon").visible(),
+                "Stopped LaunchAgent offline banner must show Start Daemon"
+            );
+            window.click("btn-start-daemon", cx);
+            window.render_frame(cx);
+        })
+        .expect("click start daemon");
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(*mock_lc.starts.lock().expect("lock"), 1);
+            let v = view.read(cx);
+            assert_eq!(
+                v.state.daemon_launchd_state,
+                DaemonLaunchdState::Running { pid: Some(4242) }
+            );
+            assert!(v.state.daemon_lifecycle_busy.is_none());
+            assert!(
+                v.state
+                    .notice
+                    .as_ref()
+                    .is_some_and(|n| n.message.contains("started (pid 4242)"))
+            );
+        });
+
+        // 3. Preferences modal shows `Restart` and `Stop Daemon`; both work cleanly!
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| v.open_settings(window, cx));
+            window.render_frame(cx);
+            assert!(window.find("btn-settings-restart-daemon").visible());
+            assert!(window.find("btn-settings-stop-daemon").visible());
+            window.click("btn-settings-restart-daemon", cx);
+            window.render_frame(cx);
+        })
+        .expect("click restart in settings");
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(*mock_lc.restarts.lock().expect("lock"), 1);
+            assert_eq!(
+                view.read(cx).state.daemon_launchd_state,
+                DaemonLaunchdState::Running { pid: Some(5353) }
+            );
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("btn-settings-stop-daemon", cx);
+            window.render_frame(cx);
+        })
+        .expect("click stop in settings");
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(*mock_lc.stops.lock().expect("lock"), 1);
+            let v = view.read(cx);
+            assert_eq!(v.state.daemon_launchd_state, DaemonLaunchdState::Stopped);
+            assert!(
+                v.state
+                    .notice
+                    .as_ref()
+                    .is_some_and(|n| n.message.contains("stopped"))
+            );
+        });
+
+        // 4. Failed QuitAndStopDaemon (e.g., unmanaged terminal daemon) MUST NOT silently quit
+        //    and MUST surface an honest Error notice!
+        *mock_lc.state.lock().expect("lock") = DaemonLaunchdState::Running { pid: Some(5353) };
+        *mock_lc.fail_stop_msg.lock().expect("lock") =
+            Some("Daemon is running outside launchd — stop it in your terminal.".to_string());
+        cx.update(|cx| {
+            cx.global_mut::<CompanionAppState>()
+                .last_state
+                .daemon_launchd_state = DaemonLaunchdState::Running { pid: Some(5353) };
+            sync_daemon_lifecycle_state_to_ui(cx);
+            handle_dock_ui_command(DockUiCommand::QuitAndStopDaemon, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let v = view.read(cx);
+            assert!(v.state.daemon_lifecycle_busy.is_none());
+            let notice = v
+                .state
+                .notice
+                .as_ref()
+                .expect("failed QuitAndStopDaemon must surface error notice");
+            assert_eq!(notice.level, NoticeLevel::Error);
+            assert!(notice.message.contains("outside launchd"));
+            assert_eq!(
+                v.state.daemon_launchd_state,
+                DaemonLaunchdState::Running { pid: Some(5353) }
+            );
+        });
+
+        // 5. Astra H3: When Companion is Untrusted/Revoked, destructive lifecycle actions
+        //    (`StopDaemon`, `RestartDaemon`, `QuitAndStopDaemon`) MUST be rejected centrally
+        //    without invoking the backend!
+        let stops_before_revoke = *mock_lc.stops.lock().expect("lock");
+        cx.update(|cx| {
+            let st = cx.global_mut::<CompanionAppState>();
+            st.last_state.set_untrusted("companion revoked".to_string());
+            if let Some(ref view) = st.sidebar_view {
+                let v = view.clone();
+                v.update(cx, |this, cx| {
+                    this.state.set_untrusted("companion revoked".to_string());
+                    cx.notify();
+                });
+            }
+            handle_dock_ui_command(DockUiCommand::StopDaemon, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(
+                *mock_lc.stops.lock().expect("lock"),
+                stops_before_revoke,
+                "Astra H3: revoked Companion MUST NOT invoke stop_daemon backend"
+            );
+            let notice = view
+                .read(cx)
+                .state
+                .notice
+                .as_ref()
+                .expect("revoked stop must surface error notice");
+            assert_eq!(notice.level, NoticeLevel::Error);
+            assert!(notice.message.contains("untrusted or revoked"));
+        });
     }
 }

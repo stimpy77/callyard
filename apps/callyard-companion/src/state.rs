@@ -37,6 +37,49 @@ pub const MAX_STREAM_EVENTS: usize = 512;
 /// Brief safety window (ms) during which newly inserted `Approve`/`Deny` buttons stay disarmed.
 pub const ATTENTION_NEW_ROW_DISARM_MS: u64 = 400;
 
+/// Observed macOS `launchd` (`LaunchAgent`) lifecycle state for `dev.callyard.daemon`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum DaemonLaunchdState {
+    #[default]
+    Unknown,
+    NotInstalled,
+    Stopped,
+    Running {
+        pid: Option<u32>,
+    },
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Unsupported,
+}
+
+impl DaemonLaunchdState {
+    pub const fn is_installed(&self) -> bool {
+        matches!(self, Self::Stopped | Self::Running { .. })
+    }
+
+    pub const fn is_launchd_running(&self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
+
+    pub fn summary_label(&self, connected: bool) -> String {
+        match (self, connected) {
+            (Self::Running { pid: Some(p) }, true) => format!("LaunchAgent running (pid {p})"),
+            (Self::Running { pid: None }, true) => "LaunchAgent running".to_string(),
+            (Self::Running { pid: Some(p) }, false) => {
+                format!("LaunchAgent loaded (pid {p}, connecting)")
+            }
+            (Self::Running { pid: None }, false) => "LaunchAgent loaded (starting)".to_string(),
+            (Self::Stopped, true) => "Unmanaged (started outside launchd)".to_string(),
+            (Self::Stopped, false) => "Stopped (LaunchAgent installed)".to_string(),
+            (Self::NotInstalled, true) => "Unmanaged (LaunchAgent not installed)".to_string(),
+            (Self::NotInstalled, false) => "LaunchAgent not installed".to_string(),
+            (Self::Unsupported, true) => "Connected (managed outside Companion)".to_string(),
+            (Self::Unsupported, false) => "Managed outside Companion".to_string(),
+            (Self::Unknown, true) => "Connected".to_string(),
+            (Self::Unknown, false) => "Checking daemon status…".to_string(),
+        }
+    }
+}
+
 /// Live connection state between Companion and the local headless `callyard` daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -380,6 +423,8 @@ pub struct CompanionState {
     pub reduce_motion_override: Option<bool>,
     pub reduce_motion: bool,
     pub connection: ConnectionState,
+    pub daemon_launchd_state: DaemonLaunchdState,
+    pub daemon_lifecycle_busy: Option<String>,
     pub capabilities: Vec<String>,
     pub snapshot: Option<WatchSnapshot>,
     pub last_snapshot_at: Option<i64>,
@@ -485,6 +530,8 @@ impl CompanionState {
             reduce_motion_override: None,
             reduce_motion,
             connection: ConnectionState::Connecting,
+            daemon_launchd_state: DaemonLaunchdState::Unknown,
+            daemon_lifecycle_busy: None,
             capabilities: Vec::new(),
             snapshot: None,
             last_snapshot_at: None,
@@ -2198,6 +2245,8 @@ impl CompanionState {
             top_attention,
             daemon_connected: connected,
             untrusted: matches!(self.connection, ConnectionState::UntrustedOrRevoked { .. }),
+            launchd_state: self.daemon_launchd_state.clone(),
+            lifecycle_busy: self.daemon_lifecycle_busy.clone(),
             member_count: self.snapshot.as_ref().map_or(0, |s| s.total_members),
             paused: self.snapshot.as_ref().is_some_and(|s| s.paused),
             alerts_muted: self.snapshot.as_ref().is_some_and(|s| s.alerts_muted),

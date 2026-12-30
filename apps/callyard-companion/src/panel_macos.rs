@@ -3,6 +3,7 @@
 //! §3, `M4.5b`).
 
 use crate::docking::{DisplayInfo, RunningGuiApp, ScreenRect};
+use crate::state::DaemonLaunchdState;
 
 /// Reads the OS `Reduce Motion` accessibility preference (`macOS` `NSWorkspace` or `false` fallback).
 #[cfg(target_os = "macos")]
@@ -143,7 +144,11 @@ pub fn sync_dock_icon(_state: DockIconVisualState, _show_in_dock: bool) {}
 
 /// Renders a crisp programmatic squircle switchboard icon into premultiplied RGBA8888 pixels.
 #[cfg(any(target_os = "macos", test))]
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 fn render_dock_icon_rgba(pixels: &mut [u8], size: usize, state: DockIconVisualState) {
     let fsize = size as f32;
     let cx = fsize * 0.5;
@@ -303,10 +308,374 @@ pub fn is_sidebar_window_actually_visible() -> bool {
     true
 }
 
+/// Platform-abstracted daemon lifecycle backend so Companion UI & tray can start, restart,
+/// stop, and probe `dev.callyard.daemon` without touching the host `launchd` during tests.
+pub trait DaemonLifecycleBackend: Send + Sync {
+    fn probe_status(&self) -> DaemonLaunchdState;
+    fn start_daemon(&self, broker_sock: &std::path::Path) -> Result<DaemonLaunchdState, String>;
+    fn restart_daemon(&self, broker_sock: &std::path::Path) -> Result<DaemonLaunchdState, String>;
+    fn stop_daemon(&self, broker_sock: &std::path::Path) -> Result<DaemonLaunchdState, String>;
+}
+
+/// Real OS daemon lifecycle controller (`launchctl` on macOS, zero shell interpolation).
+pub struct PlatformDaemonLifecycle;
+
+#[cfg(any(target_os = "macos", test))]
+fn validate_launchd_label_strict(raw: Option<&str>) -> Result<String, String> {
+    match raw {
+        None => Ok("dev.callyard.daemon".to_string()),
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 128
+                || !trimmed.starts_with("dev.callyard.")
+                || trimmed.len() <= "dev.callyard.".len()
+                || trimmed.contains("..")
+                || !trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            {
+                Err(format!(
+                    "Invalid CALLYARD_LAUNCHD_LABEL `{trimmed}` (must start with `dev.callyard.` and contain only ASCII letters, digits, `.`, `-`, `_`)."
+                ))
+            } else {
+                Ok(trimmed.to_string())
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_launchctl_pid(stdout: &str) -> Option<u32> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("pid =") {
+            let token = rest.trim().trim_end_matches(';');
+            if let Ok(pid) = token.parse::<u32>()
+                && pid > 0
+            {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_launchctl_not_found(exit_code: Option<i32>, stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    exit_code == Some(113)
+        || lower.contains("could not find service")
+        || lower.contains("could not find specified service")
+        || lower.contains("no such process")
+}
+
+#[cfg(target_os = "macos")]
+fn run_launchctl_with_timeout(
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::Read as _;
+
+    let mut child = std::process::Command::new("/bin/launchctl")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn /bin/launchctl {}: {e}", args.join(" ")))?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(format!(
+                        "/bin/launchctl {} timed out after {}ms",
+                        args.join(" "),
+                        timeout.as_millis()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("wait failed for /bin/launchctl: {e}"));
+            }
+        }
+    };
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_target_and_plist() -> Result<(String, String, String, std::path::PathBuf), String> {
+    let home =
+        std::env::var("HOME").map_err(|_| "HOME environment variable is unset".to_string())?;
+    let env_label = std::env::var("CALLYARD_LAUNCHD_LABEL").ok();
+    let label = validate_launchd_label_strict(env_label.as_deref())?;
+    let plist = std::path::PathBuf::from(home)
+        .join("Library/LaunchAgents")
+        .join(format!("{label}.plist"));
+    // SAFETY: `geteuid` is an always-safe POSIX syscall with no preconditions.
+    #[allow(unsafe_code)]
+    let uid = unsafe { libc::geteuid() };
+    let domain = format!("gui/{uid}");
+    let target = format!("{domain}/{label}");
+    Ok((label, domain, target, plist))
+}
+
+#[cfg(target_os = "macos")]
+fn query_launchctl_loaded(target: &str) -> Result<(bool, Option<u32>), String> {
+    let out = run_launchctl_with_timeout(&["print", target], std::time::Duration::from_secs(4))?;
+    if out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        Ok((true, parse_launchctl_pid(&stdout)))
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if is_launchctl_not_found(out.status.code(), &stderr) {
+            Ok((false, None))
+        } else {
+            Err(format!(
+                "launchctl print {target} failed (exit={:?}): {}",
+                out.status.code(),
+                stderr.trim()
+            ))
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_launchd_running(
+    target: &str,
+    broker_sock: &std::path::Path,
+    previous_pid: Option<u32>,
+) -> Result<DaemonLaunchdState, String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3500);
+    while std::time::Instant::now() < deadline {
+        if let Ok((true, Some(pid))) = query_launchctl_loaded(target) {
+            let pid_fresh = previous_pid.is_none_or(|prev| prev != pid);
+            if pid_fresh && std::os::unix::net::UnixStream::connect(broker_sock).is_ok() {
+                return Ok(DaemonLaunchdState::Running { pid: Some(pid) });
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+    Err(format!(
+        "LaunchAgent `{target}` did not reach a live, reachable daemon within 3.5s"
+    ))
+}
+
+#[cfg(target_os = "macos")]
+impl DaemonLifecycleBackend for PlatformDaemonLifecycle {
+    fn probe_status(&self) -> DaemonLaunchdState {
+        let Ok((_, _, target, plist)) = launchd_target_and_plist() else {
+            return DaemonLaunchdState::Unknown;
+        };
+        let plist_exists = plist.is_file();
+        match query_launchctl_loaded(&target) {
+            Ok((true, pid)) => DaemonLaunchdState::Running { pid },
+            Ok((false, _)) => {
+                if plist_exists {
+                    DaemonLaunchdState::Stopped
+                } else {
+                    DaemonLaunchdState::NotInstalled
+                }
+            }
+            Err(_) => {
+                if plist_exists {
+                    DaemonLaunchdState::Unknown
+                } else {
+                    DaemonLaunchdState::NotInstalled
+                }
+            }
+        }
+    }
+
+    fn start_daemon(&self, broker_sock: &std::path::Path) -> Result<DaemonLaunchdState, String> {
+        let (label, domain, target, plist) = launchd_target_and_plist()?;
+        if !plist.is_file() {
+            return Err(format!(
+                "LaunchAgent `{label}` is not installed ({}) — run `callyard install` in a terminal first.",
+                plist.display()
+            ));
+        }
+        let (loaded, pid) = query_launchctl_loaded(&target)?;
+        if !loaded {
+            // Astra M1: Never bootstrap a second competing daemon if an unmanaged broker is already listening!
+            if std::os::unix::net::UnixStream::connect(broker_sock).is_ok() {
+                return Err(
+                    "A daemon is already running outside launchd — stop it in that terminal before starting via LaunchAgent."
+                        .to_string(),
+                );
+            }
+            let plist_str = plist.to_string_lossy().into_owned();
+            let out = run_launchctl_with_timeout(
+                &["bootstrap", &domain, &plist_str],
+                std::time::Duration::from_secs(4),
+            )?;
+            if !out.status.success() {
+                let (now_loaded, _) = query_launchctl_loaded(&target)?;
+                if !now_loaded {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(format!("launchctl bootstrap failed: {stderr}"));
+                }
+                let kick = run_launchctl_with_timeout(
+                    &["kickstart", &target],
+                    std::time::Duration::from_secs(4),
+                )?;
+                if !kick.status.success() {
+                    let stderr = String::from_utf8_lossy(&kick.stderr).trim().to_string();
+                    return Err(format!("launchctl kickstart failed: {stderr}"));
+                }
+            }
+        } else if pid.is_none() || std::os::unix::net::UnixStream::connect(broker_sock).is_err() {
+            let out = run_launchctl_with_timeout(
+                &["kickstart", &target],
+                std::time::Duration::from_secs(4),
+            )?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!("launchctl kickstart failed: {stderr}"));
+            }
+        } else {
+            return Ok(DaemonLaunchdState::Running { pid });
+        }
+        wait_for_launchd_running(&target, broker_sock, None)
+    }
+
+    fn restart_daemon(&self, broker_sock: &std::path::Path) -> Result<DaemonLaunchdState, String> {
+        let (_, _, target, _) = launchd_target_and_plist()?;
+        let (loaded, prev_pid) = query_launchctl_loaded(&target)?;
+        if !loaded {
+            if std::os::unix::net::UnixStream::connect(broker_sock).is_ok() {
+                return Err(
+                    "Daemon is running outside launchd (started manually in a terminal) — restart it in that terminal."
+                        .to_string(),
+                );
+            }
+            return self.start_daemon(broker_sock);
+        }
+        let out = run_launchctl_with_timeout(
+            &["kickstart", "-k", &target],
+            std::time::Duration::from_secs(4),
+        )?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("launchctl kickstart -k failed: {stderr}"));
+        }
+        wait_for_launchd_running(&target, broker_sock, prev_pid)
+    }
+
+    fn stop_daemon(&self, broker_sock: &std::path::Path) -> Result<DaemonLaunchdState, String> {
+        let (label, _, target, plist) = launchd_target_and_plist()?;
+        let plist_exists = plist.is_file();
+        let (loaded, _) = query_launchctl_loaded(&target)?;
+        if !loaded {
+            if std::os::unix::net::UnixStream::connect(broker_sock).is_ok() {
+                return Err(
+                    "Daemon is running outside launchd (started manually in a terminal) — stop it with Ctrl-C in that terminal."
+                        .to_string(),
+                );
+            }
+            return Ok(if plist_exists {
+                DaemonLaunchdState::Stopped
+            } else {
+                DaemonLaunchdState::NotInstalled
+            });
+        }
+        let bootout_out =
+            run_launchctl_with_timeout(&["bootout", &target], std::time::Duration::from_secs(4))?;
+        let bootout_stderr = String::from_utf8_lossy(&bootout_out.stderr)
+            .trim()
+            .to_string();
+        if !bootout_out.status.success()
+            && !is_launchctl_not_found(bootout_out.status.code(), &bootout_stderr)
+        {
+            return Err(format!(
+                "launchctl bootout `{label}` failed (exit={:?}): {bootout_stderr}",
+                bootout_out.status.code()
+            ));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            let unloaded = matches!(query_launchctl_loaded(&target), Ok((false, _)));
+            let sock_closed = std::os::unix::net::UnixStream::connect(broker_sock).is_err();
+            if unloaded && sock_closed {
+                return Ok(if plist_exists {
+                    DaemonLaunchdState::Stopped
+                } else {
+                    DaemonLaunchdState::NotInstalled
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        Err(format!(
+            "LaunchAgent `{label}` or broker socket did not stop cleanly within 3s (stderr: {bootout_stderr})"
+        ))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl DaemonLifecycleBackend for PlatformDaemonLifecycle {
+    fn probe_status(&self) -> DaemonLaunchdState {
+        DaemonLaunchdState::Unsupported
+    }
+    fn start_daemon(&self, _broker_sock: &std::path::Path) -> Result<DaemonLaunchdState, String> {
+        Err(
+            "In-app daemon lifecycle control is currently supported on macOS LaunchAgents only."
+                .to_string(),
+        )
+    }
+    fn restart_daemon(&self, _broker_sock: &std::path::Path) -> Result<DaemonLaunchdState, String> {
+        Err(
+            "In-app daemon lifecycle control is currently supported on macOS LaunchAgents only."
+                .to_string(),
+        )
+    }
+    fn stop_daemon(&self, _broker_sock: &std::path::Path) -> Result<DaemonLaunchdState, String> {
+        Err(
+            "In-app daemon lifecycle control is currently supported on macOS LaunchAgents only."
+                .to_string(),
+        )
+    }
+}
+
 /// Best-effort background kickstart of an already-installed `LaunchAgent` (honoring
 /// `CALLYARD_LAUNCHD_LABEL`, defaulting to `dev.callyard.daemon`) when Companion launches or
 /// reopens while `broker.sock` is not yet reachable.
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 pub fn kickstart_daemon_if_installed(broker_sock: std::path::PathBuf) {
     std::thread::spawn(move || {
         if std::os::unix::net::UnixStream::connect(&broker_sock).is_ok() {
@@ -948,7 +1317,10 @@ pub fn set_docked_windows_visible(_visible: bool, _include_sidebar: bool, _inclu
 
 #[cfg(test)]
 mod dock_icon_tests {
-    use super::{DockIconVisualState, render_dock_icon_rgba};
+    use super::{
+        DockIconVisualState, is_launchctl_not_found, parse_launchctl_pid, render_dock_icon_rgba,
+        validate_launchd_label_strict,
+    };
 
     #[test]
     fn dock_icon_active_is_brighter_than_half_lit_background_state() {
@@ -960,8 +1332,41 @@ mod dock_icon_tests {
         render_dock_icon_rgba(&mut bg, SZ, DockIconVisualState::BackgroundDaemonRunning);
         render_dock_icon_rgba(&mut off, SZ, DockIconVisualState::Disconnected);
 
-        let sum_alpha = |buf: &[u8]| -> u64 { buf.chunks_exact(4).map(|px| u64::from(px[3])).sum() };
+        let sum_alpha =
+            |buf: &[u8]| -> u64 { buf.chunks_exact(4).map(|px| u64::from(px[3])).sum() };
         assert!(sum_alpha(&active) > sum_alpha(&bg));
         assert!(sum_alpha(&bg) > sum_alpha(&off));
+    }
+
+    #[test]
+    fn launchctl_pid_and_label_validation_are_strict() {
+        assert_eq!(
+            parse_launchctl_pid(
+                "gui/501/dev.callyard.daemon = {\n\tstate = running\n\tpid = 6707\n}"
+            ),
+            Some(6707)
+        );
+        assert_eq!(parse_launchctl_pid("\tpid = 0\n"), None);
+        assert_eq!(parse_launchctl_pid("state = waiting\n"), None);
+        assert_eq!(
+            validate_launchd_label_strict(None).as_deref(),
+            Ok("dev.callyard.daemon")
+        );
+        assert_eq!(
+            validate_launchd_label_strict(Some("dev.callyard.custom-1")).as_deref(),
+            Ok("dev.callyard.custom-1")
+        );
+        // Astra H1: Unrelated labels and invalid overrides MUST fail closed (never fall back)!
+        assert!(validate_launchd_label_strict(Some("com.apple.Finder")).is_err());
+        assert!(validate_launchd_label_strict(Some("dev.callyard.")).is_err());
+        assert!(validate_launchd_label_strict(Some("../evil/label")).is_err());
+        assert!(validate_launchd_label_strict(Some("   ")).is_err());
+        // Astra H2: Distinguish not-found vs operational launchctl errors.
+        assert!(is_launchctl_not_found(Some(113), ""));
+        assert!(is_launchctl_not_found(
+            Some(1),
+            "Could not find service \"gui/501/dev.callyard.daemon\""
+        ));
+        assert!(!is_launchctl_not_found(Some(1), "Permission denied"));
     }
 }
