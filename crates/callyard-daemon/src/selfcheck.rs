@@ -357,6 +357,7 @@ fn run_non_disruptive_self_check_inner(
     let harnesses = vec![
         check_claude_harness(
             &paths.claude_dir,
+            &paths.runtime_dir,
             known_versions.get("claude").cloned(),
             iso_for("claude"),
             manifest_harnesses.and_then(|m| m.get("claude")),
@@ -600,27 +601,75 @@ fn check_runtime_dir_hygiene(rt_dir: &Path, broken_reasons: &mut Vec<String>) ->
     true
 }
 
+#[allow(clippy::too_many_lines)]
 fn check_claude_harness(
     claude_dir: &Path,
+    runtime_dir: &Path,
     version: Option<String>,
     isolation_label: String,
     manifest_entry: Option<&ManifestHarnessView>,
     broken_reasons: &mut Vec<String>,
 ) -> SelfCheckHarnessEntry {
-    if let Some(me) = manifest_entry
-        && let Some(err) = verify_manifest_harness_files("claude", me, broken_reasons)
-    {
-        return SelfCheckHarnessEntry {
-            harness: "claude".to_string(),
-            status: "broken".to_string(),
-            version,
-            isolation_label,
-            detail: err,
-        };
-    }
     let settings = claude_dir.join("settings.json");
-    let plugin_dir = claude_dir.join("callyard-plugin");
-    if !settings.exists() && !plugin_dir.exists() && manifest_entry.is_none() {
+    let plugin_dir = claude_dir.join("skills/callyard");
+    let legacy_plugin_dir = claude_dir.join("callyard-plugin");
+    let legacy_cmd_file = claude_dir.join("commands/callyard.md");
+    let plugin_manifest = plugin_dir.join(".claude-plugin/plugin.json");
+    let plugin_hooks = plugin_dir.join("hooks/hooks.json");
+    let plugin_register = plugin_dir.join("hooks/register.js");
+
+    if let Some(me) = manifest_entry {
+        let canonical_files: Vec<ManifestFileView> = me
+            .files
+            .iter()
+            .filter(|f| {
+                let p = Path::new(&f.path);
+                p == settings || p.starts_with(&plugin_dir)
+            })
+            .cloned()
+            .collect();
+        let has_canonical_core = canonical_files
+            .iter()
+            .any(|f| Path::new(&f.path) == plugin_register)
+            && canonical_files
+                .iter()
+                .any(|f| Path::new(&f.path) == plugin_hooks)
+            && canonical_files
+                .iter()
+                .any(|f| Path::new(&f.path) == plugin_manifest);
+        if !has_canonical_core {
+            let msg = format!(
+                "claude plugin is not installed in auto-loading `{}` (hooks/register.js missing from manifest); re-run `callyard install`",
+                plugin_dir.display()
+            );
+            broken_reasons.push(msg.clone());
+            return SelfCheckHarnessEntry {
+                harness: "claude".to_string(),
+                status: "broken".to_string(),
+                version,
+                isolation_label,
+                detail: msg,
+            };
+        }
+        let filtered = ManifestHarnessView {
+            files: canonical_files,
+        };
+        if let Some(err) = verify_manifest_harness_files("claude", &filtered, broken_reasons) {
+            return SelfCheckHarnessEntry {
+                harness: "claude".to_string(),
+                status: "broken".to_string(),
+                version,
+                isolation_label,
+                detail: err,
+            };
+        }
+    }
+
+    if !settings.exists()
+        && !plugin_dir.exists()
+        && !legacy_plugin_dir.exists()
+        && manifest_entry.is_none()
+    {
         return SelfCheckHarnessEntry {
             harness: "claude".to_string(),
             status: "not_yet_tested".to_string(),
@@ -636,7 +685,136 @@ fn check_claude_harness(
         {
             Some(val) if val.is_object() => {
                 let has_hooks = val.to_string().contains("hook claude");
-                if has_hooks && plugin_dir.exists() {
+                if has_hooks {
+                    // `M4`: For non-manifest dev-install setups, allow `callyard-plugin/hooks/register.js`
+                    // when `skills/callyard` is not present. Full manifest installs always require `skills/callyard`.
+                    let (active_dir, active_manifest, active_hooks, active_register, is_dev_layout) =
+                        if manifest_entry.is_none()
+                            && !plugin_dir.exists()
+                            && legacy_plugin_dir.join("hooks/register.js").is_file()
+                        {
+                            (
+                                &legacy_plugin_dir,
+                                legacy_plugin_dir.join(".claude-plugin/plugin.json"),
+                                legacy_plugin_dir.join("hooks/hooks.json"),
+                                legacy_plugin_dir.join("hooks/register.js"),
+                                true,
+                            )
+                        } else {
+                            (
+                                &plugin_dir,
+                                plugin_manifest,
+                                plugin_hooks,
+                                plugin_register,
+                                false,
+                            )
+                        };
+                    if !active_manifest.is_file()
+                        || !active_hooks.is_file()
+                        || !active_register.is_file()
+                    {
+                        let msg = format!(
+                            "claude hooks configured in {} but auto-loading plugin `{}` is incomplete (requires .claude-plugin/plugin.json, hooks/hooks.json, and hooks/register.js); re-run `callyard install`",
+                            settings.display(),
+                            active_dir.display()
+                        );
+                        broken_reasons.push(msg.clone());
+                        return SelfCheckHarnessEntry {
+                            harness: "claude".to_string(),
+                            status: "broken".to_string(),
+                            version,
+                            isolation_label,
+                            detail: msg,
+                        };
+                    }
+                    // `L4`: A leftover static `~/.claude/commands/callyard.md` shadows plugin `$.command.register`.
+                    if !is_dev_layout
+                        && legacy_cmd_file.is_file()
+                        && fs::read_to_string(&legacy_cmd_file)
+                            .is_ok_and(|s| s.contains("Handled locally by the Callyard"))
+                    {
+                        let msg = format!(
+                            "legacy stub {} shadows Claude plugin `/callyard` command; re-run `callyard install` to remove it",
+                            legacy_cmd_file.display()
+                        );
+                        broken_reasons.push(msg.clone());
+                        return SelfCheckHarnessEntry {
+                            harness: "claude".to_string(),
+                            status: "broken".to_string(),
+                            version,
+                            isolation_label,
+                            detail: msg,
+                        };
+                    }
+                    let expected_plugin_sock = runtime_dir
+                        .join("plugin.sock")
+                        .to_string_lossy()
+                        .into_owned();
+                    let expected_broker_sock = runtime_dir
+                        .join("broker.sock")
+                        .to_string_lossy()
+                        .into_owned();
+                    let reg_src = fs::read_to_string(&active_register).unwrap_or_default();
+                    let sock_literal = format!("const SOCK = \"{expected_plugin_sock}\";");
+                    if !reg_src.contains("plugin.sock")
+                        || (!reg_src.contains(&sock_literal)
+                            && !reg_src.contains(&expected_plugin_sock))
+                    {
+                        let msg = format!(
+                            "claude plugin {} does not point at `{expected_plugin_sock}`; re-run `callyard install`",
+                            active_register.display()
+                        );
+                        broken_reasons.push(msg.clone());
+                        return SelfCheckHarnessEntry {
+                            harness: "claude".to_string(),
+                            status: "broken".to_string(),
+                            version,
+                            isolation_label,
+                            detail: msg,
+                        };
+                    }
+                    let allow_socks = val
+                        .get("sandbox")
+                        .and_then(|s| s.get("network"))
+                        .and_then(|n| n.get("allowUnixSockets"))
+                        .and_then(|a| a.as_array());
+                    // Invariant C3 (`H2`): `plugin.sock` MUST NOT be in Bash `allowUnixSockets`!
+                    let exposes_plugin_sock = allow_socks.is_some_and(|arr| {
+                        arr.iter()
+                            .any(|v| v.as_str() == Some(expected_plugin_sock.as_str()))
+                    });
+                    if exposes_plugin_sock {
+                        let msg = format!(
+                            "claude settings {} exposes `{expected_plugin_sock}` in sandbox.network.allowUnixSockets (violates Invariant C3); re-run `callyard install`",
+                            settings.display()
+                        );
+                        broken_reasons.push(msg.clone());
+                        return SelfCheckHarnessEntry {
+                            harness: "claude".to_string(),
+                            status: "broken".to_string(),
+                            version,
+                            isolation_label,
+                            detail: msg,
+                        };
+                    }
+                    let allows_broker_sock = allow_socks.is_some_and(|arr| {
+                        arr.iter()
+                            .any(|v| v.as_str() == Some(expected_broker_sock.as_str()))
+                    });
+                    if !allows_broker_sock {
+                        let msg = format!(
+                            "claude settings {} sandbox.network.allowUnixSockets is missing `{expected_broker_sock}`; re-run `callyard install`",
+                            settings.display()
+                        );
+                        broken_reasons.push(msg.clone());
+                        return SelfCheckHarnessEntry {
+                            harness: "claude".to_string(),
+                            status: "broken".to_string(),
+                            version,
+                            isolation_label,
+                            detail: msg,
+                        };
+                    }
                     let st = if version.is_some() {
                         "ok"
                     } else {
@@ -647,22 +825,12 @@ fn check_claude_harness(
                         status: st.to_string(),
                         version,
                         isolation_label,
-                        detail: "hooks and plugin manifest verified locally".to_string(),
-                    };
-                }
-                if has_hooks && !plugin_dir.exists() {
-                    let msg = format!(
-                        "claude hooks configured in {} but plugin dir {} is missing",
-                        settings.display(),
-                        plugin_dir.display()
-                    );
-                    broken_reasons.push(msg.clone());
-                    return SelfCheckHarnessEntry {
-                        harness: "claude".to_string(),
-                        status: "broken".to_string(),
-                        version,
-                        isolation_label,
-                        detail: msg,
+                        detail: if is_dev_layout {
+                            "hooks and dev-install plugin verified locally".to_string()
+                        } else {
+                            "hooks and auto-loading skills/callyard plugin verified locally"
+                                .to_string()
+                        },
                     };
                 }
                 if manifest_entry.is_some() && !has_hooks {
@@ -791,6 +959,7 @@ fn check_codex_harness(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn check_devin_harness(
     devin_cfg_dir: &Path,
     devin_data_dir: &Path,
@@ -855,6 +1024,45 @@ fn check_devin_harness(
                 detail: msg,
             };
         }
+        let has_creds = devin_data_dir.join("credentials.toml").is_file();
+        if has_creds {
+            let expected_plugin_root = devin_data_dir.join("cli/plugins/callyard");
+            let expected_canon =
+                fs::canonicalize(&expected_plugin_root).unwrap_or(expected_plugin_root.clone());
+            let installed_cache = devin_data_dir.join("cli/plugins_cache/installed.json");
+            let registered = fs::read_to_string(&installed_cache)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .and_then(|v| v.get("requirements").and_then(|r| r.as_array()).cloned())
+                .is_some_and(|reqs| {
+                    reqs.iter().any(|item| {
+                        item.get("spec")
+                            .and_then(|s| s.get("path"))
+                            .and_then(|p| p.as_str())
+                            .is_some_and(|p| {
+                                let cand = Path::new(p);
+                                cand == expected_plugin_root
+                                    || cand == expected_canon
+                                    || fs::canonicalize(cand).is_ok_and(|c| c == expected_canon)
+                            })
+                    })
+                });
+            if !registered {
+                let msg = format!(
+                    "devin plugin staged at {} but not registered in {}; re-run `callyard install`",
+                    plugin_hooks.display(),
+                    installed_cache.display()
+                );
+                broken_reasons.push(msg.clone());
+                return SelfCheckHarnessEntry {
+                    harness: "devin".to_string(),
+                    status: "broken".to_string(),
+                    version,
+                    isolation_label,
+                    detail: msg,
+                };
+            }
+        }
         let st = if version.is_some() {
             "ok"
         } else {
@@ -865,7 +1073,12 @@ fn check_devin_harness(
             status: st.to_string(),
             version,
             isolation_label,
-            detail: "Devin plugin hooks.json and config verified locally".to_string(),
+            detail: if has_creds {
+                "Devin plugin hooks.json and registration verified locally".to_string()
+            } else {
+                "Devin plugin staged locally (credentials absent; registration unchecked)"
+                    .to_string()
+            },
         };
     }
     SelfCheckHarnessEntry {
@@ -877,6 +1090,7 @@ fn check_devin_harness(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn check_plugin_harness(
     harness: &str,
     dir: &Path,
@@ -931,6 +1145,27 @@ fn check_plugin_harness(
                 version,
                 isolation_label,
                 detail: err,
+            };
+        }
+        let required_entry = match harness {
+            "pi" | "omp" => Some(dir.join("extensions/callyard/index.ts")),
+            "opencode" => Some(dir.join("plugins/callyard/index.ts")),
+            _ => None,
+        };
+        if let Some(entry_path) = required_entry
+            && !entry_path.is_file()
+        {
+            let msg = format!(
+                "{harness} auto-load entrypoint `{}` is missing; re-run `callyard install`",
+                entry_path.display()
+            );
+            broken_reasons.push(msg.clone());
+            return SelfCheckHarnessEntry {
+                harness: harness.to_string(),
+                status: "broken".to_string(),
+                version,
+                isolation_label,
+                detail: msg,
             };
         }
         let st = if version.is_some() {
@@ -1052,5 +1287,136 @@ mod tests {
             "canonical agy must stay ok: {entry2:?}"
         );
         assert_eq!(broken2, Vec::<String>::new());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn claude_ts_and_devin_selfcheck_catch_broken_autoload_layouts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let rt = tmp.path().join("rt");
+        fs::create_dir_all(&rt).expect("mkdir rt");
+        let plugin_sock = rt.join("plugin.sock").to_string_lossy().into_owned();
+        let broker_sock = rt.join("broker.sock").to_string_lossy().into_owned();
+
+        // 1. Claude: broken register.js pointing to bare runtime dir (missing plugin.sock) -> broken.
+        let cc = tmp.path().join("claude");
+        let cc_plug = cc.join("skills/callyard");
+        fs::create_dir_all(cc_plug.join(".claude-plugin")).expect("mkdir");
+        fs::create_dir_all(cc_plug.join("hooks")).expect("mkdir");
+        fs::write(
+            cc.join("settings.json"),
+            serde_json::json!({
+                "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "callyard hook claude session-start"}]}]},
+                "sandbox": {"network": {"allowUnixSockets": [broker_sock]}}
+            })
+            .to_string(),
+        )
+        .expect("write settings");
+        fs::write(cc_plug.join(".claude-plugin/plugin.json"), r#"{"name":"callyard"}"#).expect("w");
+        fs::write(cc_plug.join("hooks/hooks.json"), r#"{"modules":["./register.js"]}"#).expect("w");
+        fs::write(
+            cc_plug.join("hooks/register.js"),
+            format!("const SOCK = \"{}\";\n", rt.display()),
+        )
+        .expect("write bad sock");
+        let mut broken = Vec::new();
+        let cc_bad = check_claude_harness(
+            &cc,
+            &rt,
+            Some("2.1.358".to_string()),
+            "default".to_string(),
+            None,
+            &mut broken,
+        );
+        assert_eq!(cc_bad.status, "broken", "bad SOCK must fail: {cc_bad:?}");
+        assert_ne!(broken, Vec::<String>::new());
+
+        // Fix register.js to point to plugin.sock -> ok!
+        fs::write(
+            cc_plug.join("hooks/register.js"),
+            format!("const SOCK = \"{plugin_sock}\";\n"),
+        )
+        .expect("write good sock");
+        let mut broken_ok = Vec::new();
+        let cc_ok = check_claude_harness(
+            &cc,
+            &rt,
+            Some("2.1.358".to_string()),
+            "default".to_string(),
+            None,
+            &mut broken_ok,
+        );
+        assert_eq!(cc_ok.status, "ok", "valid claude must pass: {cc_ok:?}");
+        assert_eq!(broken_ok, Vec::<String>::new());
+
+        // Invariant C3 (`H2`): exposing plugin.sock in Bash allowUnixSockets MUST fail as broken!
+        fs::write(
+            cc.join("settings.json"),
+            serde_json::json!({
+                "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "callyard hook claude session-start"}]}]},
+                "sandbox": {"network": {"allowUnixSockets": [broker_sock, plugin_sock]}}
+            })
+            .to_string(),
+        )
+        .expect("write c3 violation");
+        let mut broken_c3 = Vec::new();
+        let cc_c3 = check_claude_harness(
+            &cc,
+            &rt,
+            Some("2.1.358".to_string()),
+            "default".to_string(),
+            None,
+            &mut broken_c3,
+        );
+        assert_eq!(cc_c3.status, "broken", "C3 violation must fail: {cc_c3:?}");
+        assert!(cc_c3.detail.contains("Invariant C3"));
+
+        // 2. pi/omp/opencode missing root index.ts -> broken!
+        let pi_dir = tmp.path().join("pi");
+        let pi_src = pi_dir.join("extensions/callyard/src/index.ts");
+        fs::create_dir_all(pi_src.parent().expect("p")).expect("mkdir pi");
+        fs::write(&pi_src, "export default function() {}\n").expect("write pi src");
+        let pi_manifest = ManifestHarnessView {
+            files: vec![ManifestFileView {
+                path: pi_src.to_string_lossy().into_owned(),
+                shared_json_config: false,
+            }],
+        };
+        let mut pi_broken = Vec::new();
+        let pi_res = check_plugin_harness(
+            "pi",
+            &pi_dir,
+            Some("1.10.0".to_string()),
+            "default".to_string(),
+            Some(&pi_manifest),
+            &mut pi_broken,
+        );
+        assert_eq!(pi_res.status, "broken", "missing pi root index.ts must fail");
+
+        // 3. Devin with credentials.toml + hooks.json but missing installed.json registration -> broken!
+        let devin_cfg = tmp.path().join("devin-cfg");
+        let devin_data = tmp.path().join("devin-data");
+        fs::create_dir_all(&devin_cfg).expect("mkdir");
+        fs::create_dir_all(devin_data.join("cli/plugins/callyard")).expect("mkdir");
+        fs::write(devin_cfg.join("config.json"), r#"{"process_model":"daemon"}"#).expect("w");
+        fs::write(devin_data.join("credentials.toml"), "token = \"x\"\n").expect("w");
+        fs::write(
+            devin_data.join("cli/plugins/callyard/hooks.json"),
+            r#"{"SessionStart":[]}"#,
+        )
+        .expect("w");
+        let mut devin_broken = Vec::new();
+        let devin_res = check_devin_harness(
+            &devin_cfg,
+            &devin_data,
+            Some("3000.18.13".to_string()),
+            "default".to_string(),
+            None,
+            &mut devin_broken,
+        );
+        assert_eq!(
+            devin_res.status, "broken",
+            "unregistered devin plugin with credentials must fail"
+        );
     }
 }

@@ -2599,13 +2599,34 @@ fn parse_plugin_slash_args(args: &[String]) -> Option<RpcMethod> {
     match sub.as_str() {
         "joinas" | "iam" => {
             let mut reclaim = false;
+            let mut confirmation_id = None;
+            let mut after_sep = false;
             let mut rest = Vec::new();
-            for tok in &args[1..] {
-                if tok == "--reclaim" && rest.is_empty() {
-                    reclaim = true;
-                } else {
-                    rest.push(tok.clone());
+            let mut i = 1;
+            while i < args.len() {
+                let tok = &args[i];
+                if !after_sep && tok == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
                 }
+                if !after_sep && tok == "--reclaim" && rest.is_empty() {
+                    reclaim = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_sep && tok == "--confirmation-id" && i + 1 < args.len() {
+                    confirmation_id = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                if !after_sep && let Some(v) = tok.strip_prefix("--confirmation-id=") {
+                    confirmation_id = Some(v.to_string());
+                    i += 1;
+                    continue;
+                }
+                rest.push(tok.clone());
+                i += 1;
             }
             let name = rest.first().cloned();
             let desc = if rest.len() > 1 {
@@ -2618,7 +2639,7 @@ fn parse_plugin_slash_args(args: &[String]) -> Option<RpcMethod> {
                 target_session: None,
                 reclaim,
                 description: desc,
-                confirmation_id: None,
+                confirmation_id,
             })
         }
         "leave" | "cya" => Some(RpcMethod::Leave {

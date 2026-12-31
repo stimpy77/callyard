@@ -30,8 +30,8 @@ use callyard_daemon::{
     uninstall_launch_agent,
 };
 use callyard_harnesses::claude::{
-    CLAUDE_COMMAND_MD, CLAUDE_PLUGIN_HOOKS_JSON, CLAUDE_PLUGIN_MANIFEST,
-    claude_settings_hooks_json, render_claude_register_js,
+    CLAUDE_PLUGIN_HOOKS_JSON, CLAUDE_PLUGIN_MANIFEST, claude_settings_hooks_json,
+    render_claude_register_js,
 };
 use callyard_harnesses::codex::{CODEX_SKILL_MD, codex_hooks_json};
 use callyard_harnesses::devin::{DEVIN_PLUGIN_MANIFEST_JSON, DEVIN_SKILL_MD, devin_hooks_json};
@@ -57,16 +57,20 @@ const AGY_SKILL_MD: &str = include_str!("../../../adapters/agy-plugin/skills/cal
 const PI_PACKAGE_JSON: &str = include_str!("../../../adapters/pi-extension/package.json");
 const PI_CORE_TS: &str = include_str!("../../../adapters/pi-extension/src/core.ts");
 const PI_INDEX_TS: &str = include_str!("../../../adapters/pi-extension/src/index.ts");
+const PI_ROOT_ENTRY_TS: &str = "export { default } from \"./src/index.ts\";\n";
 
 const OMP_PACKAGE_JSON: &str = include_str!("../../../adapters/omp-extension/package.json");
 const OMP_CORE_TS: &str = include_str!("../../../adapters/omp-extension/src/core.ts");
 const OMP_INDEX_TS: &str = include_str!("../../../adapters/omp-extension/src/index.ts");
+const OMP_ROOT_ENTRY_TS: &str = "export { default } from \"./src/index.ts\";\n";
 
 const OPENCODE_PACKAGE_JSON: &str = include_str!("../../../adapters/opencode-plugin/package.json");
 const OPENCODE_CORE_TS: &str = include_str!("../../../adapters/opencode-plugin/src/core.ts");
 const OPENCODE_INDEX_TS: &str = include_str!("../../../adapters/opencode-plugin/src/index.ts");
 const OPENCODE_DTS: &str =
     include_str!("../../../adapters/opencode-plugin/src/opencode-plugin.d.ts");
+const OPENCODE_ROOT_ENTRY_TS: &str =
+    "export * from \"./src/index.ts\";\nexport { default } from \"./src/index.ts\";\n";
 
 /// Target paths and flags for `callyard install` / `callyard uninstall`.
 #[derive(Debug, Clone)]
@@ -282,6 +286,45 @@ pub fn run_full_install(
     }
     for h in &selected {
         planned.push(format!("harness:{h}"));
+    }
+    if selected.iter().any(|h| h == "claude") {
+        let claude_plugin_root = opts.claude_dir.join("skills/callyard");
+        planned.push(format!(
+            "claude_plugin_root={}",
+            claude_plugin_root.display()
+        ));
+        let legacy_plugin_root = opts.claude_dir.join("callyard-plugin");
+        let legacy_cmd_file = opts.claude_dir.join("commands/callyard.md");
+        let existing_manifest_path = opts.state_dir.join(MANIFEST_FILENAME);
+        if existing_manifest_path.is_file()
+            && let Ok(existing_manifest) = load_full_manifest(&existing_manifest_path)
+            && let Some(claude_rec) = existing_manifest.harnesses.get("claude")
+        {
+            let mut migrate_paths: Vec<String> = claude_rec
+                .files
+                .iter()
+                .filter(|f| {
+                    let p = Path::new(&f.path);
+                    (p.starts_with(&legacy_plugin_root) || p == legacy_cmd_file)
+                        && !p.starts_with(&claude_plugin_root)
+                })
+                .map(|f| f.path.clone())
+                .collect();
+            migrate_paths.sort();
+            for p in migrate_paths {
+                planned.push(format!("claude_migrate_legacy={p}"));
+            }
+        }
+    }
+    if selected.iter().any(|h| h == "devin")
+        && opts.devin_data_dir.join("credentials.toml").is_file()
+    {
+        planned.push(format!(
+            "devin_plugin_registration={}",
+            opts.devin_data_dir
+                .join("cli/plugins/callyard")
+                .display()
+        ));
     }
     if selected.iter().any(|h| h == "agy") {
         let agy_plugin_root = opts.agy_dir.join("plugins/callyard");
@@ -591,6 +634,7 @@ pub fn run_full_install(
                     &opts.pi_dir.join("extensions/callyard"),
                     &[
                         ("package.json", PI_PACKAGE_JSON),
+                        ("index.ts", PI_ROOT_ENTRY_TS),
                         ("src/core.ts", PI_CORE_TS),
                         ("src/index.ts", PI_INDEX_TS),
                     ],
@@ -606,6 +650,7 @@ pub fn run_full_install(
                     &opts.omp_dir.join("extensions/callyard"),
                     &[
                         ("package.json", OMP_PACKAGE_JSON),
+                        ("index.ts", OMP_ROOT_ENTRY_TS),
                         ("src/core.ts", OMP_CORE_TS),
                         ("src/index.ts", OMP_INDEX_TS),
                     ],
@@ -621,6 +666,7 @@ pub fn run_full_install(
                     &opts.opencode_dir.join("plugins/callyard"),
                     &[
                         ("package.json", OPENCODE_PACKAGE_JSON),
+                        ("index.ts", OPENCODE_ROOT_ENTRY_TS),
                         ("src/core.ts", OPENCODE_CORE_TS),
                         ("src/index.ts", OPENCODE_INDEX_TS),
                         ("src/opencode-plugin.d.ts", OPENCODE_DTS),
@@ -636,7 +682,10 @@ pub fn run_full_install(
             };
             if let Err(err) = res {
                 errors.push(format!("install {h} failed: {err}"));
-                break;
+                // Do not abort sibling harnesses if an external harness CLI (e.g. `devin`) fails (`M3`).
+                if h != "devin" {
+                    break;
+                }
             }
         }
     }
@@ -728,7 +777,15 @@ pub fn run_full_uninstall(
     if let Some(ref p) = manifest.launchd_plist_path {
         targets.push(p.clone());
     }
-    for rec in manifest.harnesses.values() {
+    for (harness, rec) in &manifest.harnesses {
+        if harness == "devin" {
+            targets.push(format!(
+                "devin_plugin_registration={}",
+                opts.devin_data_dir
+                    .join("cli/plugins/callyard")
+                    .display()
+            ));
+        }
         for f in &rec.files {
             targets.push(f.path.clone());
         }
@@ -773,6 +830,15 @@ pub fn run_full_uninstall(
 
     // 1. Reverse harness files with strict SHA-256 divergence protection (`Codex #9`, `M7`, `L5`, `L6`).
     for (harness, rec) in &manifest.harnesses {
+        if harness == "devin"
+            && let Err(err) = uninstall_devin_plugin_registration(opts)
+        {
+            if opts.force {
+                preserved_edits.push(format!("devin plugin registration cleanup warning: {err}"));
+            } else {
+                errors.push(format!("uninstall devin plugin registration: {err}"));
+            }
+        }
         uninstalled_harnesses.push(harness.clone());
         let mut preserved_harness_files = Vec::new();
         for f in rec.files.iter().rev() {
@@ -1250,7 +1316,7 @@ fn install_binary_and_cyrd_symlink(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn install_claude_entry(
     opts: &FullInstallOptions,
     bin_dst: &Path,
@@ -1298,25 +1364,34 @@ fn install_claude_entry(
         .join(BROKER_SOCK_NAME)
         .to_string_lossy()
         .into_owned();
-    let added_sockets = merge_claude_sandbox_sockets(root, &[&plugin_sock, &broker_sock]);
+    // Invariant C3 (`ADR-0005`, `M2a`): ONLY `broker.sock` belongs in Claude's Bash
+    // `sandbox.network.allowUnixSockets`; `plugin.sock` MUST NEVER be exposed to sandboxed Bash
+    // (the in-session Claude plugin runs outside the Bash sandbox). Strip any stale `plugin.sock`
+    // entry written by an older installer build!
+    let added_sockets = merge_claude_sandbox_sockets(root, &[&broker_sock]);
+    strip_claude_sandbox_socket(root, &plugin_sock);
 
-    let plugin_root = opts.claude_dir.join("callyard-plugin");
-    let cmd_dir = opts.claude_dir.join("commands");
+    let plugin_root = opts.claude_dir.join("skills/callyard");
+    let legacy_plugin_root = opts.claude_dir.join("callyard-plugin");
+    let legacy_cmd_file = opts.claude_dir.join("commands/callyard.md");
+    let plugin_root_str = plugin_root.to_string_lossy().into_owned();
     let mut rec = manifest
         .harnesses
-        .remove("claude")
+        .get("claude")
+        .cloned()
         .unwrap_or_else(|| HarnessManifestEntry {
             installed_at: now,
             added_unix_sockets: Vec::new(),
             devin_had_process_model: false,
             devin_prior_process_model: None,
-            managed_dirs: vec![
-                plugin_root.to_string_lossy().into_owned(),
-                cmd_dir.to_string_lossy().into_owned(),
-            ],
+            managed_dirs: vec![plugin_root_str.clone()],
             files: Vec::new(),
         });
     rec.installed_at = now;
+    if !rec.managed_dirs.contains(&plugin_root_str) {
+        rec.managed_dirs.push(plugin_root_str);
+    }
+    rec.added_unix_sockets.retain(|s| s != &plugin_sock);
     for s in added_sockets {
         if !rec.added_unix_sockets.contains(&s) {
             rec.added_unix_sockets.push(s);
@@ -1325,7 +1400,7 @@ fn install_claude_entry(
 
     let rendered_settings =
         serde_json::to_string_pretty(&existing).map_err(|e| e.to_string())? + "\n";
-    let plugin_js = render_claude_register_js(&opts.runtime_dir.to_string_lossy());
+    let plugin_js = render_claude_register_js(&plugin_sock);
     let plugin_files: Vec<(PathBuf, String, bool)> = vec![
         (settings_path, rendered_settings, true),
         (
@@ -1338,12 +1413,7 @@ fn install_claude_entry(
             CLAUDE_PLUGIN_HOOKS_JSON.to_string(),
             false,
         ),
-        (plugin_root.join("src/register.js"), plugin_js, false),
-        (
-            cmd_dir.join("callyard.md"),
-            CLAUDE_COMMAND_MD.to_string(),
-            false,
-        ),
+        (plugin_root.join("hooks/register.js"), plugin_js, false),
     ];
 
     for (path, content, shared) in plugin_files {
@@ -1360,7 +1430,151 @@ fn install_claude_entry(
         manifest.harnesses.insert("claude".to_string(), rec.clone());
         save_full_manifest(manifest_path, manifest)?;
     }
+
+    // Safely migrate away legacy manifest-tracked `<claude_dir>/callyard-plugin/*` and
+    // `<claude_dir>/commands/callyard.md` files (preserving user edits unless `--force`,
+    // restoring pre-existing backups, and refusing symlink aliases into `skills/callyard`, `M1`).
+    let mut kept_files = Vec::with_capacity(rec.files.len());
+    let mut migrated_any = false;
+    for entry in rec.files.drain(..) {
+        let p = Path::new(&entry.path);
+        if !is_safe_legacy_claude_path(
+            p,
+            &opts.claude_dir,
+            &legacy_plugin_root,
+            &legacy_cmd_file,
+            &plugin_root,
+        ) {
+            kept_files.push(entry);
+            continue;
+        }
+        migrated_any = true;
+        match fs::symlink_metadata(p) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                kept_files.push(entry);
+                continue;
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                kept_files.push(entry);
+                continue;
+            }
+            Ok(_) => {}
+        }
+        let Ok(bytes) = fs::read(p) else {
+            kept_files.push(entry);
+            continue;
+        };
+        let matches_installed = sha256_hex(&bytes) == entry.installed_sha256;
+        if !matches_installed && !opts.force {
+            preserved_edits.push(format!("{} (preserved legacy edit)", entry.path));
+            kept_files.push(entry);
+            continue;
+        }
+        if !matches_installed
+            && opts.force
+            && backup_existing_file(p, backup_dir, "claude-legacy").is_err()
+        {
+            kept_files.push(entry);
+            continue;
+        }
+        if entry.existed_before {
+            if let Some(ref bak) = entry.backup_file
+                && Path::new(bak).is_file()
+                && let Ok(raw) = fs::read_to_string(bak)
+                && atomic_write_string(p, &raw, None).is_ok()
+            {
+                continue;
+            }
+            preserved_edits.push(format!(
+                "{} (pre-existing legacy file retained; backup unavailable)",
+                entry.path
+            ));
+            kept_files.push(entry);
+            continue;
+        }
+        match fs::remove_file(p) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => kept_files.push(entry),
+        }
+    }
+    rec.files = kept_files;
+    if migrated_any {
+        if !path_has_symlink_component(&legacy_plugin_root, &opts.claude_dir)
+            && !paths_canonicalize_same(&legacy_plugin_root, &plugin_root)
+        {
+            remove_dir_if_empty_recursive(&legacy_plugin_root);
+        }
+        if let Some(cmd_parent) = legacy_cmd_file.parent()
+            && !path_has_symlink_component(cmd_parent, &opts.claude_dir)
+        {
+            remove_dir_if_empty_recursive(cmd_parent);
+        }
+        rec.managed_dirs.retain(|d| {
+            let dp = Path::new(d);
+            if dp == legacy_plugin_root || dp == opts.claude_dir.join("commands") {
+                return dp.exists();
+            }
+            true
+        });
+        manifest.harnesses.insert("claude".to_string(), rec);
+        save_full_manifest(manifest_path, manifest)?;
+    }
     Ok(())
+}
+
+fn path_has_symlink_component(path: &Path, stop_at: &Path) -> bool {
+    let mut cur = path;
+    loop {
+        if let Ok(meta) = fs::symlink_metadata(cur)
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+        if cur == stop_at {
+            return false;
+        }
+        let Some(parent) = cur.parent() else {
+            return false;
+        };
+        cur = parent;
+    }
+}
+
+fn paths_canonicalize_same(a: &Path, b: &Path) -> bool {
+    fs::canonicalize(a)
+        .ok()
+        .zip(fs::canonicalize(b).ok())
+        .is_some_and(|(ca, cb)| ca == cb)
+}
+
+/// Returns `true` iff `p` is a legacy Claude Callyard artifact (`callyard-plugin/*` or
+/// `commands/callyard.md`), has no symlink component under `claude_dir`, and does not
+/// canonicalize into the active `skills/callyard` plugin root (`M1`).
+fn is_safe_legacy_claude_path(
+    p: &Path,
+    claude_dir: &Path,
+    legacy_plugin_root: &Path,
+    legacy_cmd_file: &Path,
+    canonical_plugin_root: &Path,
+) -> bool {
+    let is_legacy = (p.starts_with(legacy_plugin_root) || p == legacy_cmd_file)
+        && !p.starts_with(canonical_plugin_root);
+    if !is_legacy {
+        return false;
+    }
+    if path_has_symlink_component(p, claude_dir)
+        || path_has_symlink_component(canonical_plugin_root, claude_dir)
+    {
+        return false;
+    }
+    if let (Ok(cp), Ok(cn)) = (fs::canonicalize(p), fs::canonicalize(canonical_plugin_root))
+        && cp.starts_with(&cn)
+    {
+        return false;
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1525,6 +1739,159 @@ fn install_devin_entry(
         )?;
         manifest.harnesses.insert("devin".to_string(), rec.clone());
         save_full_manifest(manifest_path, manifest)?;
+    }
+    register_devin_plugin_if_authenticated(opts, &plugin_root)?;
+    Ok(())
+}
+
+fn find_devin_cli_binary() -> Option<PathBuf> {
+    if let Some(path_os) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_os) {
+            let cand = dir.join("devin");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let fallback = PathBuf::from(home).join(".local/bin/devin");
+        if fallback.is_file() {
+            return Some(fallback);
+        }
+    }
+    None
+}
+
+fn apply_scoped_devin_xdg_env(cmd: &mut std::process::Command, opts: &FullInstallOptions) {
+    if opts.devin_config_dir.file_name().is_some_and(|n| n == "devin")
+        && let Some(parent) = opts.devin_config_dir.parent()
+    {
+        cmd.env("XDG_CONFIG_HOME", parent);
+    }
+    if opts.devin_data_dir.file_name().is_some_and(|n| n == "devin")
+        && let Some(parent) = opts.devin_data_dir.parent()
+    {
+        cmd.env("XDG_DATA_HOME", parent);
+    }
+}
+
+fn run_command_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+    label: &str,
+) -> Result<std::process::Output, String> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn `{label}`: {e}"))?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child
+                    .wait_with_output()
+                    .map_err(|e| format!("collect output from `{label}`: {e}"));
+            }
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "`{label}` timed out after {}s",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("wait on `{label}`: {e}"));
+            }
+        }
+    }
+}
+
+/// Registers the staged Devin plugin via `devin plugins install --local -y <plugin_root>` when
+/// Devin credentials exist on this profile (`ADR-0013`), so `devin plugins list` and live Devin
+/// sessions actually load Callyard's hooks & skill.
+fn register_devin_plugin_if_authenticated(
+    opts: &FullInstallOptions,
+    plugin_root: &Path,
+) -> Result<(), String> {
+    if !opts.devin_data_dir.join("credentials.toml").is_file() {
+        return Ok(());
+    }
+    let Some(devin_bin) = find_devin_cli_binary() else {
+        return Err(
+            "devin credentials exist but `devin` CLI binary was not found on PATH; cannot register plugin"
+                .to_string(),
+        );
+    };
+    let canonical_root = fs::canonicalize(plugin_root).unwrap_or_else(|_| plugin_root.to_path_buf());
+    let mut cmd = std::process::Command::new(&devin_bin);
+    cmd.args(["plugins", "install", "--local", "-y"])
+        .arg(&canonical_root);
+    apply_scoped_devin_xdg_env(&mut cmd, opts);
+    let output = run_command_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(15),
+        "devin plugins install --local -y",
+    )?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return Err(format!(
+            "`devin plugins install --local -y {}` failed ({}): {}",
+            canonical_root.display(),
+            output.status,
+            if stderr.is_empty() { stdout } else { stderr }
+        ));
+    }
+    Ok(())
+}
+
+/// Unregisters the Devin plugin via `devin plugins uninstall --local -y callyard` when registered
+/// on this profile (`M2`, `M3`, `L3`).
+fn uninstall_devin_plugin_registration(opts: &FullInstallOptions) -> Result<(), String> {
+    let installed_json = opts.devin_data_dir.join("cli/plugins_cache/installed.json");
+    if !installed_json.is_file() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(&installed_json).unwrap_or_default();
+    if !raw.contains("plugins/callyard") {
+        return Ok(());
+    }
+    if !opts.devin_data_dir.join("credentials.toml").is_file() {
+        return Err(format!(
+            "Devin plugin registration remains in {} because `devin` is logged out (log in and run `devin plugins uninstall --local -y callyard`)",
+            installed_json.display()
+        ));
+    }
+    let Some(devin_bin) = find_devin_cli_binary() else {
+        return Err(format!(
+            "Devin plugin registration remains in {} because `devin` CLI was not found on PATH",
+            installed_json.display()
+        ));
+    };
+    let mut cmd = std::process::Command::new(&devin_bin);
+    cmd.args(["plugins", "uninstall", "--local", "-y", "callyard"]);
+    apply_scoped_devin_xdg_env(&mut cmd, opts);
+    let output = run_command_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(15),
+        "devin plugins uninstall --local -y callyard",
+    )?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if !stderr.contains("not installed") {
+            return Err(format!(
+                "`devin plugins uninstall --local -y callyard` failed ({}): {stderr}",
+                output.status
+            ));
+        }
     }
     Ok(())
 }
@@ -2052,6 +2419,22 @@ fn strip_callyard_hooks(hooks: &mut serde_json::Value, harness: &str) {
     }
 }
 
+fn strip_claude_sandbox_socket(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    socket: &str,
+) {
+    if let Some(list) = root
+        .get_mut("sandbox")
+        .and_then(|s| s.as_object_mut())
+        .and_then(|s| s.get_mut("network"))
+        .and_then(|n| n.as_object_mut())
+        .and_then(|n| n.get_mut("allowUnixSockets"))
+        .and_then(|a| a.as_array_mut())
+    {
+        list.retain(|v| v.as_str() != Some(socket));
+    }
+}
+
 fn merge_claude_sandbox_sockets(
     root: &mut serde_json::Map<String, serde_json::Value>,
     sockets: &[&str],
@@ -2416,16 +2799,66 @@ mod tests {
             agy_sidecar_txt.contains(&expected_bin),
             "agy sidecar.json must embed absolute installed callyard path ({expected_bin}): {agy_sidecar_txt}"
         );
+        // Claude plugin MUST install into auto-loading `skills/callyard/hooks/register.js`
+        // with the full `plugin.sock` path (NOT bare runtime dir, NOT `src/register.js`, NOT `commands/callyard.md`).
+        let claude_reg = opts.claude_dir.join("skills/callyard/hooks/register.js");
+        assert!(
+            claude_reg.is_file(),
+            "Claude plugin hooks/register.js must be installed in auto-loading skills/callyard"
+        );
+        let expected_plugin_sock = opts
+            .runtime_dir
+            .join(PLUGIN_SOCK_NAME)
+            .to_string_lossy()
+            .into_owned();
+        let claude_reg_txt = fs::read_to_string(&claude_reg).expect("read register.js");
+        assert!(
+            claude_reg_txt.contains(&format!("const SOCK = \"{expected_plugin_sock}\";")),
+            "Claude register.js must target plugin.sock ({expected_plugin_sock}): {claude_reg_txt}"
+        );
+        assert!(
+            !opts.claude_dir.join("callyard-plugin").exists(),
+            "legacy non-autoloaded callyard-plugin dir must not be created"
+        );
+        assert!(
+            !opts.claude_dir.join("commands/callyard.md").exists(),
+            "static commands/callyard.md stub must not shadow plugin $.command.register"
+        );
+        // Invariant C3 (`H2`): `broker.sock` IS allowlisted; `plugin.sock` MUST NOT be allowlisted!
+        let allow_socks = claude_json["sandbox"]["network"]["allowUnixSockets"]
+            .as_array()
+            .expect("allowUnixSockets array");
+        let expected_broker_sock = opts
+            .runtime_dir
+            .join(BROKER_SOCK_NAME)
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            allow_socks
+                .iter()
+                .any(|v| v.as_str() == Some(expected_broker_sock.as_str())),
+            "broker.sock must be in Claude allowUnixSockets: {allow_socks:?}"
+        );
+        assert!(
+            !allow_socks
+                .iter()
+                .any(|v| v.as_str() == Some(expected_plugin_sock.as_str())),
+            "Invariant C3: plugin.sock must NEVER be in Claude allowUnixSockets: {allow_socks:?}"
+        );
+
+        assert!(opts.pi_dir.join("extensions/callyard/index.ts").is_file());
         assert!(
             opts.pi_dir
                 .join("extensions/callyard/src/index.ts")
                 .is_file()
         );
+        assert!(opts.omp_dir.join("extensions/callyard/index.ts").is_file());
         assert!(
             opts.omp_dir
                 .join("extensions/callyard/src/index.ts")
                 .is_file()
         );
+        assert!(opts.opencode_dir.join("plugins/callyard/index.ts").is_file());
         assert!(
             opts.opencode_dir
                 .join("plugins/callyard/src/index.ts")
@@ -2484,9 +2917,11 @@ mod tests {
         ];
 
         // `M7`: Pre-existing standalone file should be restored on uninstall, not deleted.
-        let pre_cmd = opts.claude_dir.join("commands/callyard.md");
+        let pre_cmd = opts
+            .claude_dir
+            .join("skills/callyard/.claude-plugin/plugin.json");
         fs::create_dir_all(pre_cmd.parent().expect("p")).expect("mkdir");
-        fs::write(&pre_cmd, "# original pre-callyard command\n").expect("write pre");
+        fs::write(&pre_cmd, "{\"name\":\"pre-existing-user-plugin\"}\n").expect("write pre");
 
         // `L6`: Pre-existing Devin config with custom `process_model`.
         fs::create_dir_all(&opts.devin_config_dir).expect("mkdir devin");
@@ -2535,7 +2970,7 @@ mod tests {
         assert!(fs::read_to_string(&skill).expect("r").contains(custom_note));
         assert_eq!(
             fs::read_to_string(&pre_cmd).expect("restored"),
-            "# original pre-callyard command\n",
+            "{\"name\":\"pre-existing-user-plugin\"}\n",
             "pre-existing standalone file must be restored from backup (`M7`)"
         );
         let devin_after: serde_json::Value = serde_json::from_str(
@@ -2716,6 +3151,95 @@ mod tests {
             fs::read_to_string(&preexisting_skill).expect("restored preexisting"),
             "# original user agy skill\n",
             "pre-existing legacy file must be restored from backup on migration (`Astra H2`)"
+        );
+    }
+
+    #[test]
+    fn claude_reinstall_migrates_legacy_plugin_dir_and_commands_stub_safely() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut opts = test_opts(tmp.path());
+        opts.harnesses = vec!["claude".to_string()];
+
+        // Seed an older manifest with legacy `callyard-plugin` + `commands/callyard.md` entries.
+        let legacy_reg = opts.claude_dir.join("callyard-plugin/src/register.js");
+        let legacy_cmd = opts.claude_dir.join("commands/callyard.md");
+        fs::create_dir_all(legacy_reg.parent().expect("p")).expect("mkdir reg");
+        fs::create_dir_all(legacy_cmd.parent().expect("p")).expect("mkdir cmd");
+        let reg_body = "const SOCK = \"/tmp/callyard-501\";\n";
+        let cmd_body = "Handled locally by the Callyard in-session plugin.\n";
+        fs::write(&legacy_reg, reg_body).expect("write legacy reg");
+        fs::write(&legacy_cmd, cmd_body).expect("write legacy cmd");
+        fs::create_dir_all(&opts.state_dir).expect("mkdir state");
+
+        let mut legacy_manifest = InstallManifest {
+            schema_version: 1,
+            callyard_version: "0.1.0".to_string(),
+            installed_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+            intent_id: "legacy-intent".to_string(),
+            ..InstallManifest::default()
+        };
+        legacy_manifest.harnesses.insert(
+            "claude".to_string(),
+            HarnessManifestEntry {
+                installed_at: 1_700_000_000,
+                added_unix_sockets: Vec::new(),
+                devin_had_process_model: false,
+                devin_prior_process_model: None,
+                managed_dirs: vec![
+                    opts.claude_dir
+                        .join("callyard-plugin")
+                        .to_string_lossy()
+                        .into_owned(),
+                    opts.claude_dir
+                        .join("commands")
+                        .to_string_lossy()
+                        .into_owned(),
+                ],
+                files: vec![
+                    HashedFileEntry {
+                        path: legacy_reg.to_string_lossy().into_owned(),
+                        existed_before: false,
+                        shared_json_config: false,
+                        installed_sha256: sha256_hex(reg_body.as_bytes()),
+                        backup_file: None,
+                    },
+                    HashedFileEntry {
+                        path: legacy_cmd.to_string_lossy().into_owned(),
+                        existed_before: false,
+                        shared_json_config: false,
+                        installed_sha256: sha256_hex(cmd_body.as_bytes()),
+                        backup_file: None,
+                    },
+                ],
+            },
+        );
+        save_full_manifest(&opts.state_dir.join(MANIFEST_FILENAME), &legacy_manifest)
+            .expect("save legacy manifest");
+
+        let mut out = Vec::new();
+        assert_eq!(
+            run_full_install(&opts, None, true, &mut out),
+            ExitCode::SUCCESS,
+            "migrated claude install: {}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(
+            opts.claude_dir
+                .join("skills/callyard/hooks/register.js")
+                .is_file()
+        );
+        assert!(
+            !legacy_reg.exists(),
+            "legacy callyard-plugin/src/register.js must be removed on upgrade"
+        );
+        assert!(
+            !legacy_cmd.exists(),
+            "legacy commands/callyard.md stub must be removed on upgrade"
+        );
+        assert!(
+            !opts.claude_dir.join("callyard-plugin").exists(),
+            "empty legacy callyard-plugin dir must be pruned"
         );
     }
 }

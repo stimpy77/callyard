@@ -46,11 +46,41 @@ pub fn render_claude_register_js(plugin_sock_path: &str) -> String {
 const SOCK = {sock_lit};
 const NONCE = Math.random().toString(36).slice(2) + "-" + Date.now().toString(36);
 
+// Top-level function declaration (required by Claude's static capability scanner when passing `$`).
+async function postHello($, sid, info, cwd) {{
+  const res = await $.http.fetch("http://localhost/hello", {{
+    method: "POST",
+    socketPath: SOCK,
+    timeoutMs: 5000,
+    headers: {{ "content-type": "application/json" }},
+    body: JSON.stringify({{
+      sid,
+      att: NONCE,
+      agent_id: (info && info.agentId) || null,
+      cwd: cwd || null,
+      transcript_path: (info && info.transcriptPath) || null,
+      harness_version: (info && info.version) || null,
+      sandbox_mode: (info && info.sandboxMode) || null,
+      permission_mode: (info && info.permissionMode) || null,
+    }}),
+  }});
+  if (res && typeof res.status === "number" && res.status >= 400) {{
+    return null;
+  }}
+  const data = typeof res.json === "function" ? await res.json() : JSON.parse(res.text || res.body || "{{}}");
+  if (data && data.ok && data.attachment_id && data.hook_token) {{
+    return {{ attId: data.attachment_id, hookToken: data.hook_token }};
+  }}
+  return null;
+}}
+
 export function register(on) {{
   let started = false;
   let sid = "";
   let attId = "";
   let hookToken = "";
+  let lastInfo = {{}};
+  let lastCwd = null;
 
   on("session.start", async ($, e, next) => {{
     await $.command.register({{
@@ -59,44 +89,21 @@ export function register(on) {{
     }});
 
     const info = await $.session.info();
+    lastInfo = info || {{}};
+    lastCwd = (e && e.cwd) || null;
     sid =
-      info.sessionId ||
-      info.id ||
-      (info.transcriptPath
-        ? String(info.transcriptPath).split("/").pop().replace(/\.jsonl$/, "")
+      lastInfo.sessionId ||
+      lastInfo.id ||
+      (lastInfo.transcriptPath
+        ? String(lastInfo.transcriptPath).split("/").pop().replace(/\.jsonl$/, "")
         : "claude-" + NONCE);
 
-    const registerAttachment = async () => {{
-      const res = await $.http.fetch("http://localhost/hello", {{
-        method: "POST",
-        socketPath: SOCK,
-        timeoutMs: 5000,
-        headers: {{ "content-type": "application/json" }},
-        body: JSON.stringify({{
-          sid,
-          att: NONCE,
-          agent_id: info.agentId || null,
-          cwd: e.cwd || null,
-          transcript_path: info.transcriptPath || null,
-          harness_version: info.version || null,
-          sandbox_mode: info.sandboxMode || null,
-          permission_mode: info.permissionMode || null,
-        }}),
-      }});
-      if (res && typeof res.status === "number" && res.status >= 400) {{
-        return false;
-      }}
-      const data = typeof res.json === "function" ? await res.json() : JSON.parse(res.text || res.body || "{{}}");
-      if (data && data.ok && data.attachment_id && data.hook_token) {{
-        attId = data.attachment_id;
-        hookToken = data.hook_token;
-        return true;
-      }}
-      return false;
-    }};
-
     try {{
-      await registerAttachment();
+      const reg = await postHello($, sid, lastInfo, lastCwd);
+      if (reg) {{
+        attId = reg.attId;
+        hookToken = reg.hookToken;
+      }}
     }} catch (_err) {{
       // Broker may start later; reconnect loop below will retry /hello cleanly.
     }}
@@ -108,12 +115,14 @@ export function register(on) {{
         while (true) {{
           try {{
             if (!attId || !hookToken) {{
-              const ok = await registerAttachment();
-              if (!ok) {{
+              const reg = await postHello($, sid, lastInfo, lastCwd);
+              if (!reg) {{
                 await new Promise((r) => setTimeout(r, backoffMs));
                 backoffMs = Math.min(backoffMs * 2, 5000);
                 continue;
               }}
+              attId = reg.attId;
+              hookToken = reg.hookToken;
             }}
             const feed = await $.http.stream(
               "http://localhost/events?sid=" +
@@ -242,15 +251,68 @@ export function register(on) {{
     }}
   }});
 
+  const parseArgs = (raw) => {{
+    const out = [];
+    let cur = "";
+    let quote = "";
+    let quoteStart = -1;
+    for (let i = 0; i < raw.length; i += 1) {{
+      const ch = raw[i];
+      if (quote) {{
+        if (ch === quote) {{
+          quote = "";
+          quoteStart = -1;
+        }} else if (ch === "\\" && quote === "\"" && i + 1 < raw.length) {{
+          i += 1;
+          cur += raw[i];
+        }} else {{
+          cur += ch;
+        }}
+      }} else if ((ch === "\"" || ch === "'") && cur.length === 0) {{
+        quote = ch;
+        quoteStart = i;
+      }} else if (/\s/.test(ch)) {{
+        if (cur.length > 0) {{
+          out.push(cur);
+          cur = "";
+        }}
+      }} else {{
+        cur += ch;
+      }}
+    }}
+    if (quote && quoteStart >= 0) {{
+      // Unclosed quote: preserve the literal opening quote instead of swallowing apostrophes.
+      const tail = raw.slice(quoteStart).trim();
+      if (tail.length > 0) out.push(tail);
+    }} else if (cur.length > 0) {{
+      out.push(cur);
+    }}
+    return out;
+  }};
+
   on("command.run", {{ command: "callyard" }}, async ($, e) => {{
-    const rawArgs = typeof e.args === "string" ? e.args.trim() : "";
-    const args = rawArgs ? rawArgs.split(/\s+/) : ["list"];
+    const rawArgs =
+      typeof (e && e.args) === "string"
+        ? e.args.trim()
+        : typeof (e && e.text) === "string"
+          ? e.text.trim()
+          : "";
+    const args = rawArgs ? parseArgs(rawArgs) : ["list"];
     const originKind = e && e.origin && e.origin.kind ? String(e.origin.kind) : "unknown";
+    if (!attId || !hookToken) {{
+      try {{
+        const reg = await postHello($, sid, lastInfo, lastCwd);
+        if (reg) {{
+          attId = reg.attId;
+          hookToken = reg.hookToken;
+        }}
+      }} catch (_regErr) {{}}
+    }}
     if (!attId || !hookToken) {{
       return {{ text: "callyard: broker daemon is not connected" }};
     }}
-    try {{
-      const res = await $.http.fetch("http://localhost/cmd", {{
+    const postCmd = async () =>
+      $.http.fetch("http://localhost/cmd", {{
         method: "POST",
         socketPath: SOCK,
         timeoutMs: 5000,
@@ -265,7 +327,35 @@ export function register(on) {{
           args,
         }}),
       }});
-      const data = typeof res.json === "function" ? await res.json() : JSON.parse(res.text || res.body || "{{}}");
+    const parseJson = async (res) => {{
+      try {{
+        return typeof res.json === "function" ? await res.json() : JSON.parse(res.text || res.body || "{{}}");
+      }} catch (_parseErr) {{
+        return {{}};
+      }}
+    }};
+    try {{
+      let res = await postCmd();
+      let data = await parseJson(res);
+      // Only re-register on genuine token/auth failures (HTTP 401 or HTTP 403 lacking a structured
+      // `PluginCmdResponse.output`); normal broker refusals (name conflicts, OOB confirmation, etc.)
+      // carry `data.output` and must NEVER wipe a healthy attachment/token!
+      const isAuthFailure =
+        (res && res.status === 401) ||
+        (res && res.status === 403 && !(data && typeof data.output === "string"));
+      if (isAuthFailure) {{
+        attId = "";
+        hookToken = "";
+        try {{
+          const reg = await postHello($, sid, lastInfo, lastCwd);
+          if (reg) {{
+            attId = reg.attId;
+            hookToken = reg.hookToken;
+            res = await postCmd();
+            data = await parseJson(res);
+          }}
+        }} catch (_retryErr) {{}}
+      }}
       return {{ text: (data && data.output) || "callyard: empty response" }};
     }} catch (err) {{
       return {{ text: "callyard: broker error: " + String(err) }};
