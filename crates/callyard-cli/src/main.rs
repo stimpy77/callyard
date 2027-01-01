@@ -5,6 +5,7 @@ mod doctor;
 mod full_install;
 mod hook;
 mod install;
+mod local_auth;
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -505,6 +506,9 @@ mutually exclusive with `callyard brb --cancel`."
         /// Start/verify the daemon only without opening `CallyardCompanion.app`.
         #[arg(long = "no-companion")]
         no_companion: bool,
+        /// Skip automatic Touch ID enrollment if `CallyardCompanion.app` is not yet enrolled.
+        #[arg(long = "no-enroll")]
+        no_enroll: bool,
         /// Opt-in: install `~/Applications/Callyard.app` launcher symlink and enable Dock icon mode.
         #[arg(long = "with-dock-app", conflicts_with = "no_dock_app")]
         with_dock_app: bool,
@@ -833,8 +837,11 @@ pub(crate) enum CompanionAction {
         /// Confirmed out-of-band confirmation ID when required.
         #[arg(long = "confirmation-id")]
         confirmation_id: Option<String>,
-        /// Explicit bootstrap confirmation phrase (`TRUST CALLYARD COMPANION`) for non-interactive ceremony.
-        #[arg(long = "confirm-phrase")]
+        /// Non-interactive approval from a verified outside operator terminal (skips Touch ID prompt).
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
+        /// Legacy non-interactive confirmation phrase (kept hidden for backward compatibility with older scripts).
+        #[arg(long = "confirm-phrase", hide = true)]
         confirm_phrase: Option<String>,
         /// Output structured JSON.
         #[arg(long)]
@@ -1718,7 +1725,9 @@ pub(crate) fn format_rpc_result(res: &RpcResult) -> String {
                     "nagged @{recipient_name} for #{parent_short_id} (reminder #{reminder_short_id}, held by pause/DND)"
                 )
             } else {
-                format!("nagged @{recipient_name} for #{parent_short_id} (reminder #{reminder_short_id})")
+                format!(
+                    "nagged @{recipient_name} for #{parent_short_id} (reminder #{reminder_short_id})"
+                )
             }
         }
         RpcResult::OwedDismissed {
@@ -2469,12 +2478,14 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
         }
         Command::Launch {
             no_companion,
+            no_enroll,
             with_dock_app,
             no_dock_app,
             label,
             json,
         } => run_launch(
             *no_companion,
+            *no_enroll,
             *with_dock_app,
             *no_dock_app,
             label,
@@ -2643,12 +2654,14 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
                 bundle,
                 revoke,
                 confirmation_id,
+                yes,
                 confirm_phrase,
                 json,
             } => run_companion_trust_cmd(
                 bundle.as_deref(),
                 *revoke,
                 confirmation_id.as_deref(),
+                *yes,
                 confirm_phrase.as_deref(),
                 *json,
                 stdout,
@@ -3141,20 +3154,149 @@ fn run_group_cmd(action: &GroupAction, stdout: &mut impl Write) -> ExitCode {
     }
 }
 
-const COMPANION_TRUST_PHRASE: &str = "TRUST CALLYARD COMPANION";
+const LEGACY_COMPANION_TRUST_PHRASE: &str = "TRUST CALLYARD COMPANION";
 
-/// Runs `callyard companion trust` enforcing the explicit interactive / typed-phrase enrollment
-/// ceremony displaying `(bundle_path, signing_id, full cdhash)` — NEVER silent (`ADR-0012` §5, `H6`).
+fn should_autostart_daemon_for_trust(
+    is_operator_terminal: bool,
+    runtime_dir_override: Option<&str>,
+    state_dir_override: Option<&str>,
+) -> bool {
+    if !is_operator_terminal {
+        return false;
+    }
+    let has_runtime_override = runtime_dir_override.is_some_and(|v| !v.trim().is_empty());
+    let has_state_override = state_dir_override.is_some_and(|v| !v.trim().is_empty());
+    !has_runtime_override && !has_state_override
+}
+
+/// If the caller is a verified outside operator terminal, neither `CALLYARD_RUNTIME_DIR` nor
+/// `CALLYARD_STATE_DIR` is overridden (for isolated tests), the default daemon isn't running yet,
+/// and a `LaunchAgent` plist is installed, starts the `LaunchAgent` and waits briefly for `Ping`
+/// so `cyrd companion trust` doesn't fail with `Connection refused` (`H1`, `L3`, `L4`).
+fn maybe_autostart_daemon_for_companion_trust(client: &BrokerClient) {
+    let verdict = OsOperatorProbe.check_current_process();
+    let rt_env = std::env::var("CALLYARD_RUNTIME_DIR").ok();
+    let st_env = std::env::var("CALLYARD_STATE_DIR").ok();
+    if !should_autostart_daemon_for_trust(
+        verdict.is_operator_terminal,
+        rt_env.as_deref(),
+        st_env.as_deref(),
+    ) {
+        return;
+    }
+    let initial_ping = client.call_within_deadline(
+        &callyard_protocol::RpcRequest::new(None, CallerClaim::default(), RpcMethod::Ping),
+        std::time::Instant::now() + Duration::from_secs(1),
+    );
+    if !matches!(initial_ping, Err(ClientError::ConnectBeforeSend(_))) {
+        return;
+    }
+    let Ok(plist_path) = plist_path_for(DEFAULT_LAUNCHD_LABEL, None) else {
+        return;
+    };
+    if !plist_path.exists() {
+        return;
+    }
+    if let Err(err) = start_launch_agent(DEFAULT_LAUNCHD_LABEL, None) {
+        let _ = writeln!(
+            io::stderr(),
+            "callyard: failed to auto-start LaunchAgent `{DEFAULT_LAUNCHD_LABEL}`: {err}"
+        );
+        return;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < deadline {
+        let ping_req =
+            callyard_protocol::RpcRequest::new(None, CallerClaim::default(), RpcMethod::Ping);
+        if matches!(
+            client.call_within_deadline(&ping_req, deadline),
+            Ok(RpcResult::Pong { .. })
+        ) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Evaluates the local operator authorization step for Companion enrollment (injectable for tests).
+fn authorize_companion_enrollment_step(
+    cdhash: &str,
+    assume_yes: bool,
+    confirm_phrase: Option<&str>,
+    prompt_auth: impl FnOnce(&str) -> local_auth::LocalAuthOutcome,
+    read_yes_no: impl FnOnce(&mut dyn Write) -> io::Result<String>,
+    err_out: &mut dyn Write,
+) -> Result<(), ()> {
+    if let Some(p) = confirm_phrase {
+        if p.trim() != LEGACY_COMPANION_TRUST_PHRASE {
+            let _ = writeln!(
+                err_out,
+                "callyard: confirmation phrase mismatch; enrollment aborted"
+            );
+            return Err(());
+        }
+        return Ok(());
+    }
+    if assume_yes {
+        return Ok(());
+    }
+    let short_cdhash: String = cdhash.chars().take(12).collect();
+    let reason = format!("enroll CallyardCompanion.app ({short_cdhash}) in Callyard");
+    let _ = writeln!(err_out, "Waiting for Touch ID / macOS authentication...");
+    let _ = err_out.flush();
+    match prompt_auth(&reason) {
+        local_auth::LocalAuthOutcome::Approved => Ok(()),
+        local_auth::LocalAuthOutcome::Denied(msg) => {
+            let _ = writeln!(err_out, "callyard: enrollment cancelled ({msg})");
+            Err(())
+        }
+        local_auth::LocalAuthOutcome::TimedOut(msg) => {
+            let _ = writeln!(err_out, "callyard: enrollment timed out ({msg})");
+            Err(())
+        }
+        local_auth::LocalAuthOutcome::Error(msg) => {
+            let _ = writeln!(
+                err_out,
+                "callyard: Touch ID / authentication error ({msg}); enrollment aborted"
+            );
+            Err(())
+        }
+        local_auth::LocalAuthOutcome::Unavailable(why) => {
+            let _ = writeln!(
+                err_out,
+                "Touch ID unavailable ({why}); falling back to terminal prompt."
+            );
+            let _ = write!(err_out, "Enroll this CallyardCompanion.app build? [y/N]: ");
+            let _ = err_out.flush();
+            match read_yes_no(err_out) {
+                Ok(line) if local_auth::parse_yes_no_response(&line) => Ok(()),
+                _ => {
+                    let _ = writeln!(err_out, "callyard: enrollment aborted");
+                    Err(())
+                }
+            }
+        }
+    }
+}
+
+/// Runs `callyard companion trust` enforcing explicit enrollment displaying
+/// `(bundle_path, signing_id, full cdhash)` and authorizing via 1-tap macOS Touch ID
+/// (with `[y/N]` fallback on headless/non-Touch-ID sessions) — NEVER silent (`ADR-0012` §5, `H6`).
 #[allow(clippy::too_many_lines)]
 fn run_companion_trust_cmd(
     bundle: Option<&std::path::Path>,
     revoke: bool,
     confirmation_id: Option<&str>,
+    assume_yes: bool,
     confirm_phrase: Option<&str>,
     as_json: bool,
     stdout: &mut impl Write,
 ) -> ExitCode {
     let bundle_path = bundle.map(|p| p.to_string_lossy().into_owned());
+    let client = BrokerClient::from_env();
+    if !revoke && confirmation_id.is_none() {
+        maybe_autostart_daemon_for_companion_trust(&client);
+    }
     if revoke || confirmation_id.is_some() {
         return execute_rpc_jsonable(
             true,
@@ -3168,7 +3310,28 @@ fn run_companion_trust_cmd(
         );
     }
 
-    let client = BrokerClient::from_env();
+    match enroll_companion_with_client(
+        &client,
+        bundle_path,
+        assume_yes,
+        confirm_phrase,
+        as_json,
+        stdout,
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(()) => ExitCode::FAILURE,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn enroll_companion_with_client(
+    client: &BrokerClient,
+    bundle_path: Option<String>,
+    assume_yes: bool,
+    confirm_phrase: Option<&str>,
+    as_json: bool,
+    stdout: &mut impl Write,
+) -> Result<(), ()> {
     let claim = BrokerClient::caller_claim_from_env();
     let method = RpcMethod::CompanionTrust {
         bundle_path: bundle_path.clone(),
@@ -3187,14 +3350,14 @@ fn run_companion_trust_cmd(
             } else {
                 let _ = writeln!(stdout, "{}", format_rpc_result(&res));
             }
-            ExitCode::SUCCESS
+            Ok(())
         }
         Err(ClientError::Broker(ref rpc_err))
             if rpc_err.code == ErrorCode::ConfirmationRequired =>
         {
             let Some(ref prompt) = rpc_err.confirmation else {
                 let _ = writeln!(io::stderr(), "callyard: {}", rpc_err.message);
-                return ExitCode::FAILURE;
+                return Err(());
             };
             // Fetch full untruncated enrollment detail so bundle_path, signing_id, and full cdhash
             // are displayed verbatim to the operator (`ADR-0012` §5, `H6`).
@@ -3210,8 +3373,8 @@ fn run_companion_trust_cmd(
             };
 
             let interactive_tty = std::io::stdin().is_terminal() && !as_json;
-            let phrase_supplied = confirm_phrase.is_some();
-            if !interactive_tty && !phrase_supplied {
+            let non_interactive_approved = assume_yes || confirm_phrase.is_some();
+            if !interactive_tty && !non_interactive_approved {
                 if as_json {
                     let payload = serde_json::json!({
                         "ok": false,
@@ -3234,12 +3397,12 @@ fn run_companion_trust_cmd(
                     }
                     let _ = writeln!(
                         io::stderr(),
-                        "To enroll, run interactively or pass `--confirm-phrase \"{COMPANION_TRUST_PHRASE}\"` (or confirm binding via `callyard confirm {} --binding {}`).",
+                        "To enroll, run interactively from a verified outside operator terminal (1-tap Touch ID) or confirm binding via `callyard confirm {} --binding {}`.",
                         prompt.confirmation_id,
                         prompt.binding_sha256
                     );
                 }
-                return ExitCode::FAILURE;
+                return Err(());
             }
 
             let Some(detail_doc) = detail else {
@@ -3248,7 +3411,7 @@ fn run_companion_trust_cmd(
                     "callyard: failed to fetch complete Companion enrollment details for `{}`; aborting enrollment (fail-closed)",
                     prompt.confirmation_id
                 );
-                return ExitCode::FAILURE;
+                return Err(());
             };
             let Some(details_obj) = detail_doc
                 .display_json
@@ -3260,7 +3423,7 @@ fn run_companion_trust_cmd(
                     "callyard: enrollment confirmation `{}` lacks structured bundle details; aborting",
                     prompt.confirmation_id
                 );
-                return ExitCode::FAILURE;
+                return Err(());
             };
             let (Some(bpath), Some(sid), Some(cdhash), Some(policy), Some(hardened)) = (
                 details_obj.get("bundle_path").and_then(|v| v.as_str()),
@@ -3276,36 +3439,29 @@ fn run_companion_trust_cmd(
                     "callyard: enrollment confirmation `{}` missing required bundle/signing/cdhash fields; aborting",
                     prompt.confirmation_id
                 );
-                return ExitCode::FAILURE;
+                return Err(());
             };
 
-            // Always print full verified identity tuple to stderr (even with `--confirm-phrase`)
+            // Always print full verified identity tuple to stderr (even with `--yes` / `--confirm-phrase`)
             // while keeping `--json` stdout cleanly structured (`ADR-0012` §5, `R2-Medium1`).
             let _ = writeln!(
                 io::stderr(),
-                "Companion Enrollment Ceremony (`ADR-0012` §5):\n  bundle_path:      {bpath}\n  signing_id:       {sid}\n  cdhash:           {cdhash}\n  signing_policy:   {policy}\n  hardened_runtime: {hardened}\n  binding_sha256:   {}",
+                "Enrolling CallyardCompanion.app (`ADR-0012` §5):\n  bundle_path:      {bpath}\n  signing_id:       {sid}\n  cdhash:           {cdhash}\n  signing_policy:   {policy}\n  hardened_runtime: {hardened}\n  binding_sha256:   {}",
                 prompt.binding_sha256
             );
 
-            let entered = if let Some(p) = confirm_phrase {
-                p.trim().to_string()
-            } else {
-                let _ = writeln!(io::stderr(), "Type `{COMPANION_TRUST_PHRASE}` to enroll:");
-                let mut line = String::new();
-                if io::stdin().read_line(&mut line).is_err() {
-                    let _ = writeln!(io::stderr(), "callyard: enrollment aborted");
-                    return ExitCode::FAILURE;
-                }
-                line.trim().to_string()
-            };
-
-            if entered != COMPANION_TRUST_PHRASE {
-                let _ = writeln!(
-                    io::stderr(),
-                    "callyard: confirmation phrase mismatch (expected exact `{COMPANION_TRUST_PHRASE}`); enrollment aborted"
-                );
-                return ExitCode::FAILURE;
-            }
+            let mut stderr = io::stderr();
+            authorize_companion_enrollment_step(
+                cdhash,
+                assume_yes,
+                confirm_phrase,
+                local_auth::prompt_device_owner_auth,
+                |_| {
+                    let mut line = String::new();
+                    io::stdin().read_line(&mut line).map(|_| line)
+                },
+                &mut stderr,
+            )?;
 
             if let Err(err) = client.call(
                 true,
@@ -3317,23 +3473,39 @@ fn run_companion_trust_cmd(
                 },
             ) {
                 let _ = writeln!(io::stderr(), "callyard: {err}");
-                return ExitCode::FAILURE;
+                return Err(());
             }
 
-            execute_rpc_jsonable(
+            match client.call(
                 true,
+                claim,
                 RpcMethod::CompanionTrust {
                     bundle_path,
                     revoke: false,
                     confirmation_id: Some(prompt.confirmation_id.clone()),
                 },
-                as_json,
-                stdout,
-            )
+            ) {
+                Ok(res) => {
+                    if as_json {
+                        let _ = writeln!(
+                            stdout,
+                            "{}",
+                            serde_json::to_string_pretty(&res).unwrap_or_default()
+                        );
+                    } else {
+                        let _ = writeln!(stdout, "{}", format_rpc_result(&res));
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "callyard: {err}");
+                    Err(())
+                }
+            }
         }
         Err(err) => {
             let _ = writeln!(io::stderr(), "callyard: {err}");
-            ExitCode::FAILURE
+            Err(())
         }
     }
 }
@@ -4696,9 +4868,14 @@ fn configure_applications_launcher(
     configure_applications_launcher_at(&home.join("Applications"), enable, companion_bundle)
 }
 
-#[allow(clippy::too_many_lines, clippy::fn_params_excessive_bools)]
+#[allow(
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_arguments
+)]
 fn run_launch(
     no_companion: bool,
+    no_enroll: bool,
     with_dock_app: bool,
     no_dock_app: bool,
     label: &str,
@@ -4877,6 +5054,7 @@ fn run_launch(
     // 3. Launch `CallyardCompanion.app` unless `--no-companion` (or absent).
     let mut companion_state = "skipped".to_string();
     let mut companion_needs_trust = false;
+    let mut companion_enrolled_now = false;
     if !no_companion {
         if companion_bundle.is_dir() {
             // Check enrollment status against current bundle on disk.
@@ -4893,6 +5071,25 @@ fn run_launch(
                     });
                 companion_needs_trust = !enrolled_ok;
             }
+            // If Companion isn't enrolled for its current `cdhash` yet and we're in an interactive
+            // terminal, perform 1-tap Touch ID enrollment right now BEFORE opening Companion so
+            // it connects LIVE & TRUSTED on its very first frame (`ADR-0012` §5)!
+            if companion_needs_trust && !no_enroll && !json && io::stdin().is_terminal() {
+                let mut sink = Vec::new();
+                if enroll_companion_with_client(
+                    &client,
+                    Some(companion_bundle.to_string_lossy().into_owned()),
+                    false,
+                    None,
+                    false,
+                    &mut sink,
+                )
+                .is_ok()
+                {
+                    companion_needs_trust = false;
+                    companion_enrolled_now = true;
+                }
+            }
             let open_target = launcher_app_path
                 .as_deref()
                 .map(PathBuf::from)
@@ -4908,6 +5105,8 @@ fn run_launch(
                 Ok(s) if s.success() => {
                     companion_state = if companion_needs_trust {
                         "launched_needs_trust".to_string()
+                    } else if companion_enrolled_now {
+                        "enrolled_and_launched".to_string()
                     } else {
                         "launched".to_string()
                     };
@@ -6127,8 +6326,8 @@ mod tests {
         }
 
         // `owed nag` and `owed dismiss` (plus `close` alias) parse cleanly.
-        let c_nag = parse_cli(["callyard", "owed", "nag", "#53d", "@backend", "--json"])
-            .expect("owed nag");
+        let c_nag =
+            parse_cli(["callyard", "owed", "nag", "#53d", "@backend", "--json"]).expect("owed nag");
         match c_nag.command {
             Some(Command::Owed {
                 action:
@@ -6169,12 +6368,8 @@ mod tests {
                 .is_err()
         );
         assert!(
-            parse_agent_cli_to_rpc(&[
-                "owed".to_string(),
-                "dismiss".to_string(),
-                "53d".to_string()
-            ])
-            .is_err()
+            parse_agent_cli_to_rpc(&["owed".to_string(), "dismiss".to_string(), "53d".to_string()])
+                .is_err()
         );
 
         // Result formatting sanity checks.
@@ -6185,7 +6380,9 @@ mod tests {
             recipient_name: "backend".to_string(),
             held: false,
         });
-        assert!(s_nagged.contains("@backend") && s_nagged.contains("#53d") && s_nagged.contains("#9ab"));
+        assert!(
+            s_nagged.contains("@backend") && s_nagged.contains("#53d") && s_nagged.contains("#9ab")
+        );
         let s_held = format_rpc_result(&RpcResult::OwedNagged {
             parent_short_id: "53d".to_string(),
             reminder_short_id: "9ac".to_string(),
@@ -6218,5 +6415,193 @@ mod tests {
             })
             .contains("already closed")
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn companion_trust_cli_flags_and_yes_no_parser() {
+        let c_yes = parse_cli(["callyard", "companion", "trust", "--yes"]).expect("--yes");
+        assert!(matches!(
+            c_yes.command,
+            Some(Command::Companion {
+                action: CompanionAction::Trust {
+                    yes: true,
+                    confirm_phrase: None,
+                    ..
+                }
+            })
+        ));
+        let c_short = parse_cli(["callyard", "companion", "trust", "-y"]).expect("-y");
+        assert!(matches!(
+            c_short.command,
+            Some(Command::Companion {
+                action: CompanionAction::Trust { yes: true, .. }
+            })
+        ));
+        let c_legacy = parse_cli([
+            "callyard",
+            "companion",
+            "trust",
+            "--confirm-phrase",
+            LEGACY_COMPANION_TRUST_PHRASE,
+        ])
+        .expect("legacy --confirm-phrase");
+        assert!(matches!(
+            c_legacy.command,
+            Some(Command::Companion {
+                action: CompanionAction::Trust {
+                    confirm_phrase: Some(_),
+                    ..
+                }
+            })
+        ));
+
+        let c_launch =
+            parse_cli(["callyard", "launch", "--no-enroll"]).expect("launch --no-enroll");
+        assert!(matches!(
+            c_launch.command,
+            Some(Command::Launch {
+                no_enroll: true,
+                ..
+            })
+        ));
+
+        // H1 + L4: auto-start MUST refuse non-operator callers and overridden env dirs.
+        assert!(!should_autostart_daemon_for_trust(false, None, None));
+        assert!(!should_autostart_daemon_for_trust(
+            true,
+            Some("/tmp/x"),
+            None
+        ));
+        assert!(!should_autostart_daemon_for_trust(
+            true,
+            None,
+            Some("/tmp/s")
+        ));
+        assert!(should_autostart_daemon_for_trust(
+            true,
+            Some("  "),
+            Some("")
+        ));
+        assert!(should_autostart_daemon_for_trust(true, None, None));
+
+        // M1: SSH and CALLYARD_DISABLE_TOUCH_ID cleanly force Unavailable fallback.
+        assert!(local_auth::env_unavailable_reason(Some("1"), None, None).is_some());
+        assert!(local_auth::env_unavailable_reason(None, Some("1.2.3.4 22"), None).is_some());
+        assert!(local_auth::env_unavailable_reason(None, None, Some("/dev/ttys009")).is_some());
+        assert!(local_auth::env_unavailable_reason(Some("0"), Some(" "), Some("")).is_none());
+
+        // M4: authorize_companion_enrollment_step fails closed on Denied, TimedOut, Error,
+        // wrong legacy phrase, and Unavailable + EOF/'n'; approves on Approved and Unavailable + 'y'.
+        let mut buf = Vec::new();
+        assert!(
+            authorize_companion_enrollment_step(
+                "abcdef1234567890",
+                false,
+                Some("WRONG PHRASE"),
+                |_| panic!("must not prompt"),
+                |_| panic!("must not read"),
+                &mut buf,
+            )
+            .is_err()
+        );
+        buf.clear();
+        assert!(
+            authorize_companion_enrollment_step(
+                "abcdef1234567890",
+                false,
+                None,
+                |_| local_auth::LocalAuthOutcome::Denied("user cancelled".to_string()),
+                |_| panic!("must not fall back on Denied"),
+                &mut buf,
+            )
+            .is_err()
+        );
+        assert!(String::from_utf8_lossy(&buf).contains("cancelled"));
+        buf.clear();
+        assert!(
+            authorize_companion_enrollment_step(
+                "abcdef1234567890",
+                false,
+                None,
+                |_| local_auth::LocalAuthOutcome::TimedOut("120s".to_string()),
+                |_| panic!("must not fall back on TimedOut"),
+                &mut buf,
+            )
+            .is_err()
+        );
+        assert!(String::from_utf8_lossy(&buf).contains("timed out"));
+        buf.clear();
+        assert!(
+            authorize_companion_enrollment_step(
+                "abcdef1234567890",
+                false,
+                None,
+                |_| local_auth::LocalAuthOutcome::Error("la err".to_string()),
+                |_| panic!("must not fall back on Error"),
+                &mut buf,
+            )
+            .is_err()
+        );
+        assert!(String::from_utf8_lossy(&buf).contains("authentication error"));
+        buf.clear();
+        assert!(
+            authorize_companion_enrollment_step(
+                "abcdef1234567890",
+                false,
+                None,
+                |_| local_auth::LocalAuthOutcome::Unavailable("SSH session detected".to_string()),
+                |_| Ok("n\n".to_string()),
+                &mut buf,
+            )
+            .is_err()
+        );
+        assert!(String::from_utf8_lossy(&buf).contains("SSH session detected"));
+        buf.clear();
+        assert!(
+            authorize_companion_enrollment_step(
+                "abcdef1234567890",
+                false,
+                None,
+                |_| local_auth::LocalAuthOutcome::Unavailable("SSH session detected".to_string()),
+                |_| Ok(String::new()), // EOF
+                &mut buf,
+            )
+            .is_err()
+        );
+        buf.clear();
+        assert!(
+            authorize_companion_enrollment_step(
+                "abcdef1234567890",
+                false,
+                None,
+                |_| local_auth::LocalAuthOutcome::Unavailable("SSH session detected".to_string()),
+                |_| Ok("yes\n".to_string()),
+                &mut buf,
+            )
+            .is_ok()
+        );
+        buf.clear();
+        assert!(
+            authorize_companion_enrollment_step(
+                "abcdef1234567890",
+                false,
+                None,
+                |_| local_auth::LocalAuthOutcome::Approved,
+                |_| panic!("must not read stdin when Approved"),
+                &mut buf,
+            )
+            .is_ok()
+        );
+        assert!(String::from_utf8_lossy(&buf).contains("Waiting for Touch ID"));
+
+        assert!(local_auth::parse_yes_no_response("y"));
+        assert!(local_auth::parse_yes_no_response("Y\n"));
+        assert!(local_auth::parse_yes_no_response("yes"));
+        assert!(local_auth::parse_yes_no_response("  YES  "));
+        assert!(!local_auth::parse_yes_no_response(""));
+        assert!(!local_auth::parse_yes_no_response("n"));
+        assert!(!local_auth::parse_yes_no_response("no"));
+        assert!(!local_auth::parse_yes_no_response("maybe"));
     }
 }
