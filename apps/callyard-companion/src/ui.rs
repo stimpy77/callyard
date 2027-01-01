@@ -919,6 +919,53 @@ impl CompanionView {
         }
     }
 
+    /// Handles clicking a member target across the Switchboard canvas, chips, and Roster:
+    /// - Plain click: select only this member
+    /// - `⌘-click`: toggle this individual member in/out of multi-selection
+    /// - `Shift-click`: inclusive range select from anchor in visible Roster order
+    /// - `⌘+Shift-click`: add inclusive range to existing selection
+    fn handle_member_target_click(
+        &mut self,
+        member: &callyard_protocol::MemberSummary,
+        mods: gpui_kit::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.can_change_target_selection() {
+            return;
+        }
+        if mods.shift {
+            self.state.range_select_member_target(member, mods.platform);
+        } else if mods.platform {
+            self.state.toggle_member_target(member);
+        } else {
+            self.state.select_member_target(member);
+        }
+        self.refresh_recipient_preview(cx);
+        cx.notify();
+    }
+
+    /// Handles clicking a group target across the Switchboard canvas and Roster with the same
+    /// macOS-native modifier semantics (`⌘-click` toggle, `Shift-click` inclusive range).
+    fn handle_group_target_click(
+        &mut self,
+        group: &callyard_protocol::GroupSummary,
+        mods: gpui_kit::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.can_change_target_selection() {
+            return;
+        }
+        if mods.shift {
+            self.state.range_select_group_target(group, mods.platform);
+        } else if mods.platform {
+            self.state.toggle_group_target(group);
+        } else {
+            self.state.select_group_target(group);
+        }
+        self.refresh_recipient_preview(cx);
+        cx.notify();
+    }
+
     /// Refreshes authoritative `PreviewRecipients` asynchronously from the daemon (`I6`/`I7`/`L8`),
     /// validating direct roster member selection against `(conversation_id, membership_epoch)` (`H4`)!
     pub fn refresh_recipient_preview(&mut self, cx: &mut Context<Self>) {
@@ -3761,18 +3808,29 @@ impl CompanionView {
         }
 
         let view_weak = cx.weak_entity();
+        let in_new_msg = matches!(self.state.composer_mode, ComposerMode::NewMessage { .. });
+        let canvas_sel_members = if in_new_msg {
+            self.state.selected_member_conv_ids.clone()
+        } else {
+            std::collections::HashSet::new()
+        };
+        let canvas_sel_groups = if in_new_msg {
+            self.state.selected_group_ids.clone()
+        } else {
+            std::collections::HashSet::new()
+        };
         sec = sec.child(div().p_1().child(render_switchboard_canvas(
             p,
             members.clone(),
             groups,
             self.state.traffic_pulses.clone(),
-            self.state.selected_member_conv_id.clone(),
-            self.state.selected_group_id.clone(),
+            canvas_sel_members,
+            canvas_sel_groups,
             self.state.reduce_motion,
             self.state.ui_scale,
             now_ms(),
             height_px,
-            move |hit, _window, cx| {
+            move |hit, mods, _window, cx| {
                 let _ = view_weak.update(cx, |this, cx| {
                     match hit {
                         CanvasHit::Member(cid) => {
@@ -3783,8 +3841,8 @@ impl CompanionView {
                                 .and_then(|s| s.members.iter().find(|m| m.conversation_id == cid))
                                 .cloned()
                             {
-                                this.state.select_member_target(&m);
-                                this.refresh_recipient_preview(cx);
+                                this.handle_member_target_click(&m, mods, cx);
+                                return;
                             }
                         }
                         CanvasHit::Group(gid) => {
@@ -3795,8 +3853,8 @@ impl CompanionView {
                                 .and_then(|s| s.groups.iter().find(|g| g.group_id == gid))
                                 .cloned()
                             {
-                                this.state.select_group_target(&g);
-                                this.refresh_recipient_preview(cx);
+                                this.handle_group_target_click(&g, mods, cx);
+                                return;
                             }
                         }
                         CanvasHit::PulseMessage(sid) => {
@@ -3825,8 +3883,7 @@ impl CompanionView {
             let mut chips = div().px_1p5().pb_1().flex().flex_wrap().gap_1();
             for m in members.iter().take(10) {
                 let m_sel = m.clone();
-                let is_sel = self.state.selected_member_conv_id.as_deref()
-                    == Some(m.conversation_id.as_str());
+                let is_sel = self.state.is_member_selected(&m.conversation_id);
                 let mut chip_btn = Button::new(SharedString::from(format!(
                     "canvas-node-{}",
                     m.conversation_id
@@ -3834,11 +3891,11 @@ impl CompanionView {
                 .accessibility_id(SharedString::from(format!("canvas-node-{}", m.name)))
                 .xsmall()
                 .compact()
+                .disabled(!self.state.can_change_target_selection())
                 .label(format!("@{}", m.name))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.select_member_target(&m_sel);
-                    this.refresh_recipient_preview(cx);
-                    cx.notify();
+                .tooltip("Click to select · ⌘-click to toggle · Shift-click for range")
+                .on_click(cx.listener(move |this, ev: &gpui_kit::ClickEvent, _, cx| {
+                    this.handle_member_target_click(&m_sel, ev.modifiers(), cx);
                 }));
                 chip_btn = if is_sel {
                     chip_btn.primary()
@@ -3879,34 +3936,37 @@ impl CompanionView {
                             .text_color(rgb(p.muted))
                             .child(format!("GROUPS & ROSTER ({member_count})")),
                     )
-                    .child(
+                    .child({
+                        let mut all_btn = Button::new("btn-target-all")
+                            .accessibility_id("btn-target-all")
+                            .xsmall()
+                            .compact()
+                            .disabled(
+                                self.state.composer_sending
+                                    || self.state.uncertain_op_id.is_some()
+                                    || self.state.submitted_op.is_some(),
+                            )
+                            .label("@all")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.state.composer_sending
+                                    || this.state.uncertain_op_id.is_some()
+                                    || this.state.submitted_op.is_some()
+                                {
+                                    return;
+                                }
+                                this.state.select_all_target();
+                                this.refresh_recipient_preview(cx);
+                                cx.notify();
+                            }));
+                        all_btn = if self.state.is_all_selected() {
+                            all_btn.primary()
+                        } else {
+                            all_btn.ghost()
+                        };
                         div()
                             .flex()
                             .gap_0p5()
-                            .child(
-                                Button::new("btn-target-all")
-                                    .accessibility_id("btn-target-all")
-                                    .ghost()
-                                    .xsmall()
-                                    .compact()
-                                    .disabled(
-                                        self.state.composer_sending
-                                            || self.state.uncertain_op_id.is_some()
-                                            || self.state.submitted_op.is_some(),
-                                    )
-                                    .label("@all")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.state.composer_sending
-                                            || this.state.uncertain_op_id.is_some()
-                                            || this.state.submitted_op.is_some()
-                                        {
-                                            return;
-                                        }
-                                        this.state.select_all_target();
-                                        this.refresh_recipient_preview(cx);
-                                        cx.notify();
-                                    })),
-                            )
+                            .child(all_btn)
                             .child(
                                 Button::new("btn-new-group")
                                     .accessibility_id("btn-new-group")
@@ -3925,8 +3985,8 @@ impl CompanionView {
                                             .update(cx, |inp, cx| inp.focus(window, cx));
                                         cx.notify();
                                     })),
-                            ),
-                    ),
+                            )
+                    }),
             );
 
         // Inline Group Create / Rename / Move dialog.
@@ -4029,8 +4089,7 @@ impl CompanionView {
                 } => {
                     #[allow(clippy::cast_precision_loss)]
                     let indent = px((depth.min(4) as f32) * 8.0);
-                    let is_sel =
-                        self.state.selected_group_id.as_deref() == Some(group.group_id.as_str());
+                    let is_sel = self.state.is_group_selected(&group.group_id);
                     let gid_toggle = group.group_id.clone();
                     let grp_sel = group.clone();
                     let grp_sub_id = group.group_id.clone();
@@ -4102,11 +4161,11 @@ impl CompanionView {
                                             .ghost()
                                             .xsmall()
                                             .compact()
+                                            .disabled(!self.state.can_change_target_selection())
                                             .label(format!("@{}", group.name))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.state.select_group_target(&grp_sel);
-                                                this.refresh_recipient_preview(cx);
-                                                cx.notify();
+                                            .tooltip("Click to select · ⌘-click to toggle · Shift-click for range")
+                                            .on_click(cx.listener(move |this, ev: &gpui_kit::ClickEvent, _, cx| {
+                                                this.handle_group_target_click(&grp_sel, ev.modifiers(), cx);
                                             })),
                                         )
                                         .child(
@@ -4213,8 +4272,7 @@ impl CompanionView {
                 RosterTreeNode::Member { member, depth } => {
                     #[allow(clippy::cast_precision_loss)]
                     let indent = px((depth.min(4) as f32) * 8.0);
-                    let is_sel = self.state.selected_member_conv_id.as_deref()
-                        == Some(member.conversation_id.as_str());
+                    let is_sel = self.state.is_member_selected(&member.conversation_id);
                     let status_badge = if member.status != "active" {
                         ("OFF", p.muted)
                     } else if member
@@ -4309,11 +4367,11 @@ impl CompanionView {
                                                 .ghost()
                                                 .xsmall()
                                                 .compact()
+                                                .disabled(!self.state.can_change_target_selection())
                                                 .label(format!("@{}", member.name))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.state.select_member_target(&m_sel);
-                                                    this.refresh_recipient_preview(cx);
-                                                    cx.notify();
+                                                .tooltip("Click to select · ⌘-click to toggle · Shift-click for range")
+                                                .on_click(cx.listener(move |this, ev: &gpui_kit::ClickEvent, _, cx| {
+                                                    this.handle_member_target_click(&m_sel, ev.modifiers(), cx);
                                                 })),
                                             )
                                             .child(

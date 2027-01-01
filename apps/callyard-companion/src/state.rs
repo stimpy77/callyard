@@ -473,6 +473,13 @@ pub enum RosterTreeNode {
     },
 }
 
+/// Anchor target for macOS-style `Shift+Click` inclusive range selection in the Roster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionAnchor {
+    Member(String),
+    Group(String),
+}
+
 /// Complete, pure, headless-testable state for Callyard Companion Phase A.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
@@ -542,7 +549,11 @@ pub struct CompanionState {
     pub selected_member_conv_id: Option<String>,
     pub selected_member_binding: Option<(String, i64)>,
     pub selected_member_bindings: Vec<(String, String, i64)>,
+    pub selected_member_conv_ids: HashSet<String>,
     pub selected_group_id: Option<String>,
+    pub selected_group_ids: HashSet<String>,
+    pub selected_group_bindings: Vec<(String, String)>,
+    pub selection_anchor: Option<SelectionAnchor>,
     pub composer_mode: ComposerMode,
     pub target_tokens: Vec<String>,
     pub composer_targets_from_prior_send: bool,
@@ -642,7 +653,11 @@ impl CompanionState {
             selected_member_conv_id: None,
             selected_member_binding: None,
             selected_member_bindings: Vec::new(),
+            selected_member_conv_ids: HashSet::new(),
             selected_group_id: None,
+            selected_group_ids: HashSet::new(),
+            selected_group_bindings: Vec::new(),
+            selection_anchor: None,
             composer_mode: ComposerMode::default(),
             target_tokens: Vec::new(),
             composer_targets_from_prior_send: false,
@@ -1395,18 +1410,140 @@ impl CompanionState {
         out
     }
 
+    /// Returns `true` when click/toggle selection changes are permitted (not mid-send or retry-locked).
+    pub fn can_change_target_selection(&self) -> bool {
+        !self.composer_sending && self.uncertain_op_id.is_none() && self.submitted_op.is_none()
+    }
+
+    /// Returns `true` when `conversation_id` is currently highlighted as a `NewMessage` target.
+    pub fn is_member_selected(&self, conversation_id: &str) -> bool {
+        matches!(self.composer_mode, ComposerMode::NewMessage { .. })
+            && self.selected_member_conv_ids.contains(conversation_id)
+    }
+
+    /// Returns `true` when `group_id` is currently highlighted as a `NewMessage` target.
+    pub fn is_group_selected(&self, group_id: &str) -> bool {
+        matches!(self.composer_mode, ComposerMode::NewMessage { .. })
+            && self.selected_group_ids.contains(group_id)
+    }
+
+    /// Returns `true` when `@all` is the active `NewMessage` target.
+    pub fn is_all_selected(&self) -> bool {
+        matches!(self.composer_mode, ComposerMode::NewMessage { .. })
+            && self.target_tokens.len() == 1
+            && self.target_tokens[0].eq_ignore_ascii_case("@all")
+    }
+
+    /// Removes any existing binding and `@token` for `conversation_id`, then inserts the fresh
+    /// `(name, conversation_id, epoch)` binding and `@name` token (preventing stale epoch or
+    /// renamed-member bindings from accumulating across range/mention/toggle actions).
+    fn upsert_member_target(&mut self, name: &str, conv_id: &str, epoch: i64) {
+        self.remove_member_target_internal(conv_id, Some(name));
+        self.selected_member_conv_ids.insert(conv_id.to_string());
+        let token = format!("@{name}");
+        if !self
+            .target_tokens
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(&token))
+        {
+            self.target_tokens.push(token);
+        }
+        self.selected_member_bindings
+            .push((name.to_string(), conv_id.to_string(), epoch));
+    }
+
+    fn remove_member_target_internal(&mut self, conv_id: &str, current_name: Option<&str>) {
+        self.selected_member_conv_ids.remove(conv_id);
+        let mut removed_tokens: Vec<String> = self
+            .selected_member_bindings
+            .iter()
+            .filter(|(_, cid, _)| cid == conv_id)
+            .map(|(bound_name, _, _)| format!("@{bound_name}"))
+            .collect();
+        if let Some(name) = current_name {
+            removed_tokens.push(format!("@{name}"));
+        }
+        self.selected_member_bindings
+            .retain(|(_, cid, _)| cid != conv_id);
+        self.target_tokens.retain(|tok| {
+            !removed_tokens
+                .iter()
+                .any(|rem| tok.eq_ignore_ascii_case(rem))
+        });
+    }
+
+    /// Removes any existing binding and `@token` for `group_id`, then inserts the fresh
+    /// `(name, group_id)` binding and `@name` token so renamed groups never leave orphan tokens.
+    fn upsert_group_target(&mut self, name: &str, group_id: &str) {
+        self.remove_group_target_internal(group_id, Some(name));
+        self.selected_group_ids.insert(group_id.to_string());
+        let token = format!("@{name}");
+        if !self
+            .target_tokens
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(&token))
+        {
+            self.target_tokens.push(token);
+        }
+        self.selected_group_bindings
+            .push((name.to_string(), group_id.to_string()));
+    }
+
+    fn remove_group_target_internal(&mut self, group_id: &str, current_name: Option<&str>) {
+        self.selected_group_ids.remove(group_id);
+        let mut removed_tokens: Vec<String> = self
+            .selected_group_bindings
+            .iter()
+            .filter(|(_, gid)| gid == group_id)
+            .map(|(bound_name, _)| format!("@{bound_name}"))
+            .collect();
+        if let Some(name) = current_name {
+            removed_tokens.push(format!("@{name}"));
+        }
+        self.selected_group_bindings
+            .retain(|(_, gid)| gid != group_id);
+        self.target_tokens.retain(|tok| {
+            !removed_tokens
+                .iter()
+                .any(|rem| tok.eq_ignore_ascii_case(rem))
+        });
+    }
+
+    /// Synchronizes single-selection convenience fields (`selected_member_conv_id`,
+    /// `selected_member_binding`, `selected_group_id`) with the multi-selection sets.
+    fn sync_primary_selection_fields(&mut self) {
+        if self.target_tokens.len() == 1
+            && self.selected_member_conv_ids.len() == 1
+            && self.selected_group_ids.is_empty()
+            && self.selected_member_bindings.len() == 1
+        {
+            let (_, cid, epoch) = &self.selected_member_bindings[0];
+            self.selected_member_conv_id = Some(cid.clone());
+            self.selected_member_binding = Some((cid.clone(), *epoch));
+            self.selected_group_id = None;
+        } else if self.target_tokens.len() == 1
+            && self.selected_group_ids.len() == 1
+            && self.selected_member_conv_ids.is_empty()
+            && self.selected_group_bindings.len() == 1
+        {
+            self.selected_group_id = Some(self.selected_group_bindings[0].1.clone());
+            self.selected_member_conv_id = None;
+            self.selected_member_binding = None;
+        } else {
+            self.selected_member_conv_id = None;
+            self.selected_member_binding = None;
+            self.selected_group_id = None;
+        }
+    }
+
     /// Selects a single member for direct 1:1 Operator Mail targeting, binding the selection to
     /// `(conversation_id, membership_epoch)` so a rename/reclaim before preview is caught (`H4`).
     pub fn select_member_target(&mut self, member: &MemberSummary) {
-        self.selected_member_conv_id = Some(member.conversation_id.clone());
-        self.selected_member_binding =
-            Some((member.conversation_id.clone(), member.membership_epoch));
-        self.selected_member_bindings = vec![(
-            member.name.clone(),
-            member.conversation_id.clone(),
-            member.membership_epoch,
-        )];
-        self.selected_group_id = None;
+        self.selected_member_conv_ids.clear();
+        self.selected_member_bindings.clear();
+        self.selected_group_ids.clear();
+        self.selected_group_bindings.clear();
+        self.target_tokens.clear();
         self.composer_targets_from_prior_send = false;
         self.composer_mode = ComposerMode::NewMessage {
             msg_type: match self.composer_mode {
@@ -1414,17 +1551,132 @@ impl CompanionState {
                 ComposerMode::ReplyTo { .. } => MessageType::Request,
             },
         };
-        self.target_tokens = vec![format!("@{}", member.name)];
+        self.upsert_member_target(
+            &member.name,
+            &member.conversation_id,
+            member.membership_epoch,
+        );
+        self.selection_anchor = Some(SelectionAnchor::Member(member.conversation_id.clone()));
+        self.sync_primary_selection_fields();
+        self.preview_stale_notice = None;
+        self.composer_error = None;
+    }
+
+    /// Toggles a member in/out of multi-target Operator Mail selection (`⌘-click`),
+    /// keeping every selected member's `(name, conversation_id, membership_epoch)` binding intact.
+    /// Operates directly on the visible selection (including targets retained after a prior send).
+    pub fn toggle_member_target(&mut self, member: &MemberSummary) {
+        if !self.can_change_target_selection() {
+            return;
+        }
+        let replacing = !matches!(self.composer_mode, ComposerMode::NewMessage { .. })
+            || self.target_tokens.is_empty()
+            || self.is_all_selected();
+        if replacing {
+            self.select_member_target(member);
+            return;
+        }
+        self.composer_targets_from_prior_send = false;
+        if self
+            .selected_member_conv_ids
+            .contains(&member.conversation_id)
+        {
+            self.remove_member_target_internal(&member.conversation_id, Some(&member.name));
+            if self.selection_anchor.as_ref()
+                == Some(&SelectionAnchor::Member(member.conversation_id.clone()))
+            {
+                self.selection_anchor = self
+                    .selected_member_bindings
+                    .last()
+                    .map(|(_, cid, _)| SelectionAnchor::Member(cid.clone()));
+            }
+        } else {
+            self.upsert_member_target(
+                &member.name,
+                &member.conversation_id,
+                member.membership_epoch,
+            );
+            self.selection_anchor = Some(SelectionAnchor::Member(member.conversation_id.clone()));
+        }
+        self.sync_primary_selection_fields();
+        self.recipient_preview = None;
+        self.preview_failed = false;
+        self.preview_stale_notice = None;
+        self.composer_error = None;
+    }
+
+    /// Inclusive range selection (`Shift-click`, or `⌘+Shift-click` when `additive` is true)
+    /// across visible Roster members between `selection_anchor` and `member`.
+    pub fn range_select_member_target(&mut self, member: &MemberSummary, additive: bool) {
+        if !self.can_change_target_selection() {
+            return;
+        }
+        let anchor_cid = match &self.selection_anchor {
+            Some(SelectionAnchor::Member(cid))
+                if matches!(self.composer_mode, ComposerMode::NewMessage { .. })
+                    && !self.is_all_selected() =>
+            {
+                cid.clone()
+            }
+            _ => {
+                self.toggle_member_target(member);
+                return;
+            }
+        };
+
+        let visible_members: Vec<MemberSummary> = self
+            .build_roster_tree()
+            .into_iter()
+            .filter_map(|node| match node {
+                RosterTreeNode::Member { member, .. } => Some(member),
+                RosterTreeNode::Group { .. } => None,
+            })
+            .collect();
+        let Some(anchor_idx) = visible_members
+            .iter()
+            .position(|m| m.conversation_id == anchor_cid)
+        else {
+            self.toggle_member_target(member);
+            return;
+        };
+        let Some(target_idx) = visible_members
+            .iter()
+            .position(|m| m.conversation_id == member.conversation_id)
+        else {
+            self.toggle_member_target(member);
+            return;
+        };
+
+        let (lo, hi) = if anchor_idx <= target_idx {
+            (anchor_idx, target_idx)
+        } else {
+            (target_idx, anchor_idx)
+        };
+        if !additive {
+            self.selected_member_conv_ids.clear();
+            self.selected_member_bindings.clear();
+            self.selected_group_ids.clear();
+            self.selected_group_bindings.clear();
+            self.target_tokens.clear();
+        }
+        for m in &visible_members[lo..=hi] {
+            self.upsert_member_target(&m.name, &m.conversation_id, m.membership_epoch);
+        }
+        self.composer_targets_from_prior_send = false;
+        self.sync_primary_selection_fields();
+        self.recipient_preview = None;
+        self.preview_failed = false;
         self.preview_stale_notice = None;
         self.composer_error = None;
     }
 
     /// Selects a hierarchical group for Operator Mail targeting.
     pub fn select_group_target(&mut self, group: &GroupSummary) {
-        self.selected_group_id = Some(group.group_id.clone());
-        self.selected_member_conv_id = None;
-        self.selected_member_binding = None;
+        self.selected_group_ids.clear();
+        self.selected_group_bindings.clear();
+        self.selected_member_conv_ids.clear();
         self.selected_member_bindings.clear();
+        self.target_tokens.clear();
         self.composer_targets_from_prior_send = false;
         self.composer_mode = ComposerMode::NewMessage {
             msg_type: match self.composer_mode {
@@ -1432,17 +1684,117 @@ impl CompanionState {
                 ComposerMode::ReplyTo { .. } => MessageType::Request,
             },
         };
-        self.target_tokens = vec![format!("@{}", group.name)];
+        self.upsert_group_target(&group.name, &group.group_id);
+        self.selection_anchor = Some(SelectionAnchor::Group(group.group_id.clone()));
+        self.sync_primary_selection_fields();
+        self.preview_stale_notice = None;
+        self.composer_error = None;
+    }
+
+    /// Toggles a hierarchical group in/out of multi-target Operator Mail selection (`⌘-click`).
+    /// Operates directly on the visible selection (including targets retained after a prior send).
+    pub fn toggle_group_target(&mut self, group: &GroupSummary) {
+        if !self.can_change_target_selection() {
+            return;
+        }
+        let replacing = !matches!(self.composer_mode, ComposerMode::NewMessage { .. })
+            || self.target_tokens.is_empty()
+            || self.is_all_selected();
+        if replacing {
+            self.select_group_target(group);
+            return;
+        }
+        self.composer_targets_from_prior_send = false;
+        if self.selected_group_ids.contains(&group.group_id) {
+            self.remove_group_target_internal(&group.group_id, Some(&group.name));
+            if self.selection_anchor.as_ref()
+                == Some(&SelectionAnchor::Group(group.group_id.clone()))
+            {
+                self.selection_anchor = self
+                    .selected_group_bindings
+                    .last()
+                    .map(|(_, gid)| SelectionAnchor::Group(gid.clone()));
+            }
+        } else {
+            self.upsert_group_target(&group.name, &group.group_id);
+            self.selection_anchor = Some(SelectionAnchor::Group(group.group_id.clone()));
+        }
+        self.sync_primary_selection_fields();
+        self.recipient_preview = None;
+        self.preview_failed = false;
+        self.preview_stale_notice = None;
+        self.composer_error = None;
+    }
+
+    /// Inclusive range selection (`Shift-click`, or `⌘+Shift-click` when `additive` is true)
+    /// across visible Roster groups between `selection_anchor` and `group`.
+    pub fn range_select_group_target(&mut self, group: &GroupSummary, additive: bool) {
+        if !self.can_change_target_selection() {
+            return;
+        }
+        let anchor_gid = match &self.selection_anchor {
+            Some(SelectionAnchor::Group(gid))
+                if matches!(self.composer_mode, ComposerMode::NewMessage { .. })
+                    && !self.is_all_selected() =>
+            {
+                gid.clone()
+            }
+            _ => {
+                self.toggle_group_target(group);
+                return;
+            }
+        };
+
+        let visible_groups: Vec<GroupSummary> = self
+            .build_roster_tree()
+            .into_iter()
+            .filter_map(|node| match node {
+                RosterTreeNode::Group { group, .. } => Some(group),
+                RosterTreeNode::Member { .. } => None,
+            })
+            .collect();
+        let Some(anchor_idx) = visible_groups.iter().position(|g| g.group_id == anchor_gid) else {
+            self.toggle_group_target(group);
+            return;
+        };
+        let Some(target_idx) = visible_groups
+            .iter()
+            .position(|g| g.group_id == group.group_id)
+        else {
+            self.toggle_group_target(group);
+            return;
+        };
+
+        let (lo, hi) = if anchor_idx <= target_idx {
+            (anchor_idx, target_idx)
+        } else {
+            (target_idx, anchor_idx)
+        };
+        if !additive {
+            self.selected_member_conv_ids.clear();
+            self.selected_member_bindings.clear();
+            self.selected_group_ids.clear();
+            self.selected_group_bindings.clear();
+            self.target_tokens.clear();
+        }
+        for g in &visible_groups[lo..=hi] {
+            self.upsert_group_target(&g.name, &g.group_id);
+        }
+        self.composer_targets_from_prior_send = false;
+        self.sync_primary_selection_fields();
+        self.recipient_preview = None;
+        self.preview_failed = false;
         self.preview_stale_notice = None;
         self.composer_error = None;
     }
 
     /// Selects `@all` broadcast targeting in `NewMessage` mode.
     pub fn select_all_target(&mut self) {
-        self.selected_member_conv_id = None;
-        self.selected_member_binding = None;
+        self.selected_member_conv_ids.clear();
         self.selected_member_bindings.clear();
-        self.selected_group_id = None;
+        self.selected_group_ids.clear();
+        self.selected_group_bindings.clear();
+        self.selection_anchor = None;
         self.composer_targets_from_prior_send = false;
         self.composer_mode = ComposerMode::NewMessage {
             msg_type: match self.composer_mode {
@@ -1451,6 +1803,7 @@ impl CompanionState {
             },
         };
         self.target_tokens = vec!["@all".to_string()];
+        self.sync_primary_selection_fields();
         self.preview_stale_notice = None;
         self.composer_error = None;
     }
@@ -1848,10 +2201,11 @@ impl CompanionState {
         self.composer_targets_from_prior_send = false;
         match &cand.kind {
             MentionKind::All { .. } => {
-                self.selected_member_conv_id = None;
-                self.selected_member_binding = None;
+                self.selected_member_conv_ids.clear();
                 self.selected_member_bindings.clear();
-                self.selected_group_id = None;
+                self.selected_group_ids.clear();
+                self.selected_group_bindings.clear();
+                self.selection_anchor = None;
                 self.target_tokens = vec!["@all".to_string()];
             }
             MentionKind::Member {
@@ -1859,57 +2213,29 @@ impl CompanionState {
                 membership_epoch,
                 ..
             } => {
-                let binding = (
-                    cand.display_name.clone(),
-                    conversation_id.clone(),
-                    *membership_epoch,
-                );
                 if replacing_targets {
-                    self.selected_member_conv_id = Some(conversation_id.clone());
-                    self.selected_member_binding =
-                        Some((conversation_id.clone(), *membership_epoch));
-                    self.selected_member_bindings = vec![binding];
-                    self.selected_group_id = None;
-                    self.target_tokens = vec![cand.token.clone()];
-                } else {
-                    if !self
-                        .target_tokens
-                        .iter()
-                        .any(|t| t.eq_ignore_ascii_case(&cand.token))
-                    {
-                        self.target_tokens.push(cand.token.clone());
-                    }
-                    if !self.selected_member_bindings.contains(&binding) {
-                        self.selected_member_bindings.push(binding);
-                    }
-                    if self.target_tokens.len() > 1 {
-                        self.selected_member_conv_id = None;
-                        self.selected_member_binding = None;
-                        self.selected_group_id = None;
-                    }
+                    self.selected_member_conv_ids.clear();
+                    self.selected_member_bindings.clear();
+                    self.selected_group_ids.clear();
+                    self.selected_group_bindings.clear();
+                    self.target_tokens.clear();
                 }
+                self.upsert_member_target(&cand.display_name, conversation_id, *membership_epoch);
+                self.selection_anchor = Some(SelectionAnchor::Member(conversation_id.clone()));
             }
             MentionKind::Group { group_id, .. } => {
                 if replacing_targets {
-                    self.selected_group_id = Some(group_id.clone());
-                    self.selected_member_conv_id = None;
-                    self.selected_member_binding = None;
+                    self.selected_group_ids.clear();
+                    self.selected_group_bindings.clear();
+                    self.selected_member_conv_ids.clear();
                     self.selected_member_bindings.clear();
-                    self.target_tokens = vec![cand.token.clone()];
-                } else {
-                    if !self
-                        .target_tokens
-                        .iter()
-                        .any(|t| t.eq_ignore_ascii_case(&cand.token))
-                    {
-                        self.target_tokens.push(cand.token.clone());
-                    }
-                    self.selected_member_conv_id = None;
-                    self.selected_member_binding = None;
-                    self.selected_group_id = None;
+                    self.target_tokens.clear();
                 }
+                self.upsert_group_target(&cand.display_name, group_id);
+                self.selection_anchor = Some(SelectionAnchor::Group(group_id.clone()));
             }
         }
+        self.sync_primary_selection_fields();
         self.recipient_preview = None;
         self.preview_failed = false;
         self.preview_stale_notice = None;
@@ -1927,7 +2253,11 @@ impl CompanionState {
         self.selected_member_conv_id = None;
         self.selected_member_binding = None;
         self.selected_member_bindings.clear();
+        self.selected_member_conv_ids.clear();
         self.selected_group_id = None;
+        self.selected_group_ids.clear();
+        self.selected_group_bindings.clear();
+        self.selection_anchor = None;
         self.composer_targets_from_prior_send = false;
         self.target_tokens.clear();
         self.recipient_preview = None;
@@ -3342,5 +3672,227 @@ mod tests {
         assert!(cmux.matches_frontmost(9999, Some("COM.CMUXTERM.APP")));
         assert!(!cmux.matches_frontmost(9999, Some("com.google.Chrome")));
         assert_eq!(cmux.display_label(), "cmux (auto · @callyard-support)");
+    }
+
+    #[test]
+    fn multi_target_modifier_click_and_at_mentions_preserve_visible_highlights() {
+        let mut st = CompanionState::new(ThemeId::default(), false);
+        let mut m1 = sample_member("c1", "alpha", Some("g1"), 0, "active");
+        m1.membership_epoch = 2;
+        let mut m2 = sample_member("c2", "beta", None, 1, "active");
+        m2.membership_epoch = 3;
+        let g1 = GroupSummary {
+            group_id: "g1".to_string(),
+            name: "backend".to_string(),
+            parent_group_id: None,
+            display_order: 0,
+            revision: 1,
+            description: String::new(),
+            member_conv_ids: vec!["c1".to_string()],
+        };
+        let mut snap = base_snapshot();
+        snap.members = vec![m1.clone(), m2.clone()];
+        snap.total_members = 2;
+        snap.groups = vec![g1.clone()];
+        st.apply_snapshot(snap, Vec::new(), SnapshotSyncMode::Reconcile, 1000, 1000);
+
+        // 1. Plain click selects one member and highlights it.
+        st.select_member_target(&m1);
+        assert!(st.is_member_selected("c1"));
+        assert!(!st.is_member_selected("c2"));
+        assert_eq!(st.selected_member_conv_id.as_deref(), Some("c1"));
+        assert_eq!(st.selected_member_binding, Some(("c1".to_string(), 2)));
+
+        // 2. ⌘-click (`toggle_member_target`) adds second member while keeping BOTH highlighted!
+        st.toggle_member_target(&m2);
+        assert!(st.is_member_selected("c1"));
+        assert!(st.is_member_selected("c2"));
+        assert_eq!(st.target_tokens, vec!["@alpha", "@beta"]);
+        assert_eq!(st.selected_member_conv_id, None);
+        assert_eq!(st.selected_member_binding, None);
+        assert_eq!(
+            st.selected_member_bindings,
+            vec![
+                ("alpha".to_string(), "c1".to_string(), 2),
+                ("beta".to_string(), "c2".to_string(), 3),
+            ]
+        );
+
+        // 3. ⌘-click (`toggle_group_target`) adds a group alongside the two members — all 3 stay highlighted!
+        st.toggle_group_target(&g1);
+        assert!(st.is_member_selected("c1"));
+        assert!(st.is_member_selected("c2"));
+        assert!(st.is_group_selected("g1"));
+        assert_eq!(st.target_tokens, vec!["@alpha", "@beta", "@backend"]);
+
+        // 4. Even if `g1` was renamed after selection, ⌘-clicking it off removes its bound `@backend`
+        //    token without leaving an invisible orphan (`M2`)!
+        let mut g1_renamed = g1.clone();
+        g1_renamed.name = "backend-v2".to_string();
+        st.toggle_group_target(&g1_renamed);
+        assert!(!st.is_group_selected("g1"));
+        assert_eq!(st.target_tokens, vec!["@alpha", "@beta"]);
+
+        // Even if `m2` was renamed before deselection, ⌘-clicking by `conversation_id` removes its bound token!
+        let mut m2_renamed = m2.clone();
+        m2_renamed.name = "beta-renamed".to_string();
+        st.toggle_member_target(&m2_renamed);
+        assert!(!st.is_member_selected("c2"));
+        assert!(st.is_member_selected("c1"));
+        assert_eq!(st.target_tokens, vec!["@alpha"]);
+        assert_eq!(st.selected_member_conv_id.as_deref(), Some("c1"));
+        assert_eq!(st.selected_member_binding, Some(("c1".to_string(), 2)));
+
+        // 5. ⌘-clicking the last selected member off clears selection cleanly.
+        st.toggle_member_target(&m1);
+        assert!(!st.is_member_selected("c1"));
+        assert!(st.target_tokens.is_empty());
+        assert!(st.selected_member_bindings.is_empty());
+
+        // 6. Typing `@alpha` then `@beta` keeps BOTH visibly highlighted (regression fix!).
+        st.draft_text = "@alpha hi".to_string();
+        let (c_a, _) = st.extract_completed_leading_mention().expect("alpha");
+        st.apply_mention_candidate(&c_a);
+        st.draft_text = "@beta hi".to_string();
+        let (c_b, _) = st.extract_completed_leading_mention().expect("beta");
+        st.apply_mention_candidate(&c_b);
+        assert_eq!(st.target_tokens, vec!["@alpha", "@beta"]);
+        assert!(st.is_member_selected("c1"));
+        assert!(st.is_member_selected("c2"));
+
+        // 7. After a send (`composer_targets_from_prior_send = true`), targets remain visually
+        //    highlighted, so ⌘-clicking a highlighted member deselects it (`M1`)!
+        st.composer_targets_from_prior_send = true;
+        st.toggle_member_target(&m1);
+        assert_eq!(st.target_tokens, vec!["@beta"]);
+        assert!(!st.is_member_selected("c1"));
+        assert!(st.is_member_selected("c2"));
+        assert!(!st.composer_targets_from_prior_send);
+
+        // 8. `@all` clears individual highlights and marks `is_all_selected()`; ⌘-clicking a
+        //    member replaces `@all` cleanly.
+        st.select_all_target();
+        assert!(st.is_all_selected());
+        assert!(!st.is_member_selected("c2"));
+        // Entering ReplyTo hides `@all` / member / group highlights (`L2`), and cancelling restores them!
+        st.prime_reply_mode("a4k".to_string(), "alpha".to_string(), Vec::new());
+        assert!(!st.is_all_selected());
+        st.composer_mode = ComposerMode::NewMessage {
+            msg_type: MessageType::Request,
+        };
+        assert!(st.is_all_selected());
+
+        st.toggle_member_target(&m1);
+        assert!(!st.is_all_selected());
+        assert!(st.is_member_selected("c1"));
+        assert_eq!(st.target_tokens, vec!["@alpha"]);
+
+        // 9. Selection changes are ignored while `composer_sending` is true.
+        st.composer_sending = true;
+        st.toggle_member_target(&m2);
+        assert!(!st.is_member_selected("c2"));
+        assert_eq!(st.target_tokens, vec!["@alpha"]);
+        st.composer_sending = false;
+
+        // 10. Shift-click selects inclusive range between anchor and clicked item in Roster order;
+        //     subsequent Shift-click extends/shrinks from the same fixed anchor; `⌘+Shift-click`
+        //     (`additive = true`) keeps prior non-contiguous selections!
+        let m3 = sample_member("c3", "gamma", None, 2, "active");
+        let m4 = sample_member("c4", "delta", None, 3, "active");
+        let g2 = GroupSummary {
+            group_id: "g2".to_string(),
+            name: "frontend".to_string(),
+            parent_group_id: None,
+            display_order: 1,
+            revision: 1,
+            description: String::new(),
+            member_conv_ids: Vec::new(),
+        };
+        let mut snap4 = base_snapshot();
+        snap4.members = vec![m1.clone(), m2.clone(), m3.clone(), m4.clone()];
+        snap4.total_members = 4;
+        snap4.groups = vec![g1.clone(), g2.clone()];
+        st.apply_snapshot(snap4, Vec::new(), SnapshotSyncMode::Reconcile, 1100, 1100);
+
+        // Visible Roster order: group `backend` -> `alpha`; group `frontend`; ungrouped `beta`, `gamma`, `delta`.
+        st.select_member_target(&m1);
+        st.composer_targets_from_prior_send = true;
+        // Shift-click right after a send still honors the visible `alpha` anchor (`M1`)!
+        st.range_select_member_target(&m3, false);
+        assert_eq!(st.target_tokens, vec!["@alpha", "@beta", "@gamma"]);
+        assert_eq!(
+            st.selected_member_bindings,
+            vec![
+                ("alpha".to_string(), "c1".to_string(), 2),
+                ("beta".to_string(), "c2".to_string(), 3),
+                ("gamma".to_string(), "c3".to_string(), 1),
+            ]
+        );
+        assert!(st.is_member_selected("c1"));
+        assert!(st.is_member_selected("c2"));
+        assert!(st.is_member_selected("c3"));
+        assert!(!st.is_member_selected("c4"));
+        assert!(!st.is_group_selected("g1"));
+
+        // Shrinking the range from the same anchor (`c1` -> `c2`) drops `gamma` cleanly!
+        st.range_select_member_target(&m2, false);
+        assert_eq!(st.target_tokens, vec!["@alpha", "@beta"]);
+        assert!(!st.is_member_selected("c3"));
+
+        // Backward range (`delta` -> `beta`) selects `[beta, gamma, delta]`.
+        st.select_member_target(&m4);
+        st.range_select_member_target(&m2, false);
+        assert_eq!(st.target_tokens, vec!["@beta", "@gamma", "@delta"]);
+
+        // Additive range (`⌘+Shift-click`) after an epoch change & rename updates bindings cleanly (`M4`)!
+        st.select_member_target(&m1);
+        st.toggle_member_target(&m3);
+        let mut m3_reclaimed = m3.clone();
+        m3_reclaimed.name = "gamma-new".to_string();
+        m3_reclaimed.membership_epoch = 9;
+        let mut snap4b = base_snapshot();
+        snap4b.members = vec![m1.clone(), m2.clone(), m3_reclaimed.clone(), m4.clone()];
+        snap4b.total_members = 4;
+        snap4b.groups = vec![g1.clone(), g2.clone()];
+        st.apply_snapshot(snap4b, Vec::new(), SnapshotSyncMode::Reconcile, 1150, 1150);
+        st.range_select_member_target(&m4, true);
+        assert_eq!(st.target_tokens, vec!["@alpha", "@gamma-new", "@delta"]);
+        assert_eq!(
+            st.selected_member_bindings,
+            vec![
+                ("alpha".to_string(), "c1".to_string(), 2),
+                ("gamma-new".to_string(), "c3".to_string(), 9),
+                ("delta".to_string(), "c4".to_string(), 1),
+            ]
+        );
+
+        // Anchor hidden inside a collapsed group falls back cleanly to toggling the clicked member.
+        st.select_member_target(&m1);
+        st.collapsed_groups.insert("g1".to_string());
+        st.range_select_member_target(&m4, false);
+        assert!(st.is_member_selected("c1"));
+        assert!(st.is_member_selected("c4"));
+        assert!(!st.is_member_selected("c2"));
+        st.collapsed_groups.remove("g1");
+
+        // Group inclusive range (`g1` -> `g2`) selects both groups cleanly, and switching to a
+        // member Shift-click falls back cleanly to adding that member.
+        st.select_group_target(&g1);
+        st.range_select_group_target(&g2, false);
+        assert_eq!(st.target_tokens, vec!["@backend", "@frontend"]);
+        assert!(st.is_group_selected("g1"));
+        assert!(st.is_group_selected("g2"));
+        st.range_select_member_target(&m2, false);
+        assert_eq!(st.target_tokens, vec!["@backend", "@frontend", "@beta"]);
+        assert!(st.is_member_selected("c2"));
+
+        // ReplyTo hides member/group highlights; Shift-clicking exits ReplyTo into NewMessage cleanly.
+        st.prime_reply_mode("a4k".to_string(), "alpha".to_string(), Vec::new());
+        assert!(!st.is_member_selected("c2"));
+        assert!(!st.is_group_selected("g1"));
+        st.range_select_member_target(&m1, false);
+        assert!(matches!(st.composer_mode, ComposerMode::NewMessage { .. }));
+        assert_eq!(st.target_tokens, vec!["@alpha"]);
+        assert!(st.is_member_selected("c1"));
     }
 }

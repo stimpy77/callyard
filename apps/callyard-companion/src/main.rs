@@ -1631,6 +1631,9 @@ fn handle_dock_ui_command(cmd: DockUiCommand, cx: &mut App) {
                         let view_opt = cx.global::<CompanionAppState>().sidebar_view.clone();
                         if let Some(view) = view_opt {
                             view.update(cx, |this, cx| {
+                                if !this.state.can_change_target_selection() {
+                                    return;
+                                }
                                 if let Some(grp) = this
                                     .state
                                     .snapshot

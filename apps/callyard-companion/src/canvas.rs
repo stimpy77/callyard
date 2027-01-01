@@ -14,16 +14,16 @@
 //! - Direct geometric pointer hit-testing over every node, active pulse arc, and group cluster.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
 use std::rc::Rc;
 
 use callyard_protocol::{GroupSummary, MemberSummary, sanitize_inline_text};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Bounds, Corners, Edges, FontWeight, Hsla, MouseButton, MouseDownEvent, PathBuilder,
-    Pixels, Point, SharedString, Size, TextAlign, TextRun, Window, canvas, div, fill, point, px,
-    rgb,
+    App, Bounds, Corners, Edges, FontWeight, Hsla, Modifiers, MouseButton, MouseDownEvent,
+    PathBuilder, Pixels, Point, SharedString, Size, TextAlign, TextRun, Window, canvas, div, fill,
+    point, px, rgb,
 };
 
 use crate::state::{TrafficKind, TrafficPulse};
@@ -497,13 +497,13 @@ pub fn render_switchboard_canvas(
     members: Vec<MemberSummary>,
     groups: Vec<GroupSummary>,
     pulses: Vec<TrafficPulse>,
-    selected_conv_id: Option<String>,
-    selected_group_id: Option<String>,
+    selected_conv_ids: HashSet<String>,
+    selected_group_ids: HashSet<String>,
     reduce_motion: bool,
     ui_scale: f32,
     now_ms: u64,
     height_px: f32,
-    on_hit: impl Fn(CanvasHit, &mut Window, &mut App) + 'static,
+    on_hit: impl Fn(CanvasHit, Modifiers, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let members_for_paint = members;
     let groups_for_paint = groups;
@@ -531,7 +531,7 @@ pub fn render_switchboard_canvas(
                     hit_test_switchboard(ev.position, layout, &pulses_for_hit, now_ms)
                 });
                 if let Some(target) = hit {
-                    on_hit(target, window, cx);
+                    on_hit(target, ev.modifiers, window, cx);
                 }
             },
         )
@@ -633,7 +633,7 @@ pub fn render_switchboard_canvas(
 
                     // 2. Architectural group cluster enclosures + machined corner brackets + inline tag.
                     for cl in &layout.clusters {
-                        let is_sel = selected_group_id.as_deref() == Some(cl.group_id.as_str());
+                        let is_sel = selected_group_ids.contains(cl.group_id.as_str());
                         let fill_c = ThemePalette::hsla(
                             if is_sel {
                                 palette.accent
@@ -941,8 +941,7 @@ pub fn render_switchboard_canvas(
                     // 6. Machined session nodes with telemetry rings, inner core pips & inline `@name` tags.
                     for n in &layout.nodes {
                         let status_hex = node_status_color(n, palette);
-                        let is_selected =
-                            selected_conv_id.as_deref() == Some(n.conversation_id.as_str());
+                        let is_selected = selected_conv_ids.contains(n.conversation_id.as_str());
                         let is_working = n.status == "active"
                             && n.attachment_state.eq_ignore_ascii_case("working");
                         if is_selected || is_working {
@@ -1028,7 +1027,7 @@ pub fn render_switchboard_canvas(
                     // 7. Paint cluster micro-tags LAST with an opaque background pill so traffic
                     //    arcs can NEVER cross over or obscure `@group` labels (`L2`/`M-6`).
                     for cl in &layout.clusters {
-                        let is_sel = selected_group_id.as_deref() == Some(cl.group_id.as_str());
+                        let is_sel = selected_group_ids.contains(cl.group_id.as_str());
                         let tag = format!("@{}", cl.name);
                         let pill_w = (tag.len() as f32 * cluster_font_px * 0.62 + 8.0)
                             .min((f32::from(cl.bounds.size.width) - 8.0).max(20.0));
