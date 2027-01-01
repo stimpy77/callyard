@@ -5090,3 +5090,892 @@ fn m4_alert_durable_recovery_live_recheck_idempotent_config_and_watch_snapshot_f
         "read_watch_snapshot_data must not mutate brb_runs state on read"
     );
 }
+
+#[test]
+#[allow(clippy::similar_names)]
+fn m4_owed_operator_nag_and_dismiss_end_to_end() {
+    let clock = Arc::new(ControllableClock::new(1_702_000_000, 10_000));
+    let store = Arc::new(Store::open_in_memory().expect("store"));
+    let broker = Broker::new(
+        Arc::clone(&store),
+        BrokerConfig {
+            dangerously_skip_guardrails: false,
+            operator_probe: Arc::new(MockProbe::new(&[1000])),
+            clock: clock.clone(),
+        },
+    )
+    .expect("broker");
+
+    // 1. Companion RPC allowlist permits `NagOwed` and `DismissOwed`.
+    assert!(callyard_daemon::auth::companion_rpc_allowed(
+        &RpcMethod::NagOwed {
+            short_id: "abc".to_string(),
+            recipient: None,
+        }
+    ));
+    assert!(callyard_daemon::auth::companion_rpc_allowed(
+        &RpcMethod::DismissOwed {
+            short_id: "abc".to_string(),
+            recipient: None,
+        }
+    ));
+
+    let (_alpha_conv, _alpha_att) =
+        register_and_join(&broker, 1000, 5101, "claude", "s-nag-a", "alpha", None);
+    let (beta_conv, _beta_att) =
+        register_and_join(&broker, 1000, 5102, "codex", "s-nag-b", "beta", None);
+    let (gamma_conv, gamma_att) =
+        register_and_join(&broker, 1000, 5103, "codex", "s-nag-c", "gamma", None);
+
+    // 2. Operator sends a multi-recipient Type-2 request to `@beta` and `@gamma`.
+    let (req_short, req_delivs) = match call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::Send {
+                msg_type: MessageType::Request,
+                recipients: vec!["@beta".to_string(), "@gamma".to_string()],
+                body: "please report status".to_string(),
+            },
+        ),
+    ) {
+        RpcResult::MessageSent {
+            short_id,
+            delivery_ids,
+            ..
+        } => (short_id, delivery_ids),
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(req_delivs.len(), 2);
+
+    // 3. Agent caller is strictly refused on BOTH `NagOwed` and `DismissOwed` (`NotOperatorTerminal`).
+    let agent_nag_err = agent_call_with_ticket(
+        &broker,
+        5101,
+        "claude",
+        "s-nag-a",
+        RpcMethod::NagOwed {
+            short_id: req_short.clone(),
+            recipient: Some("@beta".to_string()),
+        },
+        None,
+    )
+    .error
+    .expect("agent nag must fail");
+    assert_eq!(agent_nag_err.code, ErrorCode::NotOperatorTerminal);
+
+    let agent_dis_err = agent_call_with_ticket(
+        &broker,
+        5101,
+        "claude",
+        "s-nag-a",
+        RpcMethod::DismissOwed {
+            short_id: req_short.clone(),
+            recipient: Some("@beta".to_string()),
+        },
+        None,
+    )
+    .error
+    .expect("agent dismiss must fail");
+    assert_eq!(agent_dis_err.code, ErrorCode::NotOperatorTerminal);
+
+    // 4. Before delivery is accepted, `NagOwed` refuses (original request not yet accepted),
+    //    AND omitting recipient on a multi-recipient request refuses with disambiguation guidance.
+    let ambig_err = call_err(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::NagOwed {
+                short_id: req_short.clone(),
+                recipient: None,
+            },
+        ),
+    );
+    assert_eq!(ambig_err.code, ErrorCode::BadRequest);
+    assert!(
+        ambig_err.message.contains("multiple open recipients"),
+        "expected disambiguation message, got: {}",
+        ambig_err.message
+    );
+
+    let unaccepted_err = call_err(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::NagOwed {
+                short_id: format!("#{req_short}"),
+                recipient: Some("@beta".to_string()),
+            },
+        ),
+    );
+    assert_eq!(unaccepted_err.code, ErrorCode::BadRequest);
+    assert!(
+        unaccepted_err.message.contains("not been accepted yet"),
+        "got: {}",
+        unaccepted_err.message
+    );
+
+    // 5. Accept both original deliveries (clock does NOT advance to 1800s).
+    for i in 0..2 {
+        let c = store
+            .claim_next_delivery("w", broker.daemon_gen(), clock.now_secs(), None)
+            .expect("claim")
+            .expect("delivery");
+        let aid = format!("att-orig-{i}");
+        store
+            .commit_attempting(
+                &c.delivery_id,
+                "w",
+                broker.daemon_gen(),
+                c.expected_attachment_gen,
+                &aid,
+                "sha-orig",
+                clock.now_secs(),
+            )
+            .expect("attempting");
+        store
+            .record_attempt_accepted(&c.delivery_id, &aid, None, clock.now_secs())
+            .expect("accepted");
+    }
+
+    // 6. Operator immediately nags `@beta` (by conversation ID, as Companion does) BEFORE
+    //    `owed_reminder_secs` elapses, AND replaying the same `op_id` is idempotent!
+    let nag1_req = RpcRequest::new(
+        Some("op-nag-1".to_string()),
+        CallerClaim::default(),
+        RpcMethod::NagOwed {
+            short_id: req_short.clone(),
+            recipient: Some(beta_conv.clone()),
+        },
+    );
+    let nag1_res = call_ok(&broker, SocketChannel::Broker, 1000, &nag1_req);
+    let nag1_replay = call_ok(&broker, SocketChannel::Broker, 1000, &nag1_req);
+    assert_eq!(nag1_res, nag1_replay, "op_id replay of NagOwed must be idempotent");
+    let (rem1_short, rem1_msg_id) = match nag1_res {
+        RpcResult::OwedNagged {
+            parent_short_id,
+            reminder_short_id,
+            reminder_msg_id,
+            recipient_name,
+            held,
+        } => {
+            assert_eq!(parent_short_id, req_short);
+            assert_eq!(recipient_name, "beta");
+            assert!(!held);
+            (reminder_short_id, reminder_msg_id)
+        }
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    // 7. Duplicate nag while reminder is still queued is refused!
+    let dup_err = call_err(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::NagOwed {
+                short_id: req_short.clone(),
+                recipient: Some("@beta".to_string()),
+            },
+        ),
+    );
+    assert_eq!(dup_err.code, ErrorCode::BadRequest);
+    assert!(
+        dup_err.message.contains(&rem1_short) && dup_err.message.contains("already queued"),
+        "got: {}",
+        dup_err.message
+    );
+
+    // 8. Deliver & accept the first nag reminder (`callyard operator`, NOT `@operator`),
+    //    then re-nagging `@beta` while `@beta` is in DND succeeds with `held = true`!
+    let rem_claim = store
+        .claim_next_delivery("w", broker.daemon_gen(), clock.now_secs(), None)
+        .expect("claim rem1")
+        .expect("rem1 queued");
+    assert_eq!(rem_claim.msg_id, rem1_msg_id);
+    assert!(
+        rem_claim.body.contains("callyard operator") && !rem_claim.body.contains("@operator"),
+        "operator reminder body should say `callyard operator`, got: {}",
+        rem_claim.body
+    );
+    store
+        .commit_attempting(
+            &rem_claim.delivery_id,
+            "w",
+            broker.daemon_gen(),
+            rem_claim.expected_attachment_gen,
+            "att-rem1",
+            "sha-rem1",
+            clock.now_secs(),
+        )
+        .expect("attempt rem1");
+    store
+        .record_attempt_accepted(&rem_claim.delivery_id, "att-rem1", None, clock.now_secs())
+        .expect("accept rem1");
+
+    let _ = call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::SetDnd {
+                for_member: Some("beta".to_string()),
+                duration_secs: Some(600),
+                indefinite: false,
+                off: false,
+            },
+        ),
+    );
+    let rem2_short = match call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::NagOwed {
+                short_id: req_short.clone(),
+                recipient: Some("@beta".to_string()),
+            },
+        ),
+    ) {
+        RpcResult::OwedNagged {
+            reminder_short_id,
+            held,
+            ..
+        } => {
+            assert!(held, "nag during DND must be held");
+            reminder_short_id
+        }
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    // 9. Dismiss `@beta`'s obligation ONLY -> drops the queued held reminder `rem2_short`,
+    //    closes `@beta` as `closed_unreplied` (`dismissed_by_operator`), while `@gamma` remains open,
+    //    and replaying the same `op_id` is idempotent!
+    let dis_beta_req = RpcRequest::new(
+        Some("op-dis-beta".to_string()),
+        CallerClaim::default(),
+        RpcMethod::DismissOwed {
+            short_id: req_short.clone(),
+            recipient: Some(beta_conv.clone()),
+        },
+    );
+    let dis_beta_res = call_ok(&broker, SocketChannel::Broker, 1000, &dis_beta_req);
+    let dis_beta_replay = call_ok(&broker, SocketChannel::Broker, 1000, &dis_beta_req);
+    assert_eq!(
+        dis_beta_res, dis_beta_replay,
+        "op_id replay of DismissOwed must be idempotent"
+    );
+    match dis_beta_res {
+        RpcResult::OwedDismissed {
+            short_id,
+            dismissed_count,
+            in_flight_reminders,
+        } => {
+            assert_eq!(short_id, req_short);
+            assert_eq!(dismissed_count, 1);
+            assert_eq!(in_flight_reminders, 0);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // Verify `rem2_short` was dropped when `@beta`'s obligation was dismissed.
+    match call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::Show {
+                short_id: rem2_short,
+            },
+        ),
+    ) {
+        RpcResult::ShownMessage { deliveries, .. } => {
+            let deliveries = deliveries.expect("operator show includes deliveries");
+            assert_eq!(deliveries.len(), 1);
+            assert_eq!(deliveries[0].status, DeliveryStatus::Dropped);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // Repeat dismiss on `@beta` is idempotent (`dismissed_count == 0`).
+    match call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::DismissOwed {
+                short_id: req_short.clone(),
+                recipient: Some("@beta".to_string()),
+            },
+        ),
+    ) {
+        RpcResult::OwedDismissed {
+            dismissed_count, ..
+        } => assert_eq!(dismissed_count, 0),
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // Open list now has ONLY `@gamma`; `--all` shows `@beta` as `closed_unreplied` (`dismissed_by_operator`).
+    let open_after_beta = match call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::ListOwed {
+                include_closed: false,
+            },
+        ),
+    ) {
+        RpcResult::OwedList { items, .. } => items,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(open_after_beta.len(), 1);
+    assert_eq!(open_after_beta[0].recipient_conv_id, gamma_conv);
+
+    let all_after_beta = match call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::ListOwed {
+                include_closed: true,
+            },
+        ),
+    ) {
+        RpcResult::OwedList { items, .. } => items,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let beta_row = all_after_beta
+        .iter()
+        .find(|o| o.recipient_conv_id == beta_conv)
+        .expect("beta in --all");
+    assert_eq!(beta_row.state, OwedObligationState::ClosedUnreplied);
+    assert_eq!(
+        beta_row.closed_reason.as_deref(),
+        Some("dismissed_by_operator")
+    );
+
+    // 10. Dismiss remaining obligation with `recipient: None` clears `open_owed` completely!
+    match call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::DismissOwed {
+                short_id: format!("#{req_short}"),
+                recipient: None,
+            },
+        ),
+    ) {
+        RpcResult::OwedDismissed {
+            dismissed_count, ..
+        } => assert_eq!(dismissed_count, 1),
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    let snap = match call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(None, CallerClaim::default(), RpcMethod::WatchSnapshot),
+    ) {
+        RpcResult::WatchSnapshot(s) => s,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert!(
+        snap.open_owed.is_empty(),
+        "WatchSnapshot.open_owed must be empty after dismissing all obligations"
+    );
+
+    // 11. Cover edge cases identified in cross-vendor review:
+    //     (a) Nag read via `callyard inbox` (`M1`) does NOT block re-nagging!
+    //     (b) Reply arriving while a nag is queued drops the nag (`H2`).
+    //     (c) Dismiss while a reminder is `attempting` reports `in_flight_reminders == 1` (`L1`)
+    //         and a subsequent retryable failure is NOT redelivered (`drop_if_stale_owed_reminder_tx`).
+    //     (d) Nag refusal for `waiting_approval`, `unknown`/uncertain, offline, and paused yard (`held = true`).
+    let req2_short = match call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::Send {
+                msg_type: MessageType::Request,
+                recipients: vec!["@gamma".to_string()],
+                body: "edge cases request".to_string(),
+            },
+        ),
+    ) {
+        RpcResult::MessageSent { short_id, .. } => short_id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let c2 = store
+        .claim_next_delivery("w", broker.daemon_gen(), clock.now_secs(), None)
+        .expect("claim req2")
+        .expect("req2");
+    store
+        .commit_attempting(
+            &c2.delivery_id,
+            "w",
+            broker.daemon_gen(),
+            c2.expected_attachment_gen,
+            "att-req2",
+            "sha-req2",
+            clock.now_secs(),
+        )
+        .expect("attempt req2");
+    store
+        .record_attempt_accepted(&c2.delivery_id, "att-req2", None, clock.now_secs())
+        .expect("accept req2");
+
+    // (a) Nag `@gamma`, then `@gamma` reads the reminder via `callyard inbox` -> re-nag MUST succeed!
+    let _ = call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::NagOwed {
+                short_id: req2_short.clone(),
+                recipient: Some("@gamma".to_string()),
+            },
+        ),
+    );
+    let _ = agent_call_with_ticket(
+        &broker,
+        5103,
+        "codex",
+        "s-nag-c",
+        RpcMethod::Inbox { cursor: None },
+        None,
+    )
+    .ok
+    .expect("gamma inbox fetch");
+    let renag_after_inbox = call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::NagOwed {
+                short_id: req2_short.clone(),
+                recipient: Some("@gamma".to_string()),
+            },
+        ),
+    );
+    let renag_short = match renag_after_inbox {
+        RpcResult::OwedNagged {
+            reminder_short_id,
+            held,
+            ..
+        } => {
+            assert!(!held);
+            reminder_short_id
+        }
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    // (b) `@gamma` replies to `req2_short` -> queued `renag_short` is dropped by `commit_attempting`
+    //     and further nagging is refused (`no open obligation`)!
+    let _ = agent_call_with_ticket(
+        &broker,
+        5103,
+        "codex",
+        "s-nag-c",
+        RpcMethod::Reply {
+            target_short_id: req2_short.clone(),
+            body: "replied!".to_string(),
+            note: None,
+            extra_recipients: Vec::new(),
+        },
+        None,
+    )
+    .ok
+    .expect("gamma reply");
+    let stale_claim = store
+        .claim_next_delivery("w", broker.daemon_gen(), clock.now_secs(), None)
+        .expect("claim stale")
+        .expect("renag claimed");
+    let committed = store
+        .commit_attempting(
+            &stale_claim.delivery_id,
+            "w",
+            broker.daemon_gen(),
+            stale_claim.expected_attachment_gen,
+            "att-stale-renag",
+            "sha-stale",
+            clock.now_secs(),
+        )
+        .expect("commit stale");
+    assert!(
+        !committed,
+        "reply arriving after nag MUST cause commit_attempting to drop the stale nag"
+    );
+    let _ = renag_short;
+    let nag_replied_err = call_err(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::NagOwed {
+                short_id: req2_short,
+                recipient: Some("@gamma".to_string()),
+            },
+        ),
+    );
+    assert_eq!(nag_replied_err.code, ErrorCode::BadRequest);
+
+    // (c) Dismiss while reminder is `attempting` reports `in_flight_reminders == 1`, and a
+    //     retryable failure on that reminder is NOT redelivered!
+    let req3_short = match call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::Send {
+                msg_type: MessageType::Request,
+                recipients: vec!["@gamma".to_string()],
+                body: "in-flight dismiss check".to_string(),
+            },
+        ),
+    ) {
+        RpcResult::MessageSent { short_id, .. } => short_id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let c3 = store
+        .claim_next_delivery("w", broker.daemon_gen(), clock.now_secs(), None)
+        .expect("claim req3")
+        .expect("req3");
+    store
+        .commit_attempting(
+            &c3.delivery_id,
+            "w",
+            broker.daemon_gen(),
+            c3.expected_attachment_gen,
+            "att-req3",
+            "sha-req3",
+            clock.now_secs(),
+        )
+        .expect("attempt req3");
+    store
+        .record_attempt_accepted(&c3.delivery_id, "att-req3", None, clock.now_secs())
+        .expect("accept req3");
+    let _ = call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::NagOwed {
+                short_id: req3_short.clone(),
+                recipient: Some("@gamma".to_string()),
+            },
+        ),
+    );
+    let rem3_claim = store
+        .claim_next_delivery("w", broker.daemon_gen(), clock.now_secs(), None)
+        .expect("claim rem3")
+        .expect("rem3");
+    assert!(
+        store
+            .commit_attempting(
+                &rem3_claim.delivery_id,
+                "w",
+                broker.daemon_gen(),
+                rem3_claim.expected_attachment_gen,
+                "att-rem3",
+                "sha-rem3",
+                clock.now_secs(),
+            )
+            .expect("commit rem3")
+    );
+    match call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::DismissOwed {
+                short_id: req3_short,
+                recipient: Some("@gamma".to_string()),
+            },
+        ),
+    ) {
+        RpcResult::OwedDismissed {
+            dismissed_count,
+            in_flight_reminders,
+            ..
+        } => {
+            assert_eq!(dismissed_count, 1);
+            assert_eq!(
+                in_flight_reminders, 1,
+                "dismiss while reminder is attempting must report in_flight_reminders == 1"
+            );
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    store
+        .record_attempt_retryable(
+            &rem3_claim.delivery_id,
+            "att-rem3",
+            "transient error",
+            clock.now_secs(),
+            clock.now_secs(),
+        )
+        .expect("retryable failure");
+    let rem3_retry = store
+        .claim_next_delivery("w", broker.daemon_gen(), clock.now_secs() + 1, None)
+        .expect("claim retry")
+        .expect("retry claimed");
+    assert!(
+        !store
+            .commit_attempting(
+                &rem3_retry.delivery_id,
+                "w",
+                broker.daemon_gen(),
+                rem3_retry.expected_attachment_gen,
+                "att-rem3-2",
+                "sha-rem3-2",
+                clock.now_secs() + 1,
+            )
+            .expect("retry commit"),
+        "retry of in-flight reminder after dismiss MUST be dropped and never redelivered!"
+    );
+
+    // (d) Refusal for `waiting_approval`, `unknown`, paused yard (`held = true`), and offline recipient.
+    let req4_short = match call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::Send {
+                msg_type: MessageType::Request,
+                recipients: vec!["@gamma".to_string()],
+                body: "waiting approval + pause + offline".to_string(),
+            },
+        ),
+    ) {
+        RpcResult::MessageSent { short_id, .. } => short_id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let c4 = store
+        .claim_next_delivery("w", broker.daemon_gen(), clock.now_secs() + 2, None)
+        .expect("claim req4")
+        .expect("req4");
+    store
+        .commit_attempting(
+            &c4.delivery_id,
+            "w",
+            broker.daemon_gen(),
+            c4.expected_attachment_gen,
+            "att-req4",
+            "sha-req4",
+            clock.now_secs() + 2,
+        )
+        .expect("attempt req4");
+    store
+        .record_attempt_accepted(&c4.delivery_id, "att-req4", None, clock.now_secs() + 2)
+        .expect("accept req4");
+    // Set gamma attachment to `waiting_approval` -> Nag refused!
+    store
+        .update_attachment_state_and_arm_reminders(&gamma_att, "waiting_approval", clock.now_secs() + 2)
+        .expect("set waiting_approval");
+    let wa_err = call_err(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::NagOwed {
+                short_id: req4_short.clone(),
+                recipient: Some("@gamma".to_string()),
+            },
+        ),
+    );
+    assert!(
+        wa_err.message.contains("waiting for tool approval"),
+        "got: {}",
+        wa_err.message
+    );
+    store
+        .update_attachment_state_and_arm_reminders(&gamma_att, "idle", clock.now_secs() + 3)
+        .expect("clear waiting_approval");
+
+    // Pause yard -> Nag succeeds with `held = true`!
+    let _ = call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::Pause {
+                reason: Some("test pause".to_string()),
+                confirmation_id: None,
+            },
+        ),
+    );
+    match call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::NagOwed {
+                short_id: req4_short.clone(),
+                recipient: Some("@gamma".to_string()),
+            },
+        ),
+    ) {
+        RpcResult::OwedNagged { held, .. } => assert!(held, "nag during yard pause must be held"),
+        other => panic!("unexpected: {other:?}"),
+    }
+    let _ = call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::Resume {
+                drop_held: true,
+                include_dnd: false,
+                confirmation_id: None,
+            },
+        ),
+    );
+
+    // Offline recipient -> Nag refused!
+    let _ = call_ok(
+        &broker,
+        SocketChannel::Hook,
+        5103,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::SessionEnd {
+                harness: "codex".to_string(),
+                native_session_id: "s-nag-c".to_string(),
+                reason: "exit".to_string(),
+                root_pid: 5103,
+                agent_id: None,
+            },
+        ),
+    );
+    let off_err = call_err(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::NagOwed {
+                short_id: req4_short,
+                recipient: Some("@gamma".to_string()),
+            },
+        ),
+    );
+    assert!(
+        off_err.message.contains("offline"),
+        "expected offline refusal, got: {}",
+        off_err.message
+    );
+
+    // `unknown` / uncertain original delivery -> Nag refused (`H3`)!
+    let req5_short = match call_ok(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::Send {
+                msg_type: MessageType::Request,
+                recipients: vec!["@alpha".to_string()],
+                body: "unknown original delivery check".to_string(),
+            },
+        ),
+    ) {
+        RpcResult::MessageSent { short_id, .. } => short_id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let c5 = store
+        .claim_next_delivery("w", broker.daemon_gen(), clock.now_secs() + 4, None)
+        .expect("claim req5")
+        .expect("req5");
+    store
+        .commit_attempting(
+            &c5.delivery_id,
+            "w",
+            broker.daemon_gen(),
+            c5.expected_attachment_gen,
+            "att-req5",
+            "sha-req5",
+            clock.now_secs() + 4,
+        )
+        .expect("attempt req5");
+    store
+        .record_attempt_unknown(
+            &c5.delivery_id,
+            "att-req5",
+            "crash mid-handoff",
+            clock.now_secs() + 4,
+        )
+        .expect("unknown req5");
+    let unk_err = call_err(
+        &broker,
+        SocketChannel::Broker,
+        1000,
+        &RpcRequest::new(
+            None,
+            CallerClaim::default(),
+            RpcMethod::NagOwed {
+                short_id: req5_short,
+                recipient: Some("@alpha".to_string()),
+            },
+        ),
+    );
+    assert!(
+        unk_err.message.contains("unknown"),
+        "expected unknown refusal, got: {}",
+        unk_err.message
+    );
+}

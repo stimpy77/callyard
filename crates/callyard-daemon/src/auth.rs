@@ -191,6 +191,8 @@ pub const fn companion_rpc_allowed(method: &RpcMethod) -> bool {
             | RpcMethod::SetQuietHours { .. }
             | RpcMethod::SetAlertConfig { .. }
             | RpcMethod::DismissAlert { .. }
+            | RpcMethod::NagOwed { .. }
+            | RpcMethod::DismissOwed { .. }
             | RpcMethod::MarkOperatorReplyRead { .. }
             | RpcMethod::FocusMember { .. }
             | RpcMethod::FocusAlert { .. }

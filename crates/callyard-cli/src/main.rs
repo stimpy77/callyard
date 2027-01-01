@@ -583,8 +583,10 @@ mutually exclusive with `callyard brb --cancel`."
         #[arg(long)]
         json: bool,
     },
-    /// List open Type-2 requests awaiting replies (per-principal ACL scoped) (Milestone M4).
+    /// List open Type-2 requests awaiting replies, or nag/dismiss an open obligation (Milestone M4).
     Owed {
+        #[command(subcommand)]
+        action: Option<OwedAction>,
         /// Include historical replied and closed-unreplied Type-2 obligations.
         #[arg(long)]
         all: bool,
@@ -787,6 +789,32 @@ pub(crate) enum TelemetryAction {
         /// Confirmed out-of-band confirmation ID (required in `standard` mode).
         #[arg(long = "confirmation-id")]
         confirmation_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum OwedAction {
+    /// Immediately send a reminder ("nag") for an open Type-2 request obligation (operator-only).
+    Nag {
+        /// Request short ID (with or without leading `#`) or full message ID.
+        id: String,
+        /// Optional target recipient (`@member`, `member`, or conversation ID) when multiple peers owe this request.
+        recipient: Option<String>,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Durably dismiss an open Type-2 request obligation as closed-unreplied (operator-only).
+    /// Closes the reply obligation without recalling an already-delivered or pending original request.
+    #[command(alias = "close")]
+    Dismiss {
+        /// Request short ID (with or without leading `#`) or full message ID.
+        id: String,
+        /// Optional target recipient (`@member`, `member`, or conversation ID); if omitted, dismisses all open obligations on this request.
+        recipient: Option<String>,
+        /// Output structured JSON.
         #[arg(long)]
         json: bool,
     },
@@ -1678,6 +1706,36 @@ pub(crate) fn format_rpc_result(res: &RpcResult) -> String {
             "owed reminders fired: {fired_count} ({})",
             reminder_msg_ids.join(", ")
         ),
+        RpcResult::OwedNagged {
+            parent_short_id,
+            reminder_short_id,
+            recipient_name,
+            held,
+            ..
+        } => {
+            if *held {
+                format!(
+                    "nagged @{recipient_name} for #{parent_short_id} (reminder #{reminder_short_id}, held by pause/DND)"
+                )
+            } else {
+                format!("nagged @{recipient_name} for #{parent_short_id} (reminder #{reminder_short_id})")
+            }
+        }
+        RpcResult::OwedDismissed {
+            short_id,
+            dismissed_count,
+            in_flight_reminders,
+        } => {
+            if *dismissed_count == 0 {
+                format!("owed #{short_id}: already closed (dismissed=0)")
+            } else if *in_flight_reminders > 0 {
+                format!(
+                    "owed #{short_id}: dismissed ({dismissed_count}; {in_flight_reminders} reminder already in flight could not be recalled)"
+                )
+            } else {
+                format!("owed #{short_id}: dismissed ({dismissed_count})")
+            }
+        }
         RpcResult::AttachmentStateUpdated {
             conversation_id,
             attachment_id,
@@ -2538,14 +2596,42 @@ fn run(cli: &Cli, stdout: &mut impl Write) -> ExitCode {
             let (mutating, method) = parse_quiet_hours_args(spec.as_deref(), *tz_offset_mins);
             execute_rpc_jsonable(mutating, method, *json, stdout)
         }
-        Command::Owed { all, json } => execute_rpc_jsonable(
-            false,
-            RpcMethod::ListOwed {
-                include_closed: *all,
-            },
-            *json,
-            stdout,
-        ),
+        Command::Owed { action, all, json } => match action {
+            None => execute_rpc_jsonable(
+                false,
+                RpcMethod::ListOwed {
+                    include_closed: *all,
+                },
+                *json,
+                stdout,
+            ),
+            Some(OwedAction::Nag {
+                id,
+                recipient,
+                json: sub_json,
+            }) => execute_rpc_jsonable(
+                true,
+                RpcMethod::NagOwed {
+                    short_id: id.clone(),
+                    recipient: recipient.clone(),
+                },
+                *json || *sub_json,
+                stdout,
+            ),
+            Some(OwedAction::Dismiss {
+                id,
+                recipient,
+                json: sub_json,
+            }) => execute_rpc_jsonable(
+                true,
+                RpcMethod::DismissOwed {
+                    short_id: id.clone(),
+                    recipient: recipient.clone(),
+                },
+                *json || *sub_json,
+                stdout,
+            ),
+        },
         Command::Watch {
             once,
             width,
@@ -5440,12 +5526,24 @@ pub(crate) fn parse_agent_cli_to_rpc(argv: &[String]) -> Result<(bool, RpcMethod
             tz_offset_mins,
             json: _,
         } => Ok(parse_quiet_hours_args(spec.as_deref(), tz_offset_mins)),
-        Command::Owed { all, json: _ } => Ok((
-            false,
-            RpcMethod::ListOwed {
-                include_closed: all,
-            },
-        )),
+        Command::Owed {
+            action,
+            all,
+            json: _,
+        } => {
+            if action.is_some() {
+                return Err(
+                    "`owed nag` and `owed dismiss` are strictly operator-only and cannot be invoked by agents"
+                        .to_string(),
+                );
+            }
+            Ok((
+                false,
+                RpcMethod::ListOwed {
+                    include_closed: all,
+                },
+            ))
+        }
         _ => Err(format!(
             "callyard subcommand `{}` cannot be invoked via agent hook relay",
             argv[0]
@@ -6013,5 +6111,112 @@ mod tests {
         assert!(configure_applications_launcher_at(&apps_dir, true, &bundle).is_err());
         assert!(configure_applications_launcher_at(&apps_dir, false, &bundle).is_err());
         assert_eq!(std::fs::read_link(&created).expect("kept"), other_bundle);
+    }
+
+    #[test]
+    fn owed_nag_and_dismiss_cli_parsing_and_agent_relay_restrictions() {
+        // Default `owed` & `owed --all` still parse cleanly with `action: None`.
+        let c_list = parse_cli(["callyard", "owed", "--all"]).expect("owed --all");
+        match c_list.command {
+            Some(Command::Owed {
+                action: None,
+                all: true,
+                json: false,
+            }) => {}
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // `owed nag` and `owed dismiss` (plus `close` alias) parse cleanly.
+        let c_nag = parse_cli(["callyard", "owed", "nag", "#53d", "@backend", "--json"])
+            .expect("owed nag");
+        match c_nag.command {
+            Some(Command::Owed {
+                action:
+                    Some(OwedAction::Nag {
+                        id,
+                        recipient,
+                        json: true,
+                    }),
+                ..
+            }) => {
+                assert_eq!(id, "#53d");
+                assert_eq!(recipient.as_deref(), Some("@backend"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let c_dis = parse_cli(["callyard", "owed", "close", "53d"]).expect("owed close");
+        match c_dis.command {
+            Some(Command::Owed {
+                action:
+                    Some(OwedAction::Dismiss {
+                        id,
+                        recipient: None,
+                        json: false,
+                    }),
+                ..
+            }) => {
+                assert_eq!(id, "53d");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Agent hook relay permits read-only `owed` / `owed --all` and rejects `nag` / `dismiss`.
+        assert!(parse_agent_cli_to_rpc(&["owed".to_string()]).is_ok());
+        assert!(parse_agent_cli_to_rpc(&["owed".to_string(), "--all".to_string()]).is_ok());
+        assert!(
+            parse_agent_cli_to_rpc(&["owed".to_string(), "nag".to_string(), "53d".to_string()])
+                .is_err()
+        );
+        assert!(
+            parse_agent_cli_to_rpc(&[
+                "owed".to_string(),
+                "dismiss".to_string(),
+                "53d".to_string()
+            ])
+            .is_err()
+        );
+
+        // Result formatting sanity checks.
+        let s_nagged = format_rpc_result(&RpcResult::OwedNagged {
+            parent_short_id: "53d".to_string(),
+            reminder_short_id: "9ab".to_string(),
+            reminder_msg_id: "m1".to_string(),
+            recipient_name: "backend".to_string(),
+            held: false,
+        });
+        assert!(s_nagged.contains("@backend") && s_nagged.contains("#53d") && s_nagged.contains("#9ab"));
+        let s_held = format_rpc_result(&RpcResult::OwedNagged {
+            parent_short_id: "53d".to_string(),
+            reminder_short_id: "9ac".to_string(),
+            reminder_msg_id: "m2".to_string(),
+            recipient_name: "backend".to_string(),
+            held: true,
+        });
+        assert!(s_held.contains("held by pause/DND"));
+        assert!(
+            format_rpc_result(&RpcResult::OwedDismissed {
+                short_id: "53d".to_string(),
+                dismissed_count: 1,
+                in_flight_reminders: 0,
+            })
+            .contains("dismissed (1)")
+        );
+        assert!(
+            format_rpc_result(&RpcResult::OwedDismissed {
+                short_id: "53d".to_string(),
+                dismissed_count: 1,
+                in_flight_reminders: 1,
+            })
+            .contains("in flight")
+        );
+        assert!(
+            format_rpc_result(&RpcResult::OwedDismissed {
+                short_id: "53d".to_string(),
+                dismissed_count: 0,
+                in_flight_reminders: 0,
+            })
+            .contains("already closed")
+        );
     }
 }

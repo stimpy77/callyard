@@ -910,6 +910,18 @@ pub enum RpcMethod {
     DismissAlert {
         alert_id: String,
     },
+    /// Operator-only immediate manual reminder ("nag") for an open Type-2 request obligation.
+    NagOwed {
+        short_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipient: Option<String>,
+    },
+    /// Operator-only durable dismissal of an open Type-2 request obligation (`closed_unreplied`).
+    DismissOwed {
+        short_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipient: Option<String>,
+    },
     /// Marks a durable `operator_mailbox` reply as read and/or dismissed (`B5`, `I9`).
     MarkOperatorReplyRead {
         msg_id: String,
@@ -1524,6 +1536,19 @@ pub enum RpcResult {
     OwedRemindersFired {
         fired_count: usize,
         reminder_msg_ids: Vec<String>,
+    },
+    OwedNagged {
+        parent_short_id: String,
+        reminder_short_id: String,
+        reminder_msg_id: String,
+        recipient_name: String,
+        held: bool,
+    },
+    OwedDismissed {
+        short_id: String,
+        dismissed_count: usize,
+        #[serde(default)]
+        in_flight_reminders: usize,
     },
     AttachmentStateUpdated {
         conversation_id: String,

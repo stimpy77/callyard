@@ -3393,18 +3393,202 @@ impl CompanionView {
                     );
                 }
                 AttentionKind::OwedRequest(owed) => {
-                    let sid = owed.short_id.clone();
+                    let sid_nag = owed.short_id.clone();
+                    let recip_nag = owed.recipient_conv_id.clone();
+                    let sid_inspect = owed.short_id.clone();
+                    let sid_dismiss = owed.short_id.clone();
+                    let recip_dismiss = owed.recipient_conv_id.clone();
+                    let recip_label = owed.recipient_name.clone();
+                    let supports_owed_actions = self
+                        .state
+                        .capabilities
+                        .iter()
+                        .any(|c| c == "owed_actions_v1");
+                    let action_key = (owed.short_id.clone(), owed.recipient_conv_id.clone());
+                    let action_busy = self.state.owed_actions_in_flight.contains(&action_key);
+                    let can_nag = owed.delivery_status == callyard_protocol::DeliveryStatus::Accepted;
+                    if supports_owed_actions {
+                        let busy_key = action_key.clone();
+                        actions = actions.child(
+                            Button::new(SharedString::from(format!("btn-attn-nag-owed-{idx}")))
+                                .accessibility_id(SharedString::from(format!(
+                                    "btn-attn-nag-owed-{idx}"
+                                )))
+                                .accessibility_label(SharedString::from(format!(
+                                    "Nag @{} for request #{}",
+                                    recip_label, owed.short_id
+                                )))
+                                .primary()
+                                .xsmall()
+                                .compact()
+                                .disabled(disabled_row || action_busy || !can_nag)
+                                .label("Nag")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.state.owed_actions_in_flight.insert(busy_key.clone()) {
+                                        return;
+                                    }
+                                    cx.notify();
+                                    let client = this.client.clone();
+                                    let stream_h = this.stream_handle.clone();
+                                    let sid = sid_nag.clone();
+                                    let recip = recip_nag.clone();
+                                    let done_key = busy_key.clone();
+                                    cx.spawn(async move |weak, cx| {
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                client.nag_owed(sid.clone(), Some(recip))
+                                            })
+                                            .await;
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.state.owed_actions_in_flight.remove(&done_key);
+                                            match res {
+                                                Ok(RpcResult::OwedNagged {
+                                                    parent_short_id,
+                                                    reminder_short_id,
+                                                    recipient_name,
+                                                    held,
+                                                    ..
+                                                }) => {
+                                                    this.state.notice = Some(ActionNotice {
+                                                        level: if held {
+                                                            NoticeLevel::Warning
+                                                        } else {
+                                                            NoticeLevel::Info
+                                                        },
+                                                        message: if held {
+                                                            format!(
+                                                                "Nagged @{recipient_name} for #{parent_short_id} (#{reminder_short_id}, held by pause/DND)"
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "Nagged @{recipient_name} for #{parent_short_id} (#{reminder_short_id})"
+                                                            )
+                                                        },
+                                                        copyable_cmd: None,
+                                                    });
+                                                }
+                                                Ok(_) => {}
+                                                Err(err) => {
+                                                    this.state.notice = Some(ActionNotice {
+                                                        level: NoticeLevel::Warning,
+                                                        message: format!(
+                                                            "Nag failed: {}",
+                                                            err.display_message()
+                                                        ),
+                                                        copyable_cmd: None,
+                                                    });
+                                                }
+                                            }
+                                            if let Some(ref h) = stream_h {
+                                                h.request_refresh();
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                })),
+                        );
+                    }
                     actions = actions.child(
                         Button::new(SharedString::from(format!("btn-attn-inspect-owed-{idx}")))
+                            .accessibility_id(SharedString::from(format!(
+                                "btn-attn-inspect-owed-{idx}"
+                            )))
+                            .accessibility_label(SharedString::from(format!(
+                                "Inspect owed request #{} for @{}",
+                                owed.short_id, recip_label
+                            )))
                             .outline()
                             .xsmall()
                             .compact()
                             .disabled(disabled_row)
                             .label("Inspect")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.inspect_message(&sid, cx);
+                                this.inspect_message(&sid_inspect, cx);
                             })),
                     );
+                    if supports_owed_actions {
+                        let busy_key = action_key;
+                        actions = actions.child(
+                            Button::new(SharedString::from(format!("btn-attn-dismiss-owed-{idx}")))
+                                .accessibility_id(SharedString::from(format!(
+                                    "btn-attn-dismiss-owed-{idx}"
+                                )))
+                                .accessibility_label(SharedString::from(format!(
+                                    "Dismiss owed request #{} for @{}",
+                                    owed.short_id, recip_label
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .compact()
+                                .disabled(disabled_row || action_busy)
+                                .label("×")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.state.owed_actions_in_flight.insert(busy_key.clone()) {
+                                        return;
+                                    }
+                                    cx.notify();
+                                    let client = this.client.clone();
+                                    let stream_h = this.stream_handle.clone();
+                                    let sid = sid_dismiss.clone();
+                                    let recip = recip_dismiss.clone();
+                                    let done_key = busy_key.clone();
+                                    cx.spawn(async move |weak, cx| {
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                client.dismiss_owed(sid.clone(), Some(recip))
+                                            })
+                                            .await;
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.state.owed_actions_in_flight.remove(&done_key);
+                                            match res {
+                                                Ok(RpcResult::OwedDismissed {
+                                                    short_id,
+                                                    dismissed_count,
+                                                    in_flight_reminders,
+                                                }) => {
+                                                    this.state.notice = Some(ActionNotice {
+                                                        level: if in_flight_reminders > 0 {
+                                                            NoticeLevel::Warning
+                                                        } else {
+                                                            NoticeLevel::Info
+                                                        },
+                                                        message: if dismissed_count == 0 {
+                                                            format!("Owed #{short_id} already closed")
+                                                        } else if in_flight_reminders > 0 {
+                                                            format!(
+                                                                "Dismissed owed #{short_id} ({in_flight_reminders} reminder in flight could not be recalled)"
+                                                            )
+                                                        } else {
+                                                            format!("Dismissed owed #{short_id}")
+                                                        },
+                                                        copyable_cmd: None,
+                                                    });
+                                                }
+                                                Ok(_) => {}
+                                                Err(err) => {
+                                                    this.state.notice = Some(ActionNotice {
+                                                        level: NoticeLevel::Error,
+                                                        message: format!(
+                                                            "Dismiss failed: {}",
+                                                            err.display_message()
+                                                        ),
+                                                        copyable_cmd: None,
+                                                    });
+                                                }
+                                            }
+                                            if let Some(ref h) = stream_h {
+                                                h.request_refresh();
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                })),
+                        );
+                    }
                 }
                 AttentionKind::BrbDecision { run_id, .. } => {
                     let rid = run_id.clone();

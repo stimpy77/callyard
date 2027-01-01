@@ -225,6 +225,8 @@ impl WatchState {
                     | "message_sent"
                     | "message_replied"
                     | "owed_reminder_enqueued"
+                    | "owed_nagged"
+                    | "owed_dismissed"
                     | "alert_sent"
                     | "alert_queued"
                     | "alert_delivery_completed"

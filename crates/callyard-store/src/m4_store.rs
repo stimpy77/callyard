@@ -108,6 +108,29 @@ pub struct FiredOwedReminder {
     pub recipient_name: String,
 }
 
+/// Outcome of an operator-initiated immediate owed reminder ("nag").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NaggedOwedResult {
+    pub parent_msg_id: String,
+    pub parent_short_id: String,
+    pub reminder_msg_id: String,
+    pub reminder_short_id: String,
+    pub recipient_conv_id: String,
+    pub recipient_epoch: i64,
+    pub recipient_name: String,
+    pub held: bool,
+}
+
+/// Outcome of an operator-initiated dismissal of one or more open owed obligations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DismissedOwedResult {
+    pub parent_msg_id: String,
+    pub short_id: String,
+    pub dismissed_count: usize,
+    pub dismissed_recipients: Vec<String>,
+    pub in_flight_reminders: usize,
+}
+
 /// Stored alert configuration (`meta` keys added in V4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlertConfig {
@@ -1119,7 +1142,7 @@ impl Store {
     /// - parent message has expired,
     /// - a Type-3 reply from this recipient already exists (rechecked immediately before enqueue!),
     /// - a reminder was already scheduled (`reminder_sent_at IS NOT NULL`).
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
     pub fn fire_due_owed_reminders(&self, now: i64) -> Result<Vec<FiredOwedReminder>, StoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1138,7 +1161,7 @@ impl Store {
         }
 
         let mut stmt = tx.prepare(
-            "SELECT o.msg_id, pm.short_id, pm.sender_name,
+            "SELECT o.msg_id, pm.short_id, pm.sender_conv_id, pm.sender_name,
                     o.recipient_conv_id, o.recipient_epoch, mem.name
              FROM request_obligations o
              JOIN messages pm ON pm.msg_id = o.msg_id
@@ -1175,7 +1198,7 @@ impl Store {
                )
              ORDER BY o.reminder_due_at ASC, o.created_at ASC",
         )?;
-        let candidates: Vec<(String, String, String, String, i64, String)> = stmt
+        let candidates: Vec<(String, String, Option<String>, String, String, i64, String)> = stmt
             .query_map([now], |r| {
                 Ok((
                     r.get(0)?,
@@ -1184,6 +1207,7 @@ impl Store {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1200,13 +1224,25 @@ impl Store {
             })?;
 
         let mut fired = Vec::new();
-        for (parent_msg_id, parent_short_id, sender_name, recip_conv_id, recip_epoch, recip_name) in
-            candidates
+        for (
+            parent_msg_id,
+            parent_short_id,
+            sender_conv_id,
+            sender_name,
+            recip_conv_id,
+            recip_epoch,
+            recip_name,
+        ) in candidates
         {
             let rem_msg_id = Uuid::now_v7().to_string();
             let rem_short_id = allocate_short_id_tx(&tx, "message", &rem_msg_id, now)?;
+            let sender_display = if sender_conv_id.is_none() {
+                "callyard operator".to_string()
+            } else {
+                format!("@{sender_name}")
+            };
             let body = format!(
-                "Reminder: request #{parent_short_id} from @{sender_name} is still awaiting your reply (`callyard reply {parent_short_id} ...`)."
+                "Reminder: request #{parent_short_id} from {sender_display} is still awaiting your reply (`callyard reply {parent_short_id} ...`)."
             );
             let body_sha = sha256_hex(body.as_bytes());
             let recip_json = serde_json::to_string(&[&recip_name])?;
@@ -1281,6 +1317,494 @@ impl Store {
 
         tx.commit()?;
         Ok(fired)
+    }
+
+    /// Operator-initiated immediate reminder ("nag") for an open Type-2 request obligation.
+    ///
+    /// Unlike the automatic background timer (`fire_due_owed_reminders`), this fires immediately
+    /// before `owed_reminder_secs` elapses and allows re-nagging after a previous reminder has
+    /// already been accepted/completed or read via `callyard inbox`. It supersedes the automatic
+    /// single-reminder timer (`reminder_due_at = NULL`) and strictly preserves:
+    /// - multi-recipient disambiguation (`InvalidState` / `BadRequest` when omitted and >1 open recipients owe `#id`),
+    /// - `H2`/`H3` safety (refuses if already replied, offline, waiting for tool approval,
+    ///   original delivery not yet `accepted`, or original delivery `unknown`),
+    /// - at-most-one queued/in-flight reminder per obligation so `o.reminder_msg_id` stays exact,
+    /// - `callyard pause` and per-member `dnd` holds (`held_paused` / `held_dnd` on `peer` lane).
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    pub fn nag_owed_obligation_tx(
+        tx: &Transaction<'_>,
+        short_id_or_msg_id: &str,
+        recipient_filter: Option<&str>,
+        now: i64,
+    ) -> Result<NaggedOwedResult, StoreError> {
+        let _ = sync_closed_request_obligations_tx(tx, now)?;
+
+        let id = short_id_or_msg_id.trim().trim_start_matches('#');
+        if id.is_empty() {
+            return Err(StoreError::InvalidState(
+                "request ID cannot be empty".to_string(),
+            ));
+        }
+        let recip_filter = recipient_filter.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut stmt = tx.prepare(
+            "SELECT o.msg_id, pm.short_id, pm.sender_conv_id, pm.sender_name,
+                    o.recipient_conv_id, o.recipient_epoch, rm.name, rm.status, rm.dnd_until,
+                    o.state, o.reminder_msg_id, pd.status, pd.uncertain_attempt_id,
+                    pd.inbox_fetched_at
+             FROM request_obligations o
+             JOIN messages pm ON pm.msg_id = o.msg_id
+             JOIN memberships rm
+               ON rm.conversation_id = o.recipient_conv_id AND rm.epoch = o.recipient_epoch
+             JOIN deliveries pd
+               ON pd.msg_id = o.msg_id
+              AND pd.recipient_conv_id = o.recipient_conv_id
+              AND pd.recipient_epoch = o.recipient_epoch
+             WHERE pm.msg_type = 2
+               AND (pm.short_id = ?1 OR pm.msg_id = ?1)
+             ORDER BY rm.name ASC, o.recipient_epoch DESC",
+        )?;
+        let all_rows: Vec<(
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            i64,
+            String,
+            String,
+            Option<i64>,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<i64>,
+        )> = stmt
+            .query_map([id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                    r.get(13)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        if all_rows.is_empty() {
+            return Err(StoreError::NotFound(format!(
+                "no Type-2 request obligation found for `{id}`"
+            )));
+        }
+        let canonical_short_id = all_rows[0].1.clone();
+
+        let matched: Vec<_> = if let Some(rf) = recip_filter {
+            let rf_name = rf.trim_start_matches('@');
+            let filtered: Vec<_> = all_rows
+                .into_iter()
+                .filter(|r| r.4 == rf || r.6.eq_ignore_ascii_case(rf_name))
+                .collect();
+            if filtered.is_empty() {
+                return Err(StoreError::NotFound(format!(
+                    "request #{canonical_short_id} has no obligation for recipient `{rf}`"
+                )));
+            }
+            filtered
+        } else {
+            all_rows
+        };
+
+        let open_rows: Vec<_> = matched.into_iter().filter(|r| r.9 == "open").collect();
+        if open_rows.is_empty() {
+            return Err(StoreError::InvalidState(format!(
+                "request #{canonical_short_id} has no open obligation to nag"
+            )));
+        }
+        if open_rows.len() > 1 {
+            let names: Vec<String> = open_rows.iter().map(|r| format!("@{}", r.6)).collect();
+            return Err(StoreError::InvalidState(format!(
+                "request #{canonical_short_id} has multiple open recipients ({}); specify one, e.g. `cyrd owed nag {canonical_short_id} @{}`",
+                names.join(", "),
+                open_rows[0].6
+            )));
+        }
+
+        let (
+            parent_msg_id,
+            parent_short_id,
+            sender_conv_id,
+            sender_name,
+            recip_conv_id,
+            recip_epoch,
+            recip_name,
+            recip_status,
+            dnd_until,
+            _state,
+            prev_rem_msg_id,
+            parent_delivery_status,
+            parent_uncertain_attempt,
+            parent_inbox_fetched_at,
+        ) = open_rows.into_iter().next().expect("checked len == 1");
+
+        let reply_exists: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM messages rep
+                WHERE rep.reply_to_msg_id = ?1
+                  AND rep.sender_conv_id = ?2
+                  AND rep.sender_epoch = ?3
+                  AND rep.msg_type = 3
+            )",
+            params![parent_msg_id, recip_conv_id, recip_epoch],
+            |r| r.get(0),
+        )?;
+        if reply_exists {
+            return Err(StoreError::InvalidState(format!(
+                "@{recip_name} has already replied to #{parent_short_id}"
+            )));
+        }
+
+        if recip_status != "active" {
+            return Err(StoreError::InvalidState(format!(
+                "cannot nag @{recip_name} for #{parent_short_id}: recipient is `{recip_status}` (dismiss it or wait for reconnect)"
+            )));
+        }
+        if parent_uncertain_attempt.is_some() {
+            return Err(StoreError::InvalidState(format!(
+                "cannot nag @{recip_name} for #{parent_short_id}: original delivery is uncertain (`unknown`); inspect or dismiss instead"
+            )));
+        }
+        if parent_delivery_status != "accepted" {
+            if parent_inbox_fetched_at.is_some() {
+                return Err(StoreError::InvalidState(format!(
+                    "cannot nag @{recip_name} for #{parent_short_id}: original request was read via `callyard inbox` rather than pushed (status: `{parent_delivery_status}`)"
+                )));
+            }
+            return Err(StoreError::InvalidState(format!(
+                "cannot nag @{recip_name} for #{parent_short_id}: original request has not been accepted yet (status: `{parent_delivery_status}`)"
+            )));
+        }
+
+        let waiting_approval: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM attachments
+                WHERE conversation_id = ?1 AND active = 1 AND state = 'waiting_approval'
+            )",
+            [&recip_conv_id],
+            |r| r.get(0),
+        )?;
+        if waiting_approval {
+            return Err(StoreError::InvalidState(format!(
+                "cannot nag @{recip_name} for #{parent_short_id}: @{recip_name} is currently waiting for tool approval"
+            )));
+        }
+
+        // Prevent duplicate queued or in-flight reminders for the same obligation so
+        // `request_obligations.reminder_msg_id` always points to the single live unsubmitted one.
+        // Exclude rows already consumed via `callyard inbox` (`inbox_fetched_at IS NOT NULL`)
+        // because workers permanently skip inbox-fetched deliveries (`M1`).
+        let existing_pending: Option<(String, String, i64, i64)> = tx
+            .query_row(
+                "SELECT m.short_id, d.status, d.held_paused, d.held_dnd
+                 FROM deliveries d
+                 JOIN messages m ON m.msg_id = d.msg_id
+                 WHERE d.recipient_conv_id = ?1
+                   AND d.recipient_epoch = ?2
+                   AND d.status IN ('stored', 'claimed', 'attempting', 'failed_retryable')
+                   AND NOT (
+                       d.status IN ('stored', 'failed_retryable')
+                       AND d.inbox_fetched_at IS NOT NULL
+                   )
+                   AND (
+                       (?3 IS NOT NULL AND d.msg_id = ?3)
+                       OR (m.msg_type = 5 AND m.reply_to_msg_id = ?4)
+                   )
+                 LIMIT 1",
+                params![recip_conv_id, recip_epoch, prev_rem_msg_id, parent_msg_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        if let Some((ex_short_id, ex_status, ex_hp, ex_hd)) = existing_pending {
+            let suffix = if ex_status == "attempting" {
+                " is already in flight"
+            } else if ex_hp != 0 || ex_hd != 0 {
+                " is already queued (held by pause/DND)"
+            } else {
+                " is already queued"
+            };
+            return Err(StoreError::InvalidState(format!(
+                "a reminder (#{ex_short_id}) for #{parent_short_id}{suffix} for @{recip_name}"
+            )));
+        }
+
+        let yard_paused: bool = tx
+            .query_row("SELECT value FROM meta WHERE key = 'paused'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .is_some_and(|v| v == "1");
+        let dnd_active = dnd_until.is_some_and(|until| until > now);
+        let held_paused = i64::from(yard_paused);
+        let held_dnd = i64::from(dnd_active);
+        let held = yard_paused || dnd_active;
+
+        let machine_id: String =
+            tx.query_row("SELECT value FROM meta WHERE key = 'machine_id'", [], |r| {
+                r.get(0)
+            })?;
+        let rem_msg_id = Uuid::now_v7().to_string();
+        let rem_short_id = allocate_short_id_tx(tx, "message", &rem_msg_id, now)?;
+        let sender_display = if sender_conv_id.is_none() {
+            "callyard operator".to_string()
+        } else {
+            format!("@{sender_name}")
+        };
+        let body = format!(
+            "Reminder: request #{parent_short_id} from {sender_display} is still awaiting your reply (`callyard reply {parent_short_id} ...`)."
+        );
+        let body_sha = sha256_hex(body.as_bytes());
+        let recip_json = serde_json::to_string(&[&recip_name])?;
+        let expires_at = now.saturating_add(12 * 60 * 60);
+
+        tx.execute(
+            "UPDATE request_obligations
+             SET reminder_sent_at = ?1, reminder_msg_id = ?2, reminder_due_at = NULL, updated_at = ?1
+             WHERE msg_id = ?3 AND recipient_conv_id = ?4 AND recipient_epoch = ?5 AND state = 'open'",
+            params![now, rem_msg_id, parent_msg_id, recip_conv_id, recip_epoch],
+        )?;
+
+        tx.execute(
+            "INSERT INTO messages
+                (msg_id, short_id, origin_machine_id, sender_conv_id, sender_epoch, sender_name,
+                 msg_type, reply_to_msg_id, causal_depth, body, body_sha256, created_at, expires_at,
+                 brb_run_id, recipient_names_json)
+             VALUES (?1, ?2, ?3, NULL, NULL, 'operator', 5, ?4, 0, ?5, ?6, ?7, ?8, NULL, ?9)",
+            params![
+                rem_msg_id,
+                rem_short_id,
+                machine_id,
+                parent_msg_id,
+                body,
+                body_sha,
+                now,
+                expires_at,
+                recip_json
+            ],
+        )?;
+
+        let next_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(recipient_seq), 0) + 1
+             FROM deliveries
+             WHERE recipient_conv_id = ?1 AND recipient_epoch = ?2 AND lane = 'peer'",
+            params![recip_conv_id, recip_epoch],
+            |r| r.get(0),
+        )?;
+        let dlv_id = format!("dlv-{}", Uuid::now_v7().simple());
+        tx.execute(
+            "INSERT INTO deliveries
+                (delivery_id, msg_id, recipient_conv_id, recipient_epoch, recipient_seq,
+                 lane, status, held_paused, held_dnd, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'peer', 'stored', ?6, ?7, ?8, ?8)",
+            params![
+                dlv_id,
+                rem_msg_id,
+                recip_conv_id,
+                recip_epoch,
+                next_seq,
+                held_paused,
+                held_dnd,
+                now
+            ],
+        )?;
+
+        Self::append_event_log_tx(
+            tx,
+            "owed_nagged",
+            &serde_json::json!({
+                "short_id": parent_short_id,
+                "parent_short_id": parent_short_id,
+                "reminder_short_id": rem_short_id,
+                "reminder_msg_id": rem_msg_id,
+                "recipient": recip_name,
+                "held": held,
+            }),
+            now,
+        )?;
+
+        Ok(NaggedOwedResult {
+            parent_msg_id,
+            parent_short_id,
+            reminder_msg_id: rem_msg_id,
+            reminder_short_id: rem_short_id,
+            recipient_conv_id: recip_conv_id,
+            recipient_epoch: recip_epoch,
+            recipient_name: recip_name,
+            held,
+        })
+    }
+
+    /// Operator-initiated durable dismissal of one or more open Type-2 request obligations.
+    ///
+    /// Marks matching `open` rows as `state = 'closed_unreplied'`,
+    /// `closed_reason = 'dismissed_by_operator'`, disarms `reminder_due_at`, and drops any
+    /// unsubmitted pending reminder deliveries for those obligations. Returns `dismissed_count = 0`
+    /// idempotently when matching obligations are already replied or closed.
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    pub fn dismiss_owed_obligation_tx(
+        tx: &Transaction<'_>,
+        short_id_or_msg_id: &str,
+        recipient_filter: Option<&str>,
+        now: i64,
+    ) -> Result<DismissedOwedResult, StoreError> {
+        let _ = sync_closed_request_obligations_tx(tx, now)?;
+
+        let id = short_id_or_msg_id.trim().trim_start_matches('#');
+        if id.is_empty() {
+            return Err(StoreError::InvalidState(
+                "request ID cannot be empty".to_string(),
+            ));
+        }
+        let recip_filter = recipient_filter.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut stmt = tx.prepare(
+            "SELECT o.msg_id, pm.short_id, o.recipient_conv_id, o.recipient_epoch,
+                    rm.name, o.state, o.reminder_msg_id
+             FROM request_obligations o
+             JOIN messages pm ON pm.msg_id = o.msg_id
+             JOIN memberships rm
+               ON rm.conversation_id = o.recipient_conv_id AND rm.epoch = o.recipient_epoch
+             WHERE pm.msg_type = 2
+               AND (pm.short_id = ?1 OR pm.msg_id = ?1)
+             ORDER BY rm.name ASC, o.recipient_epoch DESC",
+        )?;
+        let all_rows: Vec<(String, String, String, i64, String, String, Option<String>)> = stmt
+            .query_map([id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        if all_rows.is_empty() {
+            return Err(StoreError::NotFound(format!(
+                "no Type-2 request obligation found for `{id}`"
+            )));
+        }
+        let parent_msg_id = all_rows[0].0.clone();
+        let canonical_short_id = all_rows[0].1.clone();
+
+        let matched: Vec<_> = if let Some(rf) = recip_filter {
+            let rf_name = rf.trim_start_matches('@');
+            let filtered: Vec<_> = all_rows
+                .into_iter()
+                .filter(|r| r.2 == rf || r.4.eq_ignore_ascii_case(rf_name))
+                .collect();
+            if filtered.is_empty() {
+                return Err(StoreError::NotFound(format!(
+                    "request #{canonical_short_id} has no obligation for recipient `{rf}`"
+                )));
+            }
+            filtered
+        } else {
+            all_rows
+        };
+
+        let mut dismissed_recipients = Vec::new();
+        let mut in_flight_reminders = 0usize;
+        for (msg_id, _short_id, recip_conv_id, recip_epoch, recip_name, state, rem_msg_id) in
+            matched
+        {
+            if state != "open" {
+                continue;
+            }
+            let updated = tx.execute(
+                "UPDATE request_obligations
+                 SET state = 'closed_unreplied',
+                     closed_reason = 'dismissed_by_operator',
+                     reminder_due_at = NULL,
+                     updated_at = ?1
+                 WHERE msg_id = ?2 AND recipient_conv_id = ?3 AND recipient_epoch = ?4 AND state = 'open'",
+                params![now, msg_id, recip_conv_id, recip_epoch],
+            )?;
+            if updated > 0 {
+                let _ = tx.execute(
+                    "UPDATE deliveries
+                     SET status = 'dropped', held_paused = 0, held_dnd = 0,
+                         claim_owner = NULL, daemon_gen = NULL, expected_attachment_gen = NULL,
+                         last_error = 'parent Type-2 obligation dismissed by operator',
+                         updated_at = ?1
+                     WHERE recipient_conv_id = ?2
+                       AND recipient_epoch = ?3
+                       AND status IN ('stored', 'claimed', 'failed_retryable')
+                       AND (
+                           (?4 IS NOT NULL AND msg_id = ?4)
+                           OR msg_id IN (
+                               SELECT m.msg_id FROM messages m
+                               WHERE m.msg_type = 5 AND m.reply_to_msg_id = ?5
+                           )
+                       )",
+                    params![now, recip_conv_id, recip_epoch, rem_msg_id, msg_id],
+                )?;
+                let attempting_cnt: i64 = tx.query_row(
+                    "SELECT COUNT(*)
+                     FROM deliveries
+                     WHERE recipient_conv_id = ?1
+                       AND recipient_epoch = ?2
+                       AND status = 'attempting'
+                       AND (
+                           (?3 IS NOT NULL AND msg_id = ?3)
+                           OR msg_id IN (
+                               SELECT m.msg_id FROM messages m
+                               WHERE m.msg_type = 5 AND m.reply_to_msg_id = ?4
+                           )
+                       )",
+                    params![recip_conv_id, recip_epoch, rem_msg_id, msg_id],
+                    |r| r.get(0),
+                )?;
+                in_flight_reminders =
+                    in_flight_reminders.saturating_add(usize::try_from(attempting_cnt).unwrap_or(0));
+                dismissed_recipients.push(recip_name);
+            }
+        }
+
+        let dismissed_count = dismissed_recipients.len();
+        if dismissed_count > 0 {
+            Self::append_event_log_tx(
+                tx,
+                "owed_dismissed",
+                &serde_json::json!({
+                    "short_id": canonical_short_id,
+                    "dismissed_count": dismissed_count,
+                    "recipients": dismissed_recipients,
+                    "in_flight_reminders": in_flight_reminders,
+                }),
+                now,
+            )?;
+        }
+
+        Ok(DismissedOwedResult {
+            parent_msg_id,
+            short_id: canonical_short_id,
+            dismissed_count,
+            dismissed_recipients,
+            in_flight_reminders,
+        })
     }
 
     /// Pre-submission race guard wrapper for standalone callers/tests (`H2`, `M4-04`).

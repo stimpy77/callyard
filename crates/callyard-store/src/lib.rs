@@ -16,9 +16,9 @@ pub use brb_store::{
 pub use error::StoreError;
 pub use m4_store::{
     ALERT_COALESCE_WINDOW_SECS, AlertConfig, AlertPlanOutcome, AlertRecord, AlertRecoveryReport,
-    AttachmentStateUpdate, DEFAULT_OWED_REMINDER_SECS, DndOutcome, FiredOwedReminder,
-    GLOBAL_URGENT_RATE_CAP_PER_MIN, MAX_OWED_RESPONSE_BYTES, OwedListPage, OwedQueryScope,
-    PendingAlertDispatch, PlanAlertParams, WatchSnapshotData,
+    AttachmentStateUpdate, DEFAULT_OWED_REMINDER_SECS, DismissedOwedResult, DndOutcome,
+    FiredOwedReminder, GLOBAL_URGENT_RATE_CAP_PER_MIN, MAX_OWED_RESPONSE_BYTES, NaggedOwedResult,
+    OwedListPage, OwedQueryScope, PendingAlertDispatch, PlanAlertParams, WatchSnapshotData,
 };
 pub use m45a_store::{
     MAX_GROUP_NESTING_DEPTH, MAX_OPERATOR_MAILBOX_UNREAD, MAX_WATCH_CONFIRMATIONS_BYTES,

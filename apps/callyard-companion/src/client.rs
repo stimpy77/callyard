@@ -252,6 +252,34 @@ impl CompanionClient {
         self.call(true, RpcMethod::DismissAlert { alert_id })
     }
 
+    pub fn nag_owed(
+        &self,
+        short_id: String,
+        recipient: Option<String>,
+    ) -> Result<RpcResult, ClientError> {
+        self.call(
+            true,
+            RpcMethod::NagOwed {
+                short_id,
+                recipient,
+            },
+        )
+    }
+
+    pub fn dismiss_owed(
+        &self,
+        short_id: String,
+        recipient: Option<String>,
+    ) -> Result<RpcResult, ClientError> {
+        self.call(
+            true,
+            RpcMethod::DismissOwed {
+                short_id,
+                recipient,
+            },
+        )
+    }
+
     pub fn mark_operator_reply_read(
         &self,
         msg_id: String,
@@ -824,6 +852,9 @@ fn run_stream_loop(
                                     | "alert_dismissed"
                                     | "alert_delivery_completed"
                                     | "obligation_owed"
+                                    | "owed_reminder_enqueued"
+                                    | "owed_nagged"
+                                    | "owed_dismissed"
                                     | "message_replied"
                                     | "attachment_state_changed"
                                     | "yard_paused"

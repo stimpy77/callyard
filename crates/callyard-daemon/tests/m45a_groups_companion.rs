@@ -1311,6 +1311,49 @@ fn m45a_groups_companion_auth_allowlist_enrollment_and_immediate_stream_revocati
     .expect_err("rogue pid must fail");
     assert_eq!(rogue_err.code, ErrorCode::NotOperatorTerminal);
 
+    // Enrolled Companion principal can call `NagOwed` and `DismissOwed` (and Ping advertises `owed_actions_v1`).
+    let RpcResult::Pong { capabilities, .. } = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        COMP_PID,
+        None,
+        CallerClaim::default(),
+        RpcMethod::Ping,
+    )
+    .expect("companion ping") else {
+        panic!("expected Pong");
+    };
+    assert!(
+        capabilities.iter().any(|c| c == "owed_actions_v1"),
+        "Ping must advertise owed_actions_v1 capability, got: {capabilities:?}"
+    );
+    let comp_nag_not_found = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        COMP_PID,
+        None,
+        CallerClaim::default(),
+        RpcMethod::NagOwed {
+            short_id: "zzz9".to_string(),
+            recipient: None,
+        },
+    )
+    .expect_err("missing id returns NotFound (proving Companion passed ACL)");
+    assert_eq!(comp_nag_not_found.code, ErrorCode::NotFound);
+    let comp_dis_not_found = call_broker(
+        &broker,
+        SocketChannel::Broker,
+        COMP_PID,
+        None,
+        CallerClaim::default(),
+        RpcMethod::DismissOwed {
+            short_id: "zzz9".to_string(),
+            recipient: None,
+        },
+    )
+    .expect_err("missing id returns NotFound (proving Companion passed ACL)");
+    assert_eq!(comp_dis_not_found.code, ErrorCode::NotFound);
+
     // Live Companion event stream is severed IMMEDIATELY on `companion trust --revoke` (`B1`)!
     let stream_req = RpcRequest::new(
         None,

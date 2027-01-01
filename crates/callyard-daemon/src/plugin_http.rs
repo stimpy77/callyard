@@ -2454,6 +2454,12 @@ pub fn parse_plugin_agent_argv(argv: &[String]) -> Result<RpcMethod, String> {
                 match tok.as_str() {
                     "--all" => include_closed = true,
                     "--json" => {}
+                    "nag" | "dismiss" | "close" => {
+                        return Err(
+                            "`owed nag` and `owed dismiss` are operator-only; run `cyrd owed ...` from an outside terminal or use Callyard Companion"
+                                .to_string(),
+                        );
+                    }
                     other => return Err(format!("unsupported flag `{other}` on `owed`")),
                 }
             }
@@ -3193,5 +3199,29 @@ mod tests {
                 ..
             }) if reason == "reboot"
         ));
+    }
+
+    #[test]
+    fn plugin_owed_parser_rejects_operator_only_nag_dismiss_and_close() {
+        assert!(matches!(
+            parse_plugin_agent_argv(&["owed".into()]),
+            Ok(RpcMethod::ListOwed {
+                include_closed: false
+            })
+        ));
+        assert!(matches!(
+            parse_plugin_agent_argv(&["owed".into(), "--all".into()]),
+            Ok(RpcMethod::ListOwed {
+                include_closed: true
+            })
+        ));
+        for sub in ["nag", "dismiss", "close"] {
+            let err = parse_plugin_agent_argv(&["owed".into(), sub.into(), "53d".into()])
+                .expect_err("operator-only owed subcommand must be rejected on plugin surface");
+            assert!(
+                err.contains("operator-only"),
+                "expected operator-only error for `{sub}`, got: {err}"
+            );
+        }
     }
 }

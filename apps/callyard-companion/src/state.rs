@@ -211,7 +211,10 @@ impl StreamFilter {
                     | "delivery_unknown"
             ),
             Self::Alerts => kind.starts_with("alert_"),
-            Self::Owed => kind == "obligation_owed" || kind == "owed_reminder_enqueued",
+            Self::Owed => matches!(
+                kind,
+                "obligation_owed" | "owed_reminder_enqueued" | "owed_nagged" | "owed_dismissed"
+            ),
             Self::OperatorReplies => {
                 matches!(kind, "operator_reply_received" | "operator_reply_updated")
             }
@@ -558,6 +561,7 @@ pub struct CompanionState {
     pub op_submit_gen: u64,
     pub op_check_in_flight: bool,
     pub op_check_gen: u64,
+    pub owed_actions_in_flight: HashSet<(String, String)>,
     pub composer_error: Option<String>,
     pub config_save_error: Option<String>,
 
@@ -657,6 +661,7 @@ impl CompanionState {
             op_submit_gen: 0,
             op_check_in_flight: false,
             op_check_gen: 0,
+            owed_actions_in_flight: HashSet::new(),
             composer_error: None,
             config_save_error: None,
             stream_filter: StreamFilter::All,

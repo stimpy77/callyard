@@ -2089,6 +2089,7 @@ impl Broker {
                         "confirm_decision_v1".to_string(),
                         "focus_expected_identity_v1".to_string(),
                         "event_log_ordered_v1".to_string(),
+                        "owed_actions_v1".to_string(),
                     ],
                 })
             }
@@ -3658,6 +3659,34 @@ impl Broker {
                     req.op_id.as_deref(),
                     &req.method,
                     alert_id,
+                    now,
+                )
+            }
+            RpcMethod::NagOwed {
+                short_id,
+                recipient,
+            } => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_nag_owed(
+                    &principal,
+                    req.op_id.as_deref(),
+                    &req.method,
+                    short_id,
+                    recipient.as_deref(),
+                    now,
+                )
+            }
+            RpcMethod::DismissOwed {
+                short_id,
+                recipient,
+            } => {
+                let principal = self.require_ready_caller(channel, peer, req)?;
+                self.handle_dismiss_owed(
+                    &principal,
+                    req.op_id.as_deref(),
+                    &req.method,
+                    short_id,
+                    recipient.as_deref(),
                     now,
                 )
             }
@@ -10036,6 +10065,91 @@ impl Broker {
                     Ok(RpcResult::AlertDismissed {
                         alert_id: alert_id.to_string(),
                         dismissed,
+                    })
+                },
+            )
+            .map_err(store_to_rpc_err)?;
+        if outcome.is_executed() {
+            self.drain_committed_events();
+        }
+        Ok(outcome.into_inner())
+    }
+
+    fn handle_nag_owed(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        short_id: &str,
+        recipient: Option<&str>,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        if !principal.is_watch_operator() {
+            return Err(RpcError::new(
+                ErrorCode::NotOperatorTerminal,
+                "nagging owed requests requires a verified outside operator terminal or enrolled Companion",
+            ));
+        }
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        let outcome = self
+            .store
+            .execute_idempotent(
+                &principal.idempotency_key(),
+                op_id,
+                &digest,
+                now,
+                DEFAULT_IDEMPOTENCY_TTL_SECS,
+                |tx| {
+                    let nagged = Store::nag_owed_obligation_tx(tx, short_id, recipient, now)?;
+                    Ok(RpcResult::OwedNagged {
+                        parent_short_id: nagged.parent_short_id,
+                        reminder_short_id: nagged.reminder_short_id,
+                        reminder_msg_id: nagged.reminder_msg_id,
+                        recipient_name: nagged.recipient_name,
+                        held: nagged.held,
+                    })
+                },
+            )
+            .map_err(store_to_rpc_err)?;
+        if outcome.is_executed() {
+            self.drain_committed_events();
+        }
+        Ok(outcome.into_inner())
+    }
+
+    fn handle_dismiss_owed(
+        &self,
+        principal: &Principal,
+        op_id: Option<&str>,
+        method: &RpcMethod,
+        short_id: &str,
+        recipient: Option<&str>,
+        now: i64,
+    ) -> Result<RpcResult, RpcError> {
+        if !principal.is_watch_operator() {
+            return Err(RpcError::new(
+                ErrorCode::NotOperatorTerminal,
+                "dismissing owed requests requires a verified outside operator terminal or enrolled Companion",
+            ));
+        }
+        let digest = canonical_request_digest(method)
+            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        let outcome = self
+            .store
+            .execute_idempotent(
+                &principal.idempotency_key(),
+                op_id,
+                &digest,
+                now,
+                DEFAULT_IDEMPOTENCY_TTL_SECS,
+                |tx| {
+                    let dismissed =
+                        Store::dismiss_owed_obligation_tx(tx, short_id, recipient, now)?;
+                    Ok(RpcResult::OwedDismissed {
+                        short_id: dismissed.short_id,
+                        dismissed_count: dismissed.dismissed_count,
+                        in_flight_reminders: dismissed.in_flight_reminders,
                     })
                 },
             )
